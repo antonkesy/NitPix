@@ -5,7 +5,7 @@
 //! metric. Each kernel reduces to one partial result per workgroup; the CPU adds those up in 64
 //! bits.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use nitpix_metrics::ms_ssim::{self, SCALES};
 use nitpix_metrics::{
@@ -13,11 +13,32 @@ use nitpix_metrics::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::scratch::Scratch;
+
 /// A frame's components on the GPU.
 pub struct GpuComponents {
     /// The components without their samples (names, sizes, bit depths).
     info: Vec<Component>,
     buffers: Vec<wgpu::Buffer>,
+    pool: Pool,
+}
+
+/// Upload buffers no longer in use, kept for the next frame.
+type Pool = Arc<Mutex<Vec<wgpu::Buffer>>>;
+
+/// Spare upload buffers kept per [`MetricKernels`]: two frames of three components, twice.
+const POOL_SIZE: usize = 12;
+
+impl Drop for GpuComponents {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            for b in self.buffers.drain(..) {
+                if pool.len() < POOL_SIZE {
+                    pool.push(b);
+                }
+            }
+        }
+    }
 }
 
 pub struct MetricKernels {
@@ -27,6 +48,8 @@ pub struct MetricKernels {
     psnr: wgpu::ComputePipeline,
     ssim: wgpu::ComputePipeline,
     ms_ssim: [wgpu::ComputePipeline; 4],
+    scratch: Scratch,
+    pool: Pool,
 }
 
 /// The MS-SSIM kernels, in the order of [`MetricKernels::ms_ssim`]'s fields.
@@ -115,6 +138,8 @@ impl MetricKernels {
                 ),
                 ms_ssim_pipeline("ms_ssim vertical", include_str!("../shaders/ms_ssim_vertical.wgsl"), "vertical"),
             ],
+            scratch: Scratch::new(device),
+            pool: Pool::default(),
             psnr: pipeline("psnr", include_str!("../shaders/psnr.wgsl")),
             ssim: pipeline("ssim", include_str!("../shaders/ssim.wgsl")),
             layout,
@@ -128,15 +153,25 @@ impl MetricKernels {
             .map(|c| {
                 let mut bytes: Vec<u8> = c.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
                 bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
-                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(c.name),
-                    contents: &bytes,
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
+                let size = bytes.len() as u64;
+                let pooled = self.pool.lock().ok().and_then(|mut pool| {
+                    let i = pool.iter().position(|b| b.size() == size)?;
+                    Some(pool.swap_remove(i))
+                });
+                let buffer = pooled.unwrap_or_else(|| {
+                    self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(c.name),
+                        size,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                });
+                self.queue.write_buffer(&buffer, 0, &bytes);
+                buffer
             })
             .collect();
         let info = components.iter().map(|c| Component { samples: Vec::new(), ..c.clone() }).collect();
-        GpuComponents { info, buffers }
+        GpuComponents { info, buffers, pool: self.pool.clone() }
     }
 
     /// PSNR statistics, exactly as [`Psnr::compute`] gives them.
@@ -214,18 +249,12 @@ impl MetricKernels {
             let (w, h) = *sizes.last().expect("not empty");
             sizes.push((w / 2 + (w & 1), h / 2 + (h & 1)));
         }
-        let storage = |bytes: u32, label| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: u64::from(bytes.max(4)),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
-        let images: Vec<[wgpu::Buffer; 2]> = sizes
-            .iter()
-            .map(|(w, h)| [storage(w * h * 4, "ms_ssim ref"), storage(w * h * 4, "ms_ssim dist")])
-            .collect();
+        let mut scratch = self.scratch.lock();
+        let mut images: Vec<[wgpu::Buffer; 2]> = Vec::new();
+        for (i, (w, h)) in sizes.iter().enumerate() {
+            let bytes = u64::from(w * h * 4);
+            images.push([scratch.storage("ms_ssim ref", i, bytes), scratch.storage("ms_ssim dist", i, bytes)]);
+        }
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ms_ssim") });
 
@@ -251,20 +280,15 @@ impl MetricKernels {
             layout.push((ow, oh, groups, offset));
             offset += u64::from(groups.0 * groups.1) * 16;
         }
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ms_ssim readback"),
-            size: offset,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let readback = scratch.readback("ms_ssim readback", 0, offset);
         for (i, &(w, h)) in sizes.iter().enumerate() {
             let (ow, oh, groups, at) = layout[i];
-            let rows4 = storage(ow * h * 16, "ms_ssim rows4");
-            let rows1 = storage(ow * h * 4, "ms_ssim rows1");
+            let rows4 = scratch.storage("ms_ssim rows4", i, u64::from(ow * h * 16));
+            let rows1 = scratch.storage("ms_ssim rows1", i, u64::from(ow * h * 4));
             let p = ms_ssim_params([w, h, ow, h], 1.0, 0);
             let [r, d] = &images[i];
             self.dispatch(&mut encoder, HORIZONTAL, &p, &[r, d, &rows4, &rows1], (ow.div_ceil(16), h.div_ceil(16)));
-            let partials = storage(groups.0 * groups.1 * 16, "ms_ssim partials");
+            let partials = scratch.storage("ms_ssim partials", i, u64::from(groups.0 * groups.1 * 16));
             let p = ms_ssim_params([ow, h, ow, oh], 1.0, groups.0);
             self.dispatch(&mut encoder, VERTICAL, &p, &[&rows4, &rows1, &partials], groups);
             encoder.copy_buffer_to_buffer(&partials, 0, &readback, at, u64::from(groups.0 * groups.1) * 16);
@@ -341,6 +365,7 @@ impl MetricKernels {
         partial_bytes: u64,
         setup: impl Fn(usize) -> ([u8; 32], (u32, u32), u32),
     ) -> Vec<Vec<u8>> {
+        let mut scratch = self.scratch.lock();
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("metric") });
         let mut readbacks = Vec::new();
         for i in 0..reference.buffers.len() {
@@ -351,18 +376,8 @@ impl MetricKernels {
                 contents: &params,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let partials = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("metric partials"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("metric readback"),
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let partials = scratch.storage("metric partials", i, size);
+            let readback = scratch.readback("metric readback", i, size);
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("metric"),
                 layout: &self.layout,

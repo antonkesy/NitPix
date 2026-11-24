@@ -13,6 +13,7 @@ pub mod inspect;
 pub mod interop;
 pub mod metrics;
 mod readback;
+mod scratch;
 pub mod view;
 
 pub use context::{AdapterPreference, AdapterSummary, Error, GpuContext, list_adapters, primary_backends};

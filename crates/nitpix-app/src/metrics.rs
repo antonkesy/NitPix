@@ -15,7 +15,7 @@ use nitpix_gpu::flip::FlipKernels;
 use nitpix_gpu::metrics::MetricKernels;
 use nitpix_media::{OpenOptions, Source, Vmaf, VmafScores};
 use nitpix_metrics::flip::{self, Exposures};
-use nitpix_metrics::{Psnr, Ssim, components};
+use nitpix_metrics::{Component, Psnr, Ssim, components};
 
 use crate::session::Session;
 use crate::slot::{ColorOverride, Gpu};
@@ -71,6 +71,8 @@ struct JobKey {
     slots: Vec<(u64, i64, ColorOverride)>,
     roi: Option<Roi>,
     vmaf: bool,
+    ms_ssim: bool,
+    flip: bool,
 }
 
 enum JobEvent {
@@ -95,6 +97,9 @@ impl Drop for Job {
 pub struct Metrics {
     pub enabled: bool,
     pub vmaf: bool,
+    /// MS-SSIM and FLIP cost most of the GPU time; they can be switched off.
+    pub ms_ssim: bool,
+    pub flip: bool,
     pub roi: Option<Roi>,
     /// Indexed by slot; the reference's own entry stays empty.
     pub results: Vec<SlotMetrics>,
@@ -127,6 +132,8 @@ impl Metrics {
         Self {
             enabled: true,
             vmaf: false,
+            ms_ssim: true,
+            flip: true,
             roi: None,
             results: Vec::new(),
             done: 0,
@@ -153,6 +160,8 @@ impl Metrics {
                 .collect(),
             roi: self.roi,
             vmaf: self.vmaf,
+            ms_ssim: self.ms_ssim,
+            flip: self.flip,
         });
         if key != self.key {
             self.job = None;
@@ -209,7 +218,7 @@ fn start(session: &Session, key: &JobKey, kernels: Arc<Kernels>, ctx: egui::Cont
         .collect();
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, events) = unbounded();
-    let (reference, roi, vmaf, stop) = (key.reference, key.roi, key.vmaf, cancel.clone());
+    let (key, stop) = (key.clone(), cancel.clone());
     std::thread::Builder::new()
         .name("metrics".into())
         .spawn(move || {
@@ -217,7 +226,7 @@ fn start(session: &Session, key: &JobKey, kernels: Arc<Kernels>, ctx: egui::Cont
                 let _ = tx.send(e);
                 ctx.request_repaint();
             };
-            if let Err(message) = run(&sources, reference, roi, vmaf, &kernels, &stop, &send) {
+            if let Err(message) = run(&sources, &key, &kernels, &stop, &send) {
                 tracing::warn!("metrics: {message}");
             }
         })
@@ -225,11 +234,36 @@ fn start(session: &Session, key: &JobKey, kernels: Arc<Kernels>, ctx: egui::Cont
     Job { cancel, events }
 }
 
+/// A decoded (and cropped) frame with its components, or why not.
+type Prefetched = Result<(Frame, Vec<Component>), String>;
+
+/// Decodes frames `numbers` of `source` in order on a thread of its own, a few ahead, so
+/// decoding overlaps the GPU work. The thread ends when the receiver is dropped.
+fn prefetch(mut source: Source, numbers: Vec<usize>, roi: Option<Roi>) -> Receiver<Prefetched> {
+    let (tx, rx) = crossbeam_channel::bounded(3);
+    std::thread::Builder::new()
+        .name("metrics decode".into())
+        .spawn(move || {
+            for n in numbers {
+                let frame = source.frame(n).map_err(|e| e.to_string()).and_then(|f| match roi {
+                    Some(r) => f.frame.crop(r.x, r.y, r.w, r.h).map_err(|e| e.to_string()),
+                    None => Ok(f.frame),
+                });
+                let item = frame.and_then(|f| components(&f).map(|c| (f, c)).map_err(|e| e.to_string()));
+                let failed = item.is_err();
+                if tx.send(item).is_err() || failed {
+                    return;
+                }
+            }
+        })
+        .expect("spawning a metrics decode thread");
+    rx
+}
+
 /// A source being compared with the reference.
 struct Compared {
     slot: usize,
-    source: Source,
-    timing: SourceTiming,
+    frames: Receiver<Prefetched>,
     vmaf: Option<Vmaf>,
     ms_ssim: bool,
     failed: bool,
@@ -237,13 +271,12 @@ struct Compared {
 
 fn run(
     sources: &[JobSource],
-    reference: usize,
-    roi: Option<Roi>,
-    vmaf: bool,
+    key: &JobKey,
     kernels: &Kernels,
     cancel: &AtomicBool,
     send: &impl Fn(JobEvent),
 ) -> Result<(), String> {
+    let (reference, roi, vmaf) = (key.reference, key.roi, key.vmaf);
     let open = |s: &JobSource| Source::open(&s.path, s.options.clone()).map_err(|e| e.to_string());
     let converter = DisplayConverter::new(&kernels.gpu.device, &kernels.gpu.queue);
     let ppd = flip::default_ppd();
@@ -254,13 +287,11 @@ fn run(
         Some((rgb, display.conversion.is_hdr()))
     };
     let reference = &sources[reference];
-    let mut ref_source = open(reference)?;
+    let ref_source = open(reference)?;
     let ref_size = (ref_source.info().video.width, ref_source.info().video.height);
-    let crop = |frame: Frame| match roi {
-        Some(r) => frame.crop(r.x, r.y, r.w, r.h).map_err(|e| e.to_string()),
-        None => Ok(frame),
-    };
+    let frame_count = ref_source.frame_count();
 
+    let started = std::time::Instant::now();
     let mut compared = Vec::new();
     for s in sources.iter().filter(|s| s.slot != reference.slot) {
         let error = |message: String| send(JobEvent::SlotError { slot: s.slot, message });
@@ -277,44 +308,40 @@ fn run(
             error(format!("different sizes: {}×{} vs. {}×{}", size.0, size.1, ref_size.0, ref_size.1));
             continue;
         }
-        compared.push(Compared {
-            slot: s.slot,
-            source,
-            timing: s.timing.clone(),
-            vmaf: None,
-            ms_ssim: true,
-            failed: false,
-        });
+        // The frame shown at each reference frame's time (D-14).
+        let numbers = (0..frame_count).map(|n| s.timing.frame_at(reference.timing.time_of(n))).collect();
+        let frames = prefetch(source, numbers, roi);
+        compared.push(Compared { slot: s.slot, frames, vmaf: None, ms_ssim: true, failed: false });
     }
 
-    for n in 0..ref_source.frame_count() {
+    let ref_frames = prefetch(ref_source, (0..frame_count).collect(), roi);
+    for n in 0..frame_count {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let ref_frame = crop(ref_source.frame(n).map_err(|e| e.to_string())?.frame)?;
-        let ref_components = components(&ref_frame).map_err(|e| e.to_string())?;
+        let (ref_frame, ref_components) =
+            ref_frames.recv().map_err(|_| "the reference decoder stopped".to_owned())??;
         let ref_gpu = kernels.metrics.upload(&ref_components);
-        let ref_linear = linear(&ref_frame, &reference.color);
+        let ref_linear = if key.flip { linear(&ref_frame, &reference.color) } else { None };
         let exposures = match &ref_linear {
             Some((rgb, true)) => Some(Exposures::of(&kernels.flip.download(rgb))),
             _ => None,
         };
-        let t = reference.timing.time_of(n);
         for c in compared.iter_mut().filter(|c| !c.failed) {
             let color = sources.iter().find(|s| s.slot == c.slot).map_or_else(ColorOverride::default, |s| s.color);
             let result = (|| -> Result<FrameMetrics, String> {
-                let frame = crop(c.source.frame(c.timing.frame_at(t)).map_err(|e| e.to_string())?.frame)?;
-                let gpu = kernels.metrics.upload(&components(&frame).map_err(|e| e.to_string())?);
+                let (frame, components) = c.frames.recv().map_err(|_| "the decoder stopped".to_owned())??;
+                let gpu = kernels.metrics.upload(&components);
                 let psnr = kernels.metrics.psnr(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
                 let ssim = kernels.metrics.ssim(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
-                let flip = match (&ref_linear, linear(&frame, &color)) {
+                let flip = match (&ref_linear, ref_linear.as_ref().and_then(|_| linear(&frame, &color))) {
                     (Some((r, _)), Some((d, _))) => Some(match exposures {
                         Some(e) => kernels.flip.hdr(r, &d, ppd, e),
                         None => kernels.flip.ldr(r, &d, ppd),
                     }),
                     _ => None,
                 };
-                let ms_ssim = if c.ms_ssim {
+                let ms_ssim = if c.ms_ssim && key.ms_ssim {
                     match kernels.metrics.ms_ssim(&ref_gpu, &gpu) {
                         Ok(v) => Some(v),
                         Err(e) => {
@@ -350,6 +377,14 @@ fn run(
         }
         send(JobEvent::Progress(n + 1));
     }
+    let seconds = started.elapsed().as_secs_f64();
+    let frames = frame_count;
+    tracing::info!(
+        frames,
+        seconds = format!("{seconds:.2}"),
+        fps = format!("{:.1}", frames as f64 / seconds),
+        "metrics computed"
+    );
     for c in &mut compared {
         if let Some(v) = c.vmaf.take() {
             send(JobEvent::Vmaf { slot: c.slot, result: v.finish().map_err(|e| e.to_string()) });
@@ -460,6 +495,12 @@ pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
     }
     ui.checkbox(&mut metrics.enabled, "Compare with the reference")
         .on_hover_text("PSNR, SSIM and MS-SSIM for every frame, against the reference source (R-18).");
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut metrics.ms_ssim, "MS-SSIM");
+        ui.checkbox(&mut metrics.flip, "FLIP");
+    })
+    .response
+    .on_hover_text("The slowest GPU metrics; switch them off for faster results on large frames.");
     if nitpix_media::ffmpeg::vmaf::available() {
         ui.checkbox(&mut metrics.vmaf, "VMAF")
             .on_hover_text("libvmaf on the CPU; scores arrive when the clip is done.");
@@ -499,7 +540,13 @@ pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
             }
             ui.end_row();
             for kind in Kind::ALL {
-                if kind == Kind::Vmaf && !metrics.vmaf {
+                let off = match kind {
+                    Kind::Vmaf => !metrics.vmaf,
+                    Kind::MsSsim => !metrics.ms_ssim,
+                    Kind::Flip => !metrics.flip,
+                    _ => false,
+                };
+                if off {
                     continue;
                 }
                 ui.label(kind.short());

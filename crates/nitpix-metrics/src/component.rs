@@ -59,10 +59,14 @@ pub fn components(frame: &Frame) -> Result<Vec<Component>, MetricError> {
             let mut samples = Vec::with_capacity((w * h) as usize);
             for y in 0..h as usize {
                 let row = planes[p].row(y).expect("validated plane");
-                for x in 0..w as usize {
-                    let i = x * stride_samples + c;
-                    let v = if wide { u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) } else { u16::from(row[i]) };
-                    samples.push(v >> shift);
+                let n = w as usize * stride_samples;
+                // Every `stride_samples`-th sample from `c` on, at native bit depth.
+                if wide {
+                    let words = row[..2 * n].as_chunks::<2>().0;
+                    samples
+                        .extend(words.iter().skip(c).step_by(stride_samples).map(|b| u16::from_le_bytes(*b) >> shift));
+                } else {
+                    samples.extend(row[..n].iter().skip(c).step_by(stride_samples).map(|&v| u16::from(v)));
                 }
             }
             out.push(Component { name: names[out.len()], width: w, height: h, max, samples, format });

@@ -2,22 +2,44 @@
 //! `nitpix_metrics::flip`. Filters and exposures come from the CPU reference; the kernels do the
 //! per-pixel work, and the mean is reduced per workgroup and summed in f64.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use nitpix_metrics::flip::{self, Exposures, RgbImage};
 use wgpu::util::DeviceExt;
+
+use crate::scratch::{Scratch, ScratchGuard};
+
+/// Image buffers no longer in use, kept for the next frame (allocating them costs more than
+/// the kernels).
+type Pool = Arc<Mutex<Vec<wgpu::Buffer>>>;
+
+/// Spare image buffers kept per [`FlipKernels`].
+const POOL_SIZE: usize = 6;
 
 /// A linear BT.709 RGB image on the GPU.
 pub struct GpuRgb {
     buffer: wgpu::Buffer,
     pub width: u32,
     pub height: u32,
+    pool: Pool,
+}
+
+impl Drop for GpuRgb {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock()
+            && pool.len() < POOL_SIZE
+        {
+            pool.push(self.buffer.clone());
+        }
+    }
 }
 
 pub struct FlipKernels {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipelines: [wgpu::ComputePipeline; 7],
+    scratch: Scratch,
+    pool: Pool,
 }
 
 const FROM_WORKING: usize = 0;
@@ -48,6 +70,8 @@ impl FlipKernels {
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            scratch: Scratch::new(device),
+            pool: Pool::default(),
             pipelines: [
                 pipeline("flip from_working", include_str!("../shaders/flip_from_working.wgsl"), "from_working"),
                 pipeline("flip prepare", include_str!("../shaders/flip_prepare.wgsl"), "prepare"),
@@ -62,18 +86,30 @@ impl FlipKernels {
 
     pub fn upload(&self, image: &RgbImage) -> GpuRgb {
         let bytes: Vec<u8> = image.px.iter().flat_map(|p| [p[0], p[1], p[2], 0.0]).flat_map(f32::to_le_bytes).collect();
-        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = self.image_buffer(bytes.len() as u64);
+        self.queue.write_buffer(&buffer, 0, &bytes);
+        GpuRgb { buffer, width: image.width as u32, height: image.height as u32, pool: self.pool.clone() }
+    }
+
+    /// An image buffer of `size` bytes, from the pool if one is free.
+    fn image_buffer(&self, size: u64) -> wgpu::Buffer {
+        if let Ok(mut pool) = self.pool.lock()
+            && let Some(i) = pool.iter().position(|b| b.size() == size)
+        {
+            return pool.swap_remove(i);
+        }
+        self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flip rgb"),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        GpuRgb { buffer, width: image.width as u32, height: image.height as u32 }
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     }
 
     /// A frame's linear BT.2020 working texture (`crate::display`) as linear BT.709 RGB, with
     /// colors outside BT.709 clamped (D-78).
     pub fn from_working(&self, working: &wgpu::TextureView, width: u32, height: u32) -> GpuRgb {
-        let buffer = self.storage(u64::from(width * height) * 16, "flip rgb");
+        let buffer = self.image_buffer(u64::from(width * height) * 16);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let m = crate::view::working_to_display().0;
         let mut p = params(width, height, 0, 0, 0.0, 0.0, 0);
@@ -92,12 +128,12 @@ impl FlipKernels {
             grid(width, height),
         );
         self.queue.submit([encoder.finish()]);
-        GpuRgb { buffer, width, height }
+        GpuRgb { buffer, width, height, pool: self.pool.clone() }
     }
 
     /// Reads an image back (for HDR exposures, which need the reference's median luminance).
     pub fn download(&self, image: &GpuRgb) -> RgbImage {
-        let bytes = self.read(&image.buffer, image.buffer.size());
+        let bytes = self.read(&mut self.scratch.lock(), &image.buffer, image.buffer.size());
         let px = bytes
             .as_chunks::<16>()
             .0
@@ -132,11 +168,11 @@ impl FlipKernels {
         };
         let (spatial_buf, feature_buf) = (filter_buffer(&spatial), filter_buffer(&feature));
         let (spatial_taps, feature_taps) = (ycx.len() as u32, (feature.len() / 4) as u32);
-        let vec4 = |label| self.storage(n * 16, label);
-        let (r_ycc, t_ycc, r_tmp, t_tmp) =
-            (vec4("flip ref"), vec4("flip test"), vec4("flip ref tmp"), vec4("flip test tmp"));
-        let color = self.storage(n * 4, "flip color");
-        let error = self.storage(n * 4, "flip error");
+        let mut scratch = self.scratch.lock();
+        let (r_ycc, t_ycc) = (scratch.storage("flip ref", 0, n * 16), scratch.storage("flip test", 0, n * 16));
+        let (r_tmp, t_tmp) = (scratch.storage("flip ref tmp", 0, n * 16), scratch.storage("flip test tmp", 0, n * 16));
+        let color = scratch.storage("flip color", 0, n * 4);
+        let error = scratch.storage("flip error", 0, n * 4);
         let cmax = flip::max_distance();
         let pccmax = flip::GPC * cmax;
 
@@ -171,7 +207,7 @@ impl FlipKernels {
         let groups = (w * h).div_ceil(256);
         let groups_x = groups.min(65535);
         let groups_y = groups.div_ceil(groups_x);
-        let partials = self.storage(u64::from(groups_x * groups_y) * 4, "flip partials");
+        let partials = scratch.storage("flip partials", 0, u64::from(groups_x * groups_y) * 4);
         let p = params(w, h, 0, 0, 0.0, 0.0, groups_x);
         self.dispatch(
             &mut encoder,
@@ -181,18 +217,9 @@ impl FlipKernels {
             (groups_x, groups_y),
         );
         self.queue.submit([encoder.finish()]);
-        let bytes = self.read(&partials, u64::from(groups) * 4);
+        let bytes = self.read(&mut scratch, &partials, u64::from(groups) * 4);
         let sum: f64 = bytes.as_chunks::<4>().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).sum();
         sum / n as f64
-    }
-
-    fn storage(&self, size: u64, label: &str) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: size.max(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
     }
 
     fn dispatch(
@@ -229,23 +256,18 @@ impl FlipKernels {
     }
 
     /// Copies `size` bytes of `buffer` back after the work submitted so far.
-    fn read(&self, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("flip readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+    fn read(&self, scratch: &mut ScratchGuard, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        let readback = scratch.readback("flip readback", 0, size);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size);
         self.queue.submit([encoder.finish()]);
         let (tx, rx) = mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        readback.slice(..size).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().expect("map callback ran").expect("mapping FLIP results");
-        let bytes = readback.slice(..).get_mapped_range().expect("mapped above").to_vec();
+        let bytes = readback.slice(..size).get_mapped_range().expect("mapped above").to_vec();
         readback.unmap();
         bytes
     }
