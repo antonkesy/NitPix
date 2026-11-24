@@ -8,7 +8,7 @@
 use std::sync::Mutex;
 
 use eframe::{egui, egui_wgpu};
-use nitpix_gpu::view::{GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer};
+use nitpix_gpu::view::{DisplaySettings, GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer};
 
 use crate::session::{Layout, Session, SharedView, SplitKind};
 use crate::slot::Align;
@@ -71,6 +71,7 @@ pub fn layer(
     source: [u32; 2],
     align: &Align,
     clip: Option<HalfPlane>,
+    display: DisplaySettings,
 ) -> ViewLayer {
     let k = ratio(reference, source, align);
     // source = ((p - rect_center) / zoom + center - align_offset) / k
@@ -82,6 +83,7 @@ pub fn layer(
         src_size: source,
         clip,
         grid: geom.zoom * k >= GRID_ZOOM,
+        display,
     }
 }
 
@@ -147,7 +149,8 @@ pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
 
 /// Paint callback drawing a cell's layers with NitPix's own view shader.
 struct ViewCallback {
-    layers: Vec<(wgpu::TextureView, ViewLayer)>,
+    /// Per layer: the frame's working and code textures, and how to draw them.
+    layers: Vec<(wgpu::TextureView, wgpu::TextureView, ViewLayer)>,
     prepared: Mutex<Vec<PreparedLayer>>,
 }
 
@@ -161,7 +164,11 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(renderer) = resources.get::<ViewRenderer>() {
-            let prepared = self.layers.iter().map(|(view, layer)| renderer.prepare(device, view, layer)).collect();
+            let prepared = self
+                .layers
+                .iter()
+                .map(|(working, codes, layer)| renderer.prepare(device, working, codes, layer))
+                .collect();
             *self.prepared.lock().expect("not poisoned") = prepared;
         }
         Vec::new()
@@ -274,6 +281,12 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         }
         if response.double_clicked() {
             session.view = SharedView::default();
+        } else if response.clicked()
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            // Pin the clicked position for the inspector (R-38).
+            let r = geom.reference_at(egui::pos2(p.x * ppp, p.y * ppp));
+            session.pin = Some([r.x, r.y]);
         }
         // Re-resolve after interaction so this frame draws the new view.
         let geom = ViewGeom::new(px_rect, &session.view, reference);
@@ -298,7 +311,12 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         for (i, clip) in &layers {
             let Some(slot) = session.slots.get(*i) else { continue };
             let (Some(shown), Some(size)) = (&slot.shown, slot.size()) else { continue };
-            drawn.push((shown.display.view.clone(), layer(&geom, reference, size, &slot.align, *clip)));
+            let display = session.display_settings(*i);
+            drawn.push((
+                shown.display.working_view.clone(),
+                shown.display.codes_view.clone(),
+                layer(&geom, reference, size, &slot.align, *clip, display),
+            ));
         }
         if !drawn.is_empty() {
             let callback = ViewCallback { layers: drawn, prepared: Mutex::new(Vec::new()) };
@@ -306,19 +324,22 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         }
 
         let painter = ui.painter().with_clip_rect(cell_rect);
-        // Outline the hovered pixel of each source (R-10).
-        if let Some(h) = hover.filter(|_| pointer.is_some_and(|p| rect.contains(p))) {
+        // Outline the hovered pixel (yellow) and the pinned one (cyan) of each source (R-10, R-38).
+        let hovered =
+            hover.filter(|_| pointer.is_some_and(|p| rect.contains(p))).map(|h| (h.reference, egui::Color32::YELLOW));
+        let pinned = session.pin.map(|p| (egui::vec2(p[0], p[1]), egui::Color32::from_rgb(0, 220, 255)));
+        for (position, color) in hovered.into_iter().chain(pinned) {
             for (i, _) in &layers {
                 let Some(slot) = session.slots.get(*i) else { continue };
                 let Some(size) = slot.size() else { continue };
                 if geom.zoom * ratio(reference, size, &slot.align) < OUTLINE_ZOOM {
                     continue;
                 }
-                let s = source_at(h.reference, reference, size, &slot.align).floor();
+                let s = source_at(position, reference, size, &slot.align).floor();
                 let min = geom.screen_of(reference_of(s, reference, size, &slot.align));
                 let max = geom.screen_of(reference_of(s + egui::vec2(1.0, 1.0), reference, size, &slot.align));
                 let r = egui::Rect::from_min_max((min.to_vec2() / ppp).to_pos2(), (max.to_vec2() / ppp).to_pos2());
-                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::YELLOW), egui::StrokeKind::Outside);
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, color), egui::StrokeKind::Outside);
             }
         }
         if let Some((_, plane_b)) = divider {
@@ -422,7 +443,7 @@ mod tests {
         assert!((uhd - hd * 2.0).length() < 1e-3, "{hd:?} vs {uhd:?}");
         // The view shader's layers agree with that mapping.
         for (size, expected) in [([1920u32, 1080u32], hd), ([3840, 2160], uhd)] {
-            let l = layer(&g, [1920, 1080], size, &align, None);
+            let l = layer(&g, [1920, 1080], size, &align, None, DisplaySettings::default());
             let s = egui::vec2(p.x * l.scale + l.offset[0], p.y * l.scale + l.offset[1]);
             assert!((s - expected).length() < 1e-3, "{s:?} vs {expected:?}");
         }
@@ -431,13 +452,14 @@ mod tests {
     #[test]
     fn r_08_zoom_is_nearest_with_grid_at_64x_and_per_source() {
         let g = geom(64.0, [960.0, 540.0]);
-        let hd = layer(&g, [1920, 1080], [1920, 1080], &Align::default(), None);
-        let uhd = layer(&g, [1920, 1080], [3840, 2160], &Align::default(), None);
+        let d = DisplaySettings::default();
+        let hd = layer(&g, [1920, 1080], [1920, 1080], &Align::default(), None, d);
+        let uhd = layer(&g, [1920, 1080], [3840, 2160], &Align::default(), None, d);
         assert!((hd.scale - 1.0 / 64.0).abs() < 1e-9 && (uhd.scale - 2.0 / 64.0).abs() < 1e-9);
         assert!(hd.grid && uhd.grid, "both are at >= 8x of their own pixels");
         // At 4x reference zoom the 4K source is only at 2x: no grid.
         let g = geom(4.0, [960.0, 540.0]);
-        assert!(!layer(&g, [1920, 1080], [3840, 2160], &Align::default(), None).grid);
+        assert!(!layer(&g, [1920, 1080], [3840, 2160], &Align::default(), None, d).grid);
     }
 
     #[test]

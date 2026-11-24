@@ -1,10 +1,47 @@
 //! CPU reference for `shaders/view.wgsl` (rule 9).
 
-use super::ViewLayer;
+use nitpix_core::colorimetry::{srgb_eotf, srgb_oetf, tone_map};
+
+use super::{Channel, DisplaySettings, ViewLayer, working_to_display};
+
+/// A source's two textures as the view shader sees them, one `[f32; 4]` per pixel.
+pub struct Textures<'a> {
+    /// Relative linear BT.2020 light and alpha.
+    pub working: &'a [[f32; 4]],
+    /// Normalized code values and alpha.
+    pub codes: &'a [[f32; 4]],
+}
+
+/// The display value of one source pixel's working/code values (no grid, no checkerboard): what
+/// the inspector reports as display RGB, 0..1 (R-38). Also returns the alpha to composite with.
+pub fn display(working: [f32; 4], codes: [f32; 4], settings: &DisplaySettings) -> ([f32; 3], f32) {
+    match settings.channel {
+        Channel::A => ([working[3]; 3], 1.0),
+        Channel::Y => ([codes[0]; 3], 1.0),
+        Channel::U => ([codes[1]; 3], 1.0),
+        Channel::V => ([codes[2]; 3], 1.0),
+        channel => {
+            let exposure = 2f32.powf(settings.exposure_ev);
+            let mut rgb = [working[0], working[1], working[2]].map(|v| v * exposure);
+            if let Some(peak) = settings.tone_map_peak.filter(|&p| p > 0.0) {
+                rgb = tone_map(rgb, peak);
+            }
+            let disp = working_to_display().apply(rgb).map(|v| v.clamp(0.0, 1.0));
+            let (lin, alpha) = match channel {
+                Channel::R => ([disp[0]; 3], 1.0),
+                Channel::G => ([disp[1]; 3], 1.0),
+                Channel::B => ([disp[2]; 3], 1.0),
+                Channel::Luma => ([0.2126 * disp[0] + 0.7152 * disp[1] + 0.0722 * disp[2]; 3], 1.0),
+                _ => (disp, working[3]),
+            };
+            (lin.map(srgb_oetf), alpha)
+        }
+    }
+}
 
 /// The color the view shader writes at framebuffer pixel center `pos`, or `None` where it
-/// discards. `rgba` is the source's display texture, tightly packed RGBA8.
-pub fn shade(rgba: &[u8], layer: &ViewLayer, pos: [f32; 2], srgb_target: bool) -> Option<[f32; 4]> {
+/// discards.
+pub fn shade(textures: &Textures, layer: &ViewLayer, pos: [f32; 2], srgb_target: bool) -> Option<[f32; 4]> {
     if layer.clip.is_some_and(|clip| !clip.contains(pos)) {
         return None;
     }
@@ -13,41 +50,41 @@ pub fn shade(rgba: &[u8], layer: &ViewLayer, pos: [f32; 2], srgb_target: bool) -
     if src[0] < 0.0 || src[1] < 0.0 || src[0] >= w || src[1] >= h {
         return None;
     }
-    let texel = |x: i32, y: i32| -> [f32; 4] {
-        let i = (y as usize * layer.src_size[0] as usize + x as usize) * 4;
-        std::array::from_fn(|c| f32::from(rgba[i + c]) / 255.0)
-    };
-    let mut color = if layer.scale <= 1.0 {
-        texel(src[0].floor() as i32, src[1].floor() as i32)
+    let at = |x: i32, y: i32| (y as usize) * layer.src_size[0] as usize + x as usize;
+    let (working, codes) = if layer.scale <= 1.0 {
+        let i = at(src[0].floor() as i32, src[1].floor() as i32);
+        (textures.working[i], textures.codes[i])
     } else {
         let half = 0.5 * layer.scale;
         let lo = [(src[0] - half).max(0.0), (src[1] - half).max(0.0)];
         let hi = [(src[0] + half).min(w), (src[1] + half).min(h)];
-        let mut sum = [0.0f32; 4];
-        let mut area = 0.0f32;
+        let (mut sw, mut sc, mut area) = ([0.0f32; 4], [0.0f32; 4], 0.0f32);
         let mut y = lo[1].floor() as i32;
         while (y as f32) < hi[1] {
             let wy = hi[1].min((y + 1) as f32) - lo[1].max(y as f32);
             let mut x = lo[0].floor() as i32;
             while (x as f32) < hi[0] {
                 let wx = hi[0].min((x + 1) as f32) - lo[0].max(x as f32);
-                let t = texel(x, y);
+                let i = at(x, y);
                 for c in 0..4 {
-                    sum[c] += t[c] * wx * wy;
+                    sw[c] += textures.working[i][c] * wx * wy;
+                    sc[c] += textures.codes[i][c] * wx * wy;
                 }
                 area += wx * wy;
                 x += 1;
             }
             y += 1;
         }
-        sum.map(|s| s / area)
+        (sw.map(|v| v / area), sc.map(|v| v / area))
     };
+    let (rgb, alpha) = display(working, codes, &layer.display);
+    let mut color = [rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0), alpha];
     if color[3] < 1.0 {
         let cell = [(pos[0] / 8.0).floor() as i32, (pos[1] / 8.0).floor() as i32];
         let checker = if (cell[0] + cell[1]) & 1 == 0 { 0.6 } else { 0.4 };
-        let alpha = color[3];
+        let a = color[3];
         for c in &mut color[..3] {
-            *c = checker + (*c - checker) * alpha;
+            *c = checker + (*c - checker) * a;
         }
         color[3] = 1.0;
     }
@@ -61,7 +98,7 @@ pub fn shade(rgba: &[u8], layer: &ViewLayer, pos: [f32; 2], srgb_target: bool) -
     }
     if srgb_target {
         for c in &mut color[..3] {
-            *c = if *c <= 0.04045 { *c / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) };
+            *c = srgb_eotf(*c);
         }
     }
     Some(color)
@@ -73,50 +110,93 @@ mod tests {
     use crate::view::HalfPlane;
 
     fn layer(scale: f32) -> ViewLayer {
-        ViewLayer { scale, offset: [0.0, 0.0], src_size: [2, 2], clip: None, grid: false }
+        ViewLayer {
+            scale,
+            offset: [0.0, 0.0],
+            src_size: [2, 2],
+            clip: None,
+            grid: false,
+            display: DisplaySettings::default(),
+        }
     }
 
-    const CHECKER: [u8; 16] = [0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255];
+    // Linear black and white in a 2×2 checker; codes mirror it.
+    const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+    const CHECKER: [[f32; 4]; 4] = [BLACK, WHITE, WHITE, BLACK];
+
+    fn textures() -> Textures<'static> {
+        Textures { working: &CHECKER, codes: &CHECKER }
+    }
+
+    fn close(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
 
     #[test]
     fn r_08_nearest_when_magnified() {
-        let l = layer(0.25); // 4x zoom
-        assert_eq!(shade(&CHECKER, &l, [0.5, 0.5], false), Some([0.0, 0.0, 0.0, 1.0]));
-        assert_eq!(shade(&CHECKER, &l, [4.5, 0.5], false), Some([1.0, 1.0, 1.0, 1.0]));
-        assert_eq!(shade(&CHECKER, &l, [8.5, 0.5], false), None);
+        let l = layer(0.25);
+        assert!(close(shade(&textures(), &l, [0.5, 0.5], false).unwrap(), BLACK));
+        assert!(close(shade(&textures(), &l, [4.5, 0.5], false).unwrap(), WHITE));
+        assert_eq!(shade(&textures(), &l, [8.5, 0.5], false), None);
     }
 
     #[test]
-    fn d_07_area_average_when_minified() {
-        // One screen pixel covering the whole 2x2 checker averages to 50 % gray.
-        let l = layer(2.0);
-        let c = shade(&CHECKER, &l, [0.5, 0.5], false).unwrap();
-        assert!((c[0] - 0.5).abs() < 1e-6 && c[3] == 1.0, "{c:?}");
+    fn d_07_area_average_is_in_linear_light() {
+        // Half black, half white averages to linear 0.5, which sRGB encodes to ~0.735.
+        let c = shade(&textures(), &layer(2.0), [0.5, 0.5], false).unwrap();
+        assert!((c[0] - srgb_oetf(0.5)).abs() < 1e-5, "{c:?}");
+    }
+
+    #[test]
+    fn r_15_exposure_and_tone_mapping() {
+        let mut l = layer(0.25);
+        l.display.exposure_ev = -1.0;
+        let c = shade(&textures(), &l, [4.5, 0.5], false).unwrap();
+        assert!((c[0] - srgb_oetf(0.5)).abs() < 1e-5);
+        // A highlight at 4× reference white maps to white with tone mapping at peak 4.
+        let bright = [[4.0, 4.0, 4.0, 1.0]; 4];
+        let t = Textures { working: &bright, codes: &bright };
+        l.display = DisplaySettings { tone_map_peak: Some(4.0), ..Default::default() };
+        assert!(close(shade(&t, &l, [0.5, 0.5], false).unwrap(), WHITE));
+    }
+
+    #[test]
+    fn r_14_channels() {
+        let px = [[0.2, 0.5, 0.8, 0.25]; 4];
+        let codes = [[0.1, 0.3, 0.7, 0.25]; 4];
+        let t = Textures { working: &px, codes: &codes };
+        let mut l = layer(1.0);
+        for (channel, expected) in [(Channel::Y, 0.1), (Channel::U, 0.3), (Channel::V, 0.7), (Channel::A, 0.25)] {
+            l.display.channel = channel;
+            let c = shade(&t, &l, [0.5, 0.5], false).unwrap();
+            assert!((c[0] - expected).abs() < 1e-6 && c[0] == c[2] && c[3] == 1.0, "{channel:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn r_01_alpha_over_checkerboard() {
+        let half = [[1.0, 1.0, 1.0, 0.5]; 1];
+        let t = Textures { working: &half, codes: &half };
+        let l = ViewLayer { src_size: [1, 1], ..layer(1.0) };
+        let c = shade(&t, &l, [0.5, 0.5], false).unwrap();
+        assert!((c[0] - 0.8).abs() < 1e-6 && c[3] == 1.0, "{c:?}");
     }
 
     #[test]
     fn r_06_clip_discards_the_other_side() {
         let mut l = layer(0.25);
         l.clip = Some(HalfPlane { normal: [1.0, 0.0], d: 4.0 });
-        assert_eq!(shade(&CHECKER, &l, [3.5, 0.5], false), None);
-        assert!(shade(&CHECKER, &l, [4.5, 0.5], false).is_some());
-    }
-
-    #[test]
-    fn r_01_alpha_over_checkerboard() {
-        let half = [255u8, 255, 255, 128];
-        let l = ViewLayer { scale: 1.0, offset: [0.0, 0.0], src_size: [1, 1], clip: None, grid: false };
-        let c = shade(&half, &l, [0.5, 0.5], false).unwrap();
-        // White at ~50 % over the light square (0.6).
-        assert!((c[0] - (0.6 + 0.4 * 128.0 / 255.0)).abs() < 1e-6 && c[3] == 1.0, "{c:?}");
+        assert_eq!(shade(&textures(), &l, [3.5, 0.5], false), None);
+        assert!(shade(&textures(), &l, [4.5, 0.5], false).is_some());
     }
 
     #[test]
     fn r_09_grid_darkens_pixel_edges() {
         let mut l = layer(1.0 / 16.0);
         l.grid = true;
-        let edge = shade(&CHECKER, &l, [16.5, 8.5], false).unwrap();
-        let inside = shade(&CHECKER, &l, [24.5, 8.5], false).unwrap();
+        let edge = shade(&textures(), &l, [16.5, 8.5], false).unwrap();
+        let inside = shade(&textures(), &l, [24.5, 8.5], false).unwrap();
         assert!(edge[0] < inside[0], "{edge:?} vs {inside:?}");
     }
 }

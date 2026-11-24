@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
+use nitpix_gpu::view::{Channel, DisplaySettings};
 use nitpix_media::OpenOptions;
 
 use crate::slot::{Gpu, Slot};
@@ -75,6 +76,21 @@ pub struct SharedView {
     pub center: Option<[f32; 2]>,
 }
 
+/// How every view displays its sources (R-14, R-15).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayOptions {
+    pub channel: Channel,
+    pub exposure_ev: f32,
+    /// Tone map HDR (PQ/HLG) sources to the SDR display; SDR sources are never tone mapped.
+    pub tone_map: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self { channel: Channel::Color, exposure_ev: 0.0, tone_map: true }
+    }
+}
+
 pub struct Session {
     pub slots: Vec<Slot>,
     /// The slot whose frames drive the timeline, frame stepping and the slider.
@@ -90,6 +106,10 @@ pub struct Session {
     pub loop_a: Option<f64>,
     pub loop_b: Option<f64>,
     pub looping: bool,
+    pub display: DisplayOptions,
+    /// A pinned position in reference pixels: the inspector shows it instead of the hovered
+    /// pixel, across frames and zoom (R-38).
+    pub pin: Option<[f32; 2]>,
     /// Wall clock and timeline time when playback (re)started.
     clock: Option<(Instant, f64)>,
 }
@@ -108,6 +128,8 @@ impl Default for Session {
             loop_a: None,
             loop_b: None,
             looping: false,
+            display: DisplayOptions::default(),
+            pin: None,
             clock: None,
         }
     }
@@ -159,6 +181,17 @@ impl Session {
         fix(&mut self.split.a);
         fix(&mut self.split.b);
         self.seek(self.time);
+    }
+
+    /// The display settings for slot `index`'s current frame.
+    pub fn display_settings(&self, index: usize) -> DisplaySettings {
+        let slot = &self.slots[index];
+        let hdr = slot.shown.as_ref().is_some_and(|s| s.display.conversion.is_hdr());
+        DisplaySettings {
+            channel: self.display.channel,
+            exposure_ev: self.display.exposure_ev,
+            tone_map_peak: (self.display.tone_map && hdr).then(|| slot.tone_map_peak()),
+        }
     }
 
     pub fn reference(&self) -> Option<&Slot> {

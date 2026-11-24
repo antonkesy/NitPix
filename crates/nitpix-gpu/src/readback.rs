@@ -38,10 +38,24 @@ pub fn clear_and_read_back(ctx: &GpuContext, width: u32, height: u32, color: wgp
 
 /// Reads an `Rgba8Unorm` texture back as tightly packed RGBA8 rows.
 pub fn read_rgba8(ctx: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<u8>, Error> {
-    const BYTES_PER_PIXEL: u32 = 4;
+    read_bytes(ctx, texture, 4)
+}
+
+/// Reads an `Rgba16Float` texture back as one `[f32; 4]` per pixel, row by row.
+pub fn read_rgba16f(ctx: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<[f32; 4]>, Error> {
+    let bytes = read_bytes(ctx, texture, 8)?;
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|p| std::array::from_fn(|c| nitpix_core::f16_to_f32(u16::from_le_bytes([p[2 * c], p[2 * c + 1]]))))
+        .collect())
+}
+
+fn read_bytes(ctx: &GpuContext, texture: &wgpu::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, Error> {
     let size = texture.size();
     let (width, height) = (size.width, size.height);
-    let row_bytes = width * BYTES_PER_PIXEL;
+    let row_bytes = width * bytes_per_pixel;
     let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback buffer"),

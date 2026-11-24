@@ -3,9 +3,11 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use nitpix_core::{GpuHandle, SourceTiming};
+use nitpix_core::colorimetry::HDR_WHITE_NITS;
+use nitpix_core::{ColorInfo, ColorRange, GpuHandle, Matrix, Primaries, SourceTiming, Transfer};
 use nitpix_gpu::display::{DisplayConverter, DisplayTexture};
 use nitpix_media::{Command, DecodedFrame, Event, MediaInfo, OpenOptions, SourceWorker};
 
@@ -39,6 +41,32 @@ impl Default for Align {
     }
 }
 
+/// The user's color description for a source, overriding the file's tags field by field (R-16).
+/// `None` keeps what the file says.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorOverride {
+    pub primaries: Option<Primaries>,
+    pub transfer: Option<Transfer>,
+    pub matrix: Option<Matrix>,
+    pub range: Option<ColorRange>,
+}
+
+impl ColorOverride {
+    pub fn apply(&self, color: ColorInfo) -> ColorInfo {
+        ColorInfo {
+            primaries: self.primaries.unwrap_or(color.primaries),
+            transfer: self.transfer.unwrap_or(color.transfer),
+            matrix: self.matrix.unwrap_or(color.matrix),
+            range: self.range.unwrap_or(color.range),
+            chroma_location: color.chroma_location,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 pub struct Slot {
     pub path: PathBuf,
     pub info: Option<MediaInfo>,
@@ -55,12 +83,19 @@ pub struct Slot {
     queue: VecDeque<(DecodedFrame, Option<GpuHandle>)>,
     /// Frames shown while playing, for scripted checks.
     presented: u64,
+    /// Shared with the decode thread, which converts frames with it.
+    color_override: Arc<Mutex<ColorOverride>>,
 }
 
 impl Slot {
     pub fn open(path: PathBuf, options: OpenOptions, gpu: &Gpu, ctx: &egui::Context) -> Self {
         let converter = DisplayConverter::new(&gpu.device, &gpu.queue);
-        let hook = Box::new(move |frame: &DecodedFrame| converter.convert(&frame.frame).map(GpuHandle::new));
+        let color_override = Arc::new(Mutex::new(ColorOverride::default()));
+        let shared = color_override.clone();
+        let hook = Box::new(move |frame: &DecodedFrame| {
+            let color = shared.lock().map_or(frame.frame.color, |o| o.apply(frame.frame.color));
+            converter.convert(&frame.frame, &color).map(GpuHandle::new)
+        });
         let repaint = ctx.clone();
         let worker = SourceWorker::spawn(path.clone(), options, Some(hook), move || repaint.request_repaint());
         Self {
@@ -76,6 +111,7 @@ impl Slot {
             playing: false,
             queue: VecDeque::new(),
             presented: 0,
+            color_override,
         }
     }
 
@@ -101,6 +137,33 @@ impl Slot {
         }
         self.requested = Some(number);
         self.restart(Command::Show { number });
+    }
+
+    pub fn color_override(&self) -> ColorOverride {
+        self.color_override.lock().map(|o| *o).unwrap_or_default()
+    }
+
+    /// Changes the color override and converts the shown frame again (R-16).
+    pub fn set_color_override(&mut self, value: ColorOverride) {
+        if let Ok(mut o) = self.color_override.lock() {
+            *o = value;
+        }
+        if let Some(n) = self.shown.as_ref().map(|s| s.frame.meta.number).filter(|_| !self.playing) {
+            self.requested = None;
+            self.show(n);
+        }
+    }
+
+    /// Relative peak for tone mapping (R-15): the mastering display's peak, else MaxCLL, else
+    /// 1000 cd/m² (D-63).
+    pub fn tone_map_peak(&self) -> f32 {
+        let hdr = self.info.as_ref().map(|i| &i.video.hdr);
+        let nits = hdr
+            .and_then(|h| h.mastering_display.map(|m| m.max_luminance.as_f64() as f32))
+            .filter(|&n| n > 0.0)
+            .or_else(|| hdr.and_then(|h| h.content_light.map(|c| c.max_cll as f32)).filter(|&n| n > 0.0))
+            .unwrap_or(1000.0);
+        nits / HDR_WHITE_NITS
     }
 
     /// Decodes `from..=last` in order for playback.

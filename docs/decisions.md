@@ -353,3 +353,18 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 ### D-61 · AVIF alpha is not shown yet · Default
 - **Context:** AVIF keeps alpha in a separate auxiliary image, and FFmpeg 8.1 decodes only the color image through the normal path.
 - **Decision:** AVIF images show their color planes, decoded and tested like video; their alpha is ignored for now. Merging the alpha item comes when it's needed, e.g. through FFmpeg's stream groups or libavif.
+
+## M3
+
+### D-62 · Relative linear light and the two-step display path · Default
+- **Decision:**
+  - Linear light is relative, with 1.0 = reference white: 100 cd/m² for SDR transfers, 203 cd/m² (BT.2408) for PQ and HLG.
+  - EOTFs: SDR BT.709 video uses BT.1886 (gamma 2.4). sRGB and gamma 2.2 use their own curves. HLG uses its OOTF for a 1000 cd/m² display (system gamma 1.2). PQ codes above 1 saturate at 10 000 cd/m².
+  - **Decode thread:** linear light in BT.2020, plus normalized code values for channel views, both in `Rgba16Float`.
+  - **View shader:** exposure, tone mapping, BT.709/sRGB display primaries, sRGB encoding. Area averaging below 1× happens in linear light.
+  - All the math lives in `nitpix-core::colorimetry`, mirrored in `color.wgsl`.
+
+### D-63 · Tone mapping · Default
+- **Decision:** For PQ/HLG sources only, with a toggle: extended Reinhard on max(R, G, B), which keeps hue.
+  - The peak comes from the mastering display's maximum luminance, else MaxCLL, else 1000 cd/m², divided by 203.
+  - That peak maps to display white. SDR sources are never tone mapped.

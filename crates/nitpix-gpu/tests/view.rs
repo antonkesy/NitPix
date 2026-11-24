@@ -1,67 +1,62 @@
 //! The view shader against its CPU reference (rule 9): nearest above 1×, area filter below 1×,
-//! pixel grid and split clipping (R-06, R-08, R-09, D-07).
+//! pixel grid, split clipping, alpha, channels, exposure and tone mapping (R-01, R-06, R-08,
+//! R-09, R-14, R-15, D-07).
 
-use std::sync::OnceLock;
+mod common;
 
-use nitpix_gpu::view::{HalfPlane, ViewLayer, ViewRenderer, reference};
-use nitpix_gpu::{AdapterPreference, GpuContext, read_rgba8};
+use common::{Rng, context, f32_to_f16_bits};
+use nitpix_core::f16_to_f32;
+use nitpix_gpu::read_rgba8;
+use nitpix_gpu::view::reference::{Textures, shade};
+use nitpix_gpu::view::{Channel, DisplaySettings, HalfPlane, ViewLayer, ViewRenderer};
 
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const CLEAR: [u8; 4] = [7, 11, 13, 255];
 const MAX_ABS_ERROR: u8 = 1;
+const SIZE: [u32; 2] = [23, 17];
 
-/// One context per process (D-46).
-fn context() -> &'static GpuContext {
-    static CONTEXT: OnceLock<GpuContext> = OnceLock::new();
-    CONTEXT.get_or_init(|| {
-        GpuContext::new_headless(AdapterPreference::Software)
-            .or_else(|e| {
-                if std::env::var_os("NITPIX_REQUIRE_SOFTWARE_ADAPTER").is_some_and(|v| v == "1") {
-                    Err(e)
-                } else {
-                    GpuContext::new_headless(AdapterPreference::HighPerformance)
-                }
-            })
-            .expect("a GPU adapter")
-    })
+/// A source: random working (linear, up to `max` with random alpha if asked) and code values,
+/// rounded to f16 as the GPU stores them.
+struct Source {
+    working: wgpu::Texture,
+    codes: wgpu::Texture,
+    working_values: Vec<[f32; 4]>,
+    code_values: Vec<[f32; 4]>,
 }
 
-fn source(width: u32, height: u32) -> (wgpu::Texture, Vec<u8>) {
-    source_with_alpha(width, height, false)
-}
-
-fn source_with_alpha(width: u32, height: u32, random_alpha: bool) -> (wgpu::Texture, Vec<u8>) {
+fn source(max: f32, random_alpha: bool) -> Source {
     let ctx = context();
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    let pixels: Vec<u8> = (0..width * height * 4)
-        .map(|i| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            if i % 4 == 3 && !random_alpha { 255 } else { state as u8 }
-        })
-        .collect();
-    let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("source"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    ctx.queue.write_texture(
-        texture.as_image_copy(),
-        &pixels,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-        texture.size(),
-    );
-    (texture, pixels)
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let n = (SIZE[0] * SIZE[1]) as usize;
+    let mut random = |scale: f32| f16_to_f32(f32_to_f16_bits((rng.next() % 10_000) as f32 / 10_000.0 * scale));
+    let working_values: Vec<[f32; 4]> =
+        (0..n).map(|_| [random(max), random(max), random(max), if random_alpha { random(1.0) } else { 1.0 }]).collect();
+    let code_values: Vec<[f32; 4]> = (0..n).map(|_| [random(1.0), random(1.0), random(1.0), 1.0]).collect();
+    let upload = |values: &[[f32; 4]]| {
+        let bytes: Vec<u8> = values.iter().flatten().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("source"),
+            size: wgpu::Extent3d { width: SIZE[0], height: SIZE[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            texture.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE[0] * 8), rows_per_image: Some(SIZE[1]) },
+            texture.size(),
+        );
+        texture
+    };
+    Source { working: upload(&working_values), codes: upload(&code_values), working_values, code_values }
 }
 
 /// Renders `layers` into a `width` × `height` target cleared to `CLEAR`.
-fn render(source: &wgpu::Texture, layers: &[ViewLayer], width: u32, height: u32) -> Vec<u8> {
+fn render(source: &Source, layers: &[ViewLayer], width: u32, height: u32) -> Vec<u8> {
     let ctx = context();
     let renderer = ViewRenderer::new(&ctx.device, TARGET);
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -75,8 +70,9 @@ fn render(source: &wgpu::Texture, layers: &[ViewLayer], width: u32, height: u32)
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let source_view = source.create_view(&Default::default());
-    let prepared: Vec<_> = layers.iter().map(|l| renderer.prepare(&ctx.device, &source_view, l)).collect();
+    let (working, codes) =
+        (source.working.create_view(&Default::default()), source.codes.create_view(&Default::default()));
+    let prepared: Vec<_> = layers.iter().map(|l| renderer.prepare(&ctx.device, &working, &codes, l)).collect();
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     {
         let clear = wgpu::Color {
@@ -103,69 +99,83 @@ fn render(source: &wgpu::Texture, layers: &[ViewLayer], width: u32, height: u32)
     read_rgba8(ctx, &target).unwrap()
 }
 
-fn expected(pixels: &[u8], layers: &[ViewLayer], width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    for y in 0..height {
-        for x in 0..width {
+fn check(name: &str, layers: &[ViewLayer], source: &Source) {
+    let (w, h) = (64, 48);
+    let actual = render(source, layers, w, h);
+    let textures = Textures { working: &source.working_values, codes: &source.code_values };
+    let mut expected = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
             let pos = [x as f32 + 0.5, y as f32 + 0.5];
             // Later layers draw over earlier ones, as in the render pass.
-            let color = layers.iter().rev().find_map(|l| reference::shade(pixels, l, pos, false));
-            match color {
-                Some(c) => out.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)),
-                None => out.extend(CLEAR),
+            match layers.iter().rev().find_map(|l| shade(&textures, l, pos, false)) {
+                Some(c) => expected.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)),
+                None => expected.extend(CLEAR),
             }
         }
     }
-    out
-}
-
-fn check(name: &str, layers: &[ViewLayer]) {
-    check_source(name, layers, source(23, 17));
-}
-
-fn check_source(name: &str, layers: &[ViewLayer], (texture, pixels): (wgpu::Texture, Vec<u8>)) {
-    let (w, h) = (64, 48);
-    let actual = render(&texture, layers, w, h);
-    let expected = expected(&pixels, layers, w, h);
     let worst = actual.iter().zip(&expected).map(|(a, e)| a.abs_diff(*e)).max().unwrap();
     assert!(worst <= MAX_ABS_ERROR, "{name}: max abs error {worst}");
 }
 
 fn layer(scale: f32, offset: [f32; 2]) -> ViewLayer {
-    ViewLayer { scale, offset, src_size: [23, 17], clip: None, grid: false }
+    ViewLayer { scale, offset, src_size: SIZE, clip: None, grid: false, display: DisplaySettings::default() }
 }
 
 #[test]
 fn r_08_nearest_when_magnified() {
-    check("4x", &[layer(0.25, [0.37, -2.21])]);
-    check("1x", &[layer(1.0, [-10.4, -5.3])]);
+    let s = source(1.0, false);
+    check("4x", &[layer(0.25, [0.37, -2.21])], &s);
+    check("1x", &[layer(1.0, [-10.4, -5.3])], &s);
 }
 
 #[test]
 fn d_07_area_filter_when_minified() {
-    check("1/2.7x", &[layer(2.7, [0.13, 0.29])]);
-    check("1/16x", &[layer(16.0, [-100.3, -50.7])]);
+    let s = source(1.0, false);
+    check("1/2.7x", &[layer(2.7, [0.13, 0.29])], &s);
+    check("1/16x", &[layer(16.0, [-100.3, -50.7])], &s);
 }
 
 #[test]
 fn r_09_pixel_grid() {
     let mut l = layer(0.1, [0.37, 0.41]);
     l.grid = true;
-    check("10x grid", &[l]);
+    check("10x grid", &[l], &source(1.0, false));
 }
 
 #[test]
 fn r_06_split_clips_each_side() {
     let mut left = layer(0.5, [0.37, 0.41]);
     let mut right = layer(0.25, [0.13, 0.29]);
-    // Diagonal through the target, both sides of it.
     left.clip = Some(HalfPlane { normal: [-0.6, -0.8], d: -40.0 });
     right.clip = Some(HalfPlane { normal: [0.6, 0.8], d: 40.0 });
-    check("diagonal split", &[left, right]);
+    check("diagonal split", &[left, right], &source(1.0, false));
 }
 
 #[test]
 fn r_01_alpha_over_checkerboard() {
-    check_source("alpha 4x", &[layer(0.25, [0.37, -2.21])], source_with_alpha(23, 17, true));
-    check_source("alpha 1/2.7x", &[layer(2.7, [0.13, 0.29])], source_with_alpha(23, 17, true));
+    let s = source(1.0, true);
+    check("alpha 4x", &[layer(0.25, [0.37, -2.21])], &s);
+    check("alpha 1/2.7x", &[layer(2.7, [0.13, 0.29])], &s);
+}
+
+#[test]
+fn r_14_channels() {
+    let s = source(1.0, true);
+    for channel in Channel::ALL {
+        let mut l = layer(0.5, [0.37, 0.41]);
+        l.display.channel = channel;
+        check(channel.label(), &[l], &s);
+    }
+}
+
+#[test]
+fn r_15_exposure_and_tone_mapping_of_hdr_values() {
+    // Linear values up to 10× reference white, as PQ content produces.
+    let s = source(10.0, false);
+    for (ev, peak) in [(0.0, None), (0.0, Some(4.93)), (-2.0, Some(4.93)), (1.5, None)] {
+        let mut l = layer(0.5, [0.37, 0.41]);
+        l.display = DisplaySettings { exposure_ev: ev, tone_map_peak: peak, ..Default::default() };
+        check(&format!("ev {ev} peak {peak:?}"), &[l], &s);
+    }
 }

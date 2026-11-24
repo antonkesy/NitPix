@@ -1,49 +1,162 @@
-//! Pixel inspector (R-10): the values under the cursor for every slot, in the source's own format
-//! at native bit depth, plus the display RGB.
+//! Pixel inspector (R-10, R-38): for every source, at the pinned or hovered position, the raw
+//! values per plane at native bit depth (and which chroma sample), normalized values, linear-light
+//! RGB, luminance in cd/m², display RGB, the difference to the reference, and a neighbourhood grid.
 
 use eframe::egui;
 use nitpix_core::{PixelFormat, PlaneSample, Sample};
-use nitpix_gpu::display::reference;
+use nitpix_gpu::inspect::{Inspection, inspect, neighbourhood};
 
 use crate::session::Session;
 use crate::views::{Hover, source_at};
 
-pub fn show(ui: &mut egui::Ui, session: &Session, hover: Option<Hover>) {
-    let (Some(hover), Some(reference_size)) = (hover, session.reference_size()) else {
+/// Inspector settings that live between frames.
+pub struct InspectorState {
+    /// Neighbourhood grid size: 0 (off), 5 or 9.
+    pub grid: u32,
+    /// Plane shown in the grid.
+    pub plane: usize,
+}
+
+impl Default for InspectorState {
+    fn default() -> Self {
+        Self { grid: 5, plane: 0 }
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, state: &mut InspectorState) {
+    ui.horizontal(|ui| match session.pin {
+        Some(p) => {
+            ui.label(format!("Pinned at {:.1}, {:.1}", p[0], p[1]));
+            if ui.small_button("Unpin").clicked() {
+                session.pin = None;
+            }
+        }
+        None => {
+            ui.weak("Click an image to pin a pixel.");
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Neighbourhood");
+        for size in [0, 5, 9] {
+            let label = if size == 0 { "off".to_owned() } else { format!("{size}×{size}") };
+            ui.selectable_value(&mut state.grid, size, label);
+        }
+        if state.grid > 0 {
+            ui.label("plane");
+            for p in 0..3 {
+                ui.selectable_value(&mut state.plane, p, format!("{p}"));
+            }
+        }
+    });
+    let position = session.pin.map(|p| egui::vec2(p[0], p[1])).or(hover.map(|h| h.reference));
+    let (Some(position), Some(reference_size)) = (position, session.reference_size()) else {
         ui.weak("Hover over an image to inspect its pixels.");
         return;
     };
+
+    let inspections: Vec<Option<Inspection>> = (0..session.slots.len())
+        .map(|i| {
+            let slot = &session.slots[i];
+            let (shown, size) = (slot.shown.as_ref()?, slot.size()?);
+            let s = source_at(position, reference_size, size, &slot.align).floor();
+            if s.x < 0.0 || s.y < 0.0 {
+                return None;
+            }
+            let settings = session.display_settings(i);
+            inspect(&shown.frame.frame, &shown.display.conversion, &settings, s.x as u32, s.y as u32)
+        })
+        .collect();
+    let reference = inspections.get(session.reference).cloned().flatten();
+
     for (i, slot) in session.slots.iter().enumerate() {
-        let (Some(shown), Some(size)) = (&slot.shown, slot.size()) else { continue };
-        let s = source_at(hover.reference, reference_size, size, &slot.align).floor();
+        let Some(shown) = &slot.shown else { continue };
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong(format!("{}", i + 1));
             ui.label(egui::RichText::new(slot.name()).weak());
-        });
-        let frame = &shown.frame.frame;
-        if s.x < 0.0 || s.y < 0.0 || s.x >= size[0] as f32 || s.y >= size[1] as f32 {
-            ui.label(format!("({}, {}) is outside the image", s.x, s.y));
-            ui.add_space(4.0);
-            continue;
-        }
-        let (x, y) = (s.x as u32, s.y as u32);
-        let Some(samples) = frame.samples_at(x, y) else { continue };
-        egui::Grid::new(("inspect", i)).num_columns(2).show(ui, |ui| {
-            ui.label("Pixel");
-            ui.monospace(format!("{x}, {y}  (frame {})", shown.frame.meta.number));
-            ui.end_row();
-            for sample in &samples {
-                ui.label(plane_name(frame.format, sample.plane));
-                ui.monospace(values(frame.format, sample));
-                ui.end_row();
+            if i == session.reference {
+                ui.weak("(reference)");
             }
-            let rgba = reference::pixel(frame, &shown.display.conversion, x as usize, y as usize);
-            ui.label("Display RGB");
-            ui.monospace(format!("{:3} {:3} {:3}", rgba[0], rgba[1], rgba[2]));
-            ui.end_row();
         });
-        ui.add_space(6.0);
+        let Some(inspection) = &inspections[i] else {
+            ui.label("outside the image");
+            continue;
+        };
+        let frame = &shown.frame.frame;
+        let conversion = &shown.display.conversion;
+        egui::Grid::new(("inspect", i)).num_columns(2).show(ui, |ui| {
+            row(ui, "Pixel", format!("{}, {}  (frame {})", inspection.x, inspection.y, shown.frame.meta.number));
+            for (sample, normalized) in inspection.samples.iter().zip(&inspection.normalized) {
+                let values = values(frame.format, sample);
+                let normalized: Vec<String> = normalized.iter().map(|v| format!("{v:.4}")).collect();
+                row(ui, plane_name(frame.format, sample.plane), format!("{values}   ({})", normalized.join(" ")));
+            }
+            let [r, g, b] = inspection.linear;
+            row(ui, "Linear RGB", format!("{r:.4} {g:.4} {b:.4}"));
+            let nits = if conversion.is_hdr() { "" } else { " (SDR, 100 = white)" };
+            row(ui, "Luminance", format!("{:.2} cd/m²{nits}", inspection.nits));
+            let [r, g, b] = inspection.display;
+            row(ui, "Display RGB", format!("{r:3} {g:3} {b:3}"));
+            if frame.format.has_alpha() {
+                row(ui, "Alpha", format!("{:.4}", inspection.alpha));
+            }
+            if i != session.reference
+                && let Some(reference) = &reference
+            {
+                row(ui, "Δ reference", difference(inspection, reference));
+            }
+        });
+        if state.grid > 0 && state.plane < frame.format.planes().len() {
+            let grid = neighbourhood(frame, state.plane, inspection.x, inspection.y, state.grid);
+            egui::Grid::new(("neighbourhood", i)).spacing([6.0, 2.0]).show(ui, |ui| {
+                let center = state.grid as usize / 2;
+                for (y, row) in grid.iter().enumerate() {
+                    for (x, value) in row.iter().enumerate() {
+                        let text = value.map_or("·".to_owned(), |v| match v {
+                            Sample::Int(v) => v.to_string(),
+                            Sample::Float(f) => format!("{f:.3}"),
+                        });
+                        let text = egui::RichText::new(text).monospace().size(11.0);
+                        ui.label(if x == center && y == center {
+                            text.strong().color(egui::Color32::YELLOW)
+                        } else {
+                            text
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        }
     }
+}
+
+fn row(ui: &mut egui::Ui, key: &str, value: String) {
+    ui.label(egui::RichText::new(key).weak());
+    ui.monospace(value);
+    ui.end_row();
+}
+
+/// Raw differences per plane when the formats match, and the luminance difference.
+fn difference(a: &Inspection, reference: &Inspection) -> String {
+    let mut parts = Vec::new();
+    let same_layout = a.samples.len() == reference.samples.len()
+        && a.samples.iter().zip(&reference.samples).all(|(x, y)| x.values.len() == y.values.len());
+    if same_layout {
+        let raw: Vec<String> = a
+            .samples
+            .iter()
+            .zip(&reference.samples)
+            .flat_map(|(x, y)| x.values.iter().zip(&y.values))
+            .map(|(x, y)| match (x, y) {
+                (Sample::Int(x), Sample::Int(y)) => format!("{:+}", i64::from(*x) - i64::from(*y)),
+                (Sample::Float(x), Sample::Float(y)) => format!("{:+.4}", x - y),
+                _ => "?".into(),
+            })
+            .collect();
+        parts.push(format!("raw {}", raw.join(" ")));
+    }
+    parts.push(format!("{:+.2} cd/m²", a.nits - reference.nits));
+    parts.join(", ")
 }
 
 fn plane_name(format: PixelFormat, plane: usize) -> &'static str {

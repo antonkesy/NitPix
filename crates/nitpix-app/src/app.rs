@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use nitpix_gpu::view::ViewRenderer;
+use nitpix_core::{ColorRange, Matrix, Primaries, Transfer};
+use nitpix_gpu::view::{Channel, ViewRenderer};
 use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
 use crate::info_panel;
-use crate::inspector;
+use crate::inspector::{self, InspectorState};
 use crate::raw_dialog::{self, DialogResult, RawDialog};
 use crate::session::{Layout, MAX_SLOTS, Session, SplitKind};
-use crate::slot::Gpu;
+use crate::slot::{ColorOverride, Gpu};
 use crate::views::{self, Hover, ViewsState};
 
 /// The window background. Shown wherever no panel or image paints over it.
@@ -30,6 +31,8 @@ pub struct Settings {
     pub cycle_layouts: bool,
     /// Start at this zoom (screen pixels per reference pixel) instead of fit.
     pub zoom: Option<f32>,
+    /// Pin the inspector to this reference position (scripted inspector check).
+    pub pin: Option<[f32; 2]>,
 }
 
 pub struct NitPixApp {
@@ -39,6 +42,7 @@ pub struct NitPixApp {
     session: Session,
     views: ViewsState,
     hover: Option<Hover>,
+    inspector: InspectorState,
     raw_dialog: Option<(RawDialog, usize)>,
     path_input: String,
     /// Slot "Open" targets; `slots.len()` means a new slot.
@@ -68,6 +72,7 @@ impl NitPixApp {
             session.layout = layout;
         }
         session.view.zoom = settings.zoom;
+        session.pin = settings.pin;
         Self {
             gpu,
             adapter,
@@ -75,6 +80,7 @@ impl NitPixApp {
             session,
             views: ViewsState::default(),
             hover: None,
+            inspector: InspectorState::default(),
             raw_dialog: None,
             path_input: String::new(),
             open_target: 0,
@@ -214,9 +220,10 @@ impl NitPixApp {
         egui::Panel::right("info").resizable(true).default_size(380.0).min_size(320.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::CollapsingHeader::new("Sources").default_open(true).show(ui, |ui| self.slots_ui(ui));
+                egui::CollapsingHeader::new("Display").default_open(true).show(ui, |ui| self.display_ui(ui));
                 egui::CollapsingHeader::new("Inspector")
                     .default_open(true)
-                    .show(ui, |ui| inspector::show(ui, &self.session, self.hover));
+                    .show(ui, |ui| inspector::show(ui, &mut self.session, self.hover, &mut self.inspector));
                 if let Some(slot) = self.session.slots.get(self.session.active) {
                     let n = self.session.active + 1;
                     if let Some(info) = &slot.info {
@@ -236,6 +243,27 @@ impl NitPixApp {
                 });
             });
         });
+    }
+
+    /// Channel view (R-14), exposure and tone mapping (R-15), for all views.
+    fn display_ui(&mut self, ui: &mut egui::Ui) {
+        let d = &mut self.session.display;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Channel");
+            for channel in Channel::ALL {
+                ui.selectable_value(&mut d.channel, channel, channel.label());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Exposure");
+            ui.add(egui::Slider::new(&mut d.exposure_ev, -8.0..=8.0).step_by(0.1).suffix(" EV"));
+            if ui.small_button("0").on_hover_text("Reset exposure").clicked() {
+                d.exposure_ev = 0.0;
+            }
+        });
+        ui.checkbox(&mut d.tone_map, "Tone map HDR to SDR").on_hover_text(
+            "PQ and HLG sources: the mastering peak (else MaxCLL, else 1000 cd/m²) maps to display white",
+        );
     }
 
     /// One row per source: select, reference, frame offset (R-12), alignment (R-40), close.
@@ -298,6 +326,13 @@ impl NitPixApp {
                         slot.align = Default::default();
                     }
                 });
+                let mut color = slot.color_override();
+                if color_override_ui(ui, i, &mut color) {
+                    slot.set_color_override(color);
+                }
+                if let Some(shown) = &slot.shown {
+                    ui.weak(shown.display.conversion.describe());
+                }
             });
         }
         if let Some(i) = close {
@@ -448,4 +483,82 @@ impl eframe::App for NitPixApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         CLEAR_COLOR.to_normalized_gamma_f32()
     }
+}
+
+/// Per-field override of a source's color tags (R-16). Returns true if anything changed.
+fn color_override_ui(ui: &mut egui::Ui, slot: usize, o: &mut ColorOverride) -> bool {
+    let before = *o;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Color");
+        choice(
+            ui,
+            ("primaries", slot),
+            &mut o.primaries,
+            &[
+                (Primaries::Bt709, "BT.709"),
+                (Primaries::Bt601_625, "BT.601-625"),
+                (Primaries::Bt601_525, "BT.601-525"),
+                (Primaries::Bt2020, "BT.2020"),
+                (Primaries::DciP3, "DCI-P3"),
+                (Primaries::DisplayP3, "Display P3"),
+            ],
+            "primaries",
+        );
+        choice(
+            ui,
+            ("transfer", slot),
+            &mut o.transfer,
+            &[
+                (Transfer::Bt709, "BT.709/1886"),
+                (Transfer::Srgb, "sRGB"),
+                (Transfer::Gamma22, "gamma 2.2"),
+                (Transfer::Pq, "PQ"),
+                (Transfer::Hlg, "HLG"),
+                (Transfer::Linear, "linear"),
+            ],
+            "transfer",
+        );
+        choice(
+            ui,
+            ("matrix", slot),
+            &mut o.matrix,
+            &[
+                (Matrix::Bt709, "BT.709"),
+                (Matrix::Bt601, "BT.601"),
+                (Matrix::Bt2020Ncl, "BT.2020 NCL"),
+                (Matrix::Bt2020Cl, "BT.2020 CL"),
+            ],
+            "matrix",
+        );
+        choice(
+            ui,
+            ("range", slot),
+            &mut o.range,
+            &[(ColorRange::Limited, "limited"), (ColorRange::Full, "full")],
+            "range",
+        );
+        if !o.is_empty() && ui.small_button("From file").clicked() {
+            *o = ColorOverride::default();
+        }
+    });
+    *o != before
+}
+
+/// A combo box with "file" (no override) and the given choices.
+fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut Option<T>,
+    options: &[(T, &str)],
+    what: &str,
+) {
+    let current = value
+        .and_then(|v| options.iter().find(|(o, _)| *o == v))
+        .map_or(format!("{what}: file"), |(_, n)| (*n).to_owned());
+    egui::ComboBox::from_id_salt(id).selected_text(current).show_ui(ui, |ui| {
+        ui.selectable_value(value, None, "from file");
+        for (option, name) in options {
+            ui.selectable_value(value, Some(*option), *name);
+        }
+    });
 }

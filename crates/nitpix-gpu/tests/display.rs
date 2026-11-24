@@ -1,50 +1,25 @@
-//! The display shaders against their CPU reference (rule 9), for every pixel format.
+//! `to_working.wgsl` against its CPU reference (rule 9), for every pixel format and several color
+//! descriptions, including PQ and HLG (R-15).
 //!
-//! Frames are filled with pseudo-random code values, so every part of the value range and every
-//! chroma position is exercised. The CPU reference rounds to nearest; GPUs may round the last bit
-//! differently when storing to RGBA8, so the allowed error is 1.
+//! The GPU writes f16, so values are compared with a relative tolerance of f16 precision plus a
+//! little for transcendental functions.
 
-use std::sync::OnceLock;
+mod common;
 
+use common::{Rng, context};
 use nitpix_core::{
-    ColorInfo, ColorRange, Frame, FrameInfo, FrameStorage, Matrix, PixelFormat, Plane, Rational, Timestamp,
+    ColorInfo, ColorRange, Frame, FrameInfo, FrameStorage, Matrix, PixelFormat, Plane, Primaries, Rational, Timestamp,
+    Transfer,
 };
 use nitpix_gpu::display::{DisplayConverter, reference};
-use nitpix_gpu::{AdapterPreference, GpuContext, read_rgba8};
+use nitpix_gpu::read_rgba16f;
 
-const MAX_ABS_ERROR: u8 = 1;
-
-/// One context for all tests in this process: creating a Vulkan instance while another thread
-/// destroys one crashes inside the system Vulkan loader (D-46).
-fn context() -> &'static GpuContext {
-    static CONTEXT: OnceLock<GpuContext> = OnceLock::new();
-    CONTEXT.get_or_init(|| {
-        GpuContext::new_headless(AdapterPreference::Software)
-            .or_else(|e| {
-                if std::env::var_os("NITPIX_REQUIRE_SOFTWARE_ADAPTER").is_some_and(|v| v == "1") {
-                    Err(e)
-                } else {
-                    GpuContext::new_headless(AdapterPreference::HighPerformance)
-                }
-            })
-            .expect("a GPU adapter")
-    })
+/// f16 has 11 significant bits; allow 3 units in the last place.
+fn close(gpu: f32, cpu: f32) -> bool {
+    (gpu - cpu).abs() <= 3.0 * cpu.abs().max(1e-3) / 2048.0 + 1e-5
 }
 
-/// xorshift, so the test needs no RNG crate and is reproducible.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
-
-/// A frame of random samples valid for `format`: within its bit depth, MSB-aligned for P010,
-/// halfs and floats in [-0.25, 1.25] to exercise clamping.
+/// A frame of random samples valid for `format`.
 fn random_frame(format: PixelFormat, width: u32, height: u32, color: ColorInfo, rng: &mut Rng) -> Frame {
     let planes = (0..format.planes().len())
         .map(|i| {
@@ -56,11 +31,9 @@ fn random_frame(format: PixelFormat, width: u32, height: u32, color: ColorInfo, 
                 let r = rng.next();
                 match format {
                     PixelFormat::Rgba32F => data.extend_from_slice(&((r % 1500) as f32 / 1000.0 - 0.25).to_le_bytes()),
-                    // Positive halfs from 0 up to 2.0 (0x4000).
                     PixelFormat::Rgba16F => data.extend_from_slice(&((r % 0x4000) as u16).to_le_bytes()),
                     f if f.sample_bytes() == 2 => {
-                        let bits = f.bit_depth();
-                        let v = (r % (1 << bits)) as u16;
+                        let v = (r % (1 << f.bit_depth())) as u16;
                         let v = if f == PixelFormat::P010 { v << 6 } else { v };
                         data.extend_from_slice(&v.to_le_bytes());
                     }
@@ -75,45 +48,91 @@ fn random_frame(format: PixelFormat, width: u32, height: u32, color: ColorInfo, 
 }
 
 #[test]
-fn r_10_display_shaders_match_cpu_reference() {
+fn r_15_working_space_matches_cpu_reference() {
     let ctx = context();
     let converter = DisplayConverter::new(&ctx.device, &ctx.queue);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let colors = [
         ColorInfo::default(),
-        ColorInfo { matrix: Matrix::Bt601, range: ColorRange::Full, ..Default::default() },
-        ColorInfo { matrix: Matrix::Bt2020Ncl, range: ColorRange::Limited, ..Default::default() },
+        ColorInfo {
+            matrix: Matrix::Bt601,
+            range: ColorRange::Full,
+            primaries: Primaries::Bt601_525,
+            ..Default::default()
+        },
+        ColorInfo {
+            matrix: Matrix::Bt2020Ncl,
+            range: ColorRange::Limited,
+            primaries: Primaries::Bt2020,
+            transfer: Transfer::Pq,
+            ..Default::default()
+        },
+        ColorInfo {
+            matrix: Matrix::Bt2020Ncl,
+            primaries: Primaries::Bt2020,
+            transfer: Transfer::Hlg,
+            ..Default::default()
+        },
+        ColorInfo { primaries: Primaries::DisplayP3, transfer: Transfer::Srgb, ..Default::default() },
     ];
     for format in PixelFormat::ALL {
         for color in &colors {
-            // Odd sizes exercise the rounded-up chroma planes.
             let frame = random_frame(format, 37, 19, *color, &mut rng);
-            let gpu = converter.convert(&frame).unwrap();
-            let actual = read_rgba8(ctx, &gpu.texture).unwrap();
-            let expected = reference::to_rgba8(&frame, &gpu.conversion);
-            assert_eq!(actual.len(), expected.len());
-            let worst = actual.iter().zip(&expected).map(|(a, e)| a.abs_diff(*e)).max().unwrap();
-            assert!(
-                worst <= MAX_ABS_ERROR,
-                "{format} with {}: max abs error {worst} > {MAX_ABS_ERROR}",
-                gpu.conversion.describe()
-            );
+            let gpu = converter.convert(&frame, color).unwrap();
+            let working = read_rgba16f(ctx, &gpu.working).unwrap();
+            let codes = read_rgba16f(ctx, &gpu.codes).unwrap();
+            for y in 0..frame.height as usize {
+                for x in 0..frame.width as usize {
+                    let cpu = reference::pixel(&frame, &gpu.conversion, x, y);
+                    let i = y * frame.width as usize + x;
+                    let what = format!("{format} {} at ({x}, {y})", gpu.conversion.describe());
+                    for c in 0..3 {
+                        assert!(
+                            close(working[i][c], cpu.working[c]),
+                            "{what}: working {:?} vs {:?}",
+                            working[i],
+                            cpu.working
+                        );
+                        assert!(close(codes[i][c], cpu.codes[c]), "{what}: codes {:?} vs {:?}", codes[i], cpu.codes);
+                    }
+                    assert!(close(working[i][3], cpu.alpha), "{what}: alpha");
+                }
+            }
         }
     }
 }
 
 #[test]
-fn r_10_known_values() {
+fn r_15_known_values() {
     let ctx = context();
     let converter = DisplayConverter::new(&ctx.device, &ctx.queue);
-    // 8-bit BT.709 limited: Y=235, U=V=128 is white; Y=16 is black.
-    let bt709 = ColorInfo { matrix: Matrix::Bt709, range: ColorRange::Limited, ..Default::default() };
-    for (y, expected) in [(235u8, 255u8), (16, 0), (126, 128)] {
-        let planes = vec![Plane::new(vec![y; 4], 2), Plane::new(vec![128], 1), Plane::new(vec![128], 1)];
-        let info = FrameInfo { width: 2, height: 2, format: PixelFormat::Yuv420P8, color: bt709 };
-        let frame =
-            Frame::new(Timestamp::new(0, Rational::new(1, 1).unwrap()), info, FrameStorage::Cpu(planes)).unwrap();
-        let rgba = read_rgba8(ctx, &converter.convert(&frame).unwrap().texture).unwrap();
-        assert_eq!(&rgba[..4], &[expected, expected, expected, 255], "Y={y}");
-    }
+    let frame_of = |y: u16, color: ColorInfo| {
+        let planes = vec![
+            Plane::new([y; 4].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), 4),
+            Plane::new(512u16.to_le_bytes().to_vec(), 2),
+            Plane::new(512u16.to_le_bytes().to_vec(), 2),
+        ];
+        let info = FrameInfo { width: 2, height: 2, format: PixelFormat::Yuv420P10, color };
+        Frame::new(Timestamp::new(0, Rational::new(1, 1).unwrap()), info, FrameStorage::Cpu(planes)).unwrap()
+    };
+    // 10-bit limited-range white (940) in BT.709 SDR is reference white: linear 1.0.
+    let sdr = ColorInfo {
+        matrix: Matrix::Bt709,
+        range: ColorRange::Limited,
+        primaries: Primaries::Bt709,
+        transfer: Transfer::Bt709,
+        ..Default::default()
+    };
+    let w = read_rgba16f(ctx, &converter.convert(&frame_of(940, sdr), &sdr).unwrap().working).unwrap()[0];
+    assert!(w.iter().take(3).all(|&v| (v - 1.0).abs() < 2e-3), "{w:?}");
+    // PQ 203 cd/m² (code ~0.5807 of full scale, limited 64 + 0.5807 * 876 ≈ 573) is relative 1.0.
+    let pq = ColorInfo {
+        matrix: Matrix::Bt2020Ncl,
+        range: ColorRange::Limited,
+        primaries: Primaries::Bt2020,
+        transfer: Transfer::Pq,
+        ..Default::default()
+    };
+    let w = read_rgba16f(ctx, &converter.convert(&frame_of(573, pq), &pq).unwrap().working).unwrap()[0];
+    assert!(w.iter().take(3).all(|&v| (v - 1.0).abs() < 0.01), "{w:?}");
 }

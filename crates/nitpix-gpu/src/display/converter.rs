@@ -1,87 +1,68 @@
-//! GPU side of the display conversion: uploads a CPU frame's planes as integer textures (exact code
-//! values) and runs `to_display_uint.wgsl` or `to_display_float.wgsl` into an RGBA8 texture.
+//! GPU side of the first conversion step: uploads a CPU frame's planes (exact code values) and
+//! runs `to_working.wgsl`, writing linear BT.2020 light and normalized code values.
 //!
 //! Meant to run on the decode thread (D-21): `wgpu::Device` and `wgpu::Queue` can be used from any
-//! thread, and the UI only binds the finished texture.
+//! thread, and the UI only binds the finished textures.
 
-use nitpix_core::{Frame, PixelFormat};
+use nitpix_core::{ColorInfo, Frame, PixelFormat};
 
-use super::DisplayConversion;
+use super::{DisplayConversion, transfer_code};
 
-/// The converted frame, ready to draw.
+/// A converted frame, ready for the view shader.
 #[derive(Clone, Debug)]
 pub struct DisplayTexture {
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
+    /// Relative linear light in BT.2020 primaries, alpha in `a` (`Rgba16Float`).
+    pub working: wgpu::Texture,
+    pub working_view: wgpu::TextureView,
+    /// Normalized code values: Y, U, V (or R, G, B) and alpha (`Rgba16Float`).
+    pub codes: wgpu::Texture,
+    pub codes_view: wgpu::TextureView,
     pub conversion: DisplayConversion,
 }
 
 pub struct DisplayConverter {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    uint: Pipeline,
-    float: Pipeline,
-    /// Bound to unused plane slots.
-    dummy: wgpu::TextureView,
-}
-
-struct Pipeline {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-}
-
-/// Mirrors `Params` in `to_display_uint.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Params {
-    kind: u32,
-    shift_x: u32,
-    shift_y: u32,
-    msb_shift: u32,
-    y_offset: f32,
-    y_range: f32,
-    c_offset: f32,
-    c_range: f32,
-    kr: f32,
-    kb: f32,
-    max_value: f32,
-    has_alpha: u32,
-}
-
-impl Params {
-    fn to_bytes(self) -> [u8; 48] {
-        let words = [
-            self.kind,
-            self.shift_x,
-            self.shift_y,
-            self.msb_shift,
-            self.y_offset.to_bits(),
-            self.y_range.to_bits(),
-            self.c_offset.to_bits(),
-            self.c_range.to_bits(),
-            self.kr.to_bits(),
-            self.kb.to_bits(),
-            self.max_value.to_bits(),
-            self.has_alpha,
-        ];
-        let mut bytes = [0u8; 48];
-        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            *chunk = word.to_le_bytes();
-        }
-        bytes
-    }
+    dummy_uint: wgpu::TextureView,
+    dummy_float: wgpu::TextureView,
 }
 
 const WORKGROUP: u32 = 8;
+const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl DisplayConverter {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let uint_entry = |binding| texture_entry(binding, wgpu::TextureSampleType::Uint);
-        let uint = Pipeline::new(
-            device,
-            "to_display_uint",
-            include_str!("../../shaders/to_display_uint.wgsl"),
-            &[
+        let source =
+            format!("{}\n{}", include_str!("../../shaders/color.wgsl"), include_str!("../../shaders/to_working.wgsl"));
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("to_working"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: OUTPUT,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("to_working"),
+            entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -92,98 +73,114 @@ impl DisplayConverter {
                     },
                     count: None,
                 },
-                uint_entry(1),
-                uint_entry(2),
-                uint_entry(3),
-                storage_entry(4),
+                texture(1, wgpu::TextureSampleType::Uint),
+                texture(2, wgpu::TextureSampleType::Uint),
+                texture(3, wgpu::TextureSampleType::Uint),
+                texture(4, wgpu::TextureSampleType::Float { filterable: false }),
+                storage(5),
+                storage(6),
             ],
-        );
-        let float = Pipeline::new(
-            device,
-            "to_display_float",
-            include_str!("../../shaders/to_display_float.wgsl"),
-            &[texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }), storage_entry(1)],
-        );
-        let dummy = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("unused plane"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("to_working"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("to_working"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let dummy = |format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("unused plane"),
+                    size: extent(1, 1),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            pipeline,
+            layout,
+            dummy_uint: dummy(wgpu::TextureFormat::R8Uint),
+            dummy_float: dummy(wgpu::TextureFormat::Rgba16Float),
+        }
+    }
+
+    /// Converts a CPU frame using the color description `color` (the frame's own tags, or the
+    /// user's override, R-16). Returns `None` for frames without CPU planes.
+    pub fn convert(&self, frame: &Frame, color: &ColorInfo) -> Option<DisplayTexture> {
+        let planes = frame.cpu_planes()?;
+        let format = frame.format;
+        let conversion = DisplayConversion::for_frame(format, color);
+        let output = |label| {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent(frame.width, frame.height),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                format: OUTPUT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        Self { device: device.clone(), queue: queue.clone(), uint, float, dummy }
-    }
-
-    /// Converts a CPU frame. Returns `None` for frames without CPU planes.
-    pub fn convert(&self, frame: &Frame) -> Option<DisplayTexture> {
-        let planes = frame.cpu_planes()?;
-        let format = frame.format;
-        let conversion = DisplayConversion::for_frame(format, &frame.color);
-        let output = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("display frame"),
-            size: extent(frame.width, frame.height),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let uploaded: Vec<wgpu::TextureView> = (0..planes.len())
-            .map(|i| self.upload_plane(frame, i).create_view(&wgpu::TextureViewDescriptor::default()))
-            .collect();
-
-        let bind_group = if format.is_float() {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("to_display_float"),
-                layout: &self.float.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&uploaded[0]) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&output_view) },
-                ],
-            })
-        } else {
-            let params = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("to_display params"),
-                size: 48,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
             });
-            self.queue.write_buffer(&params, 0, &params_for(format, &conversion).to_bytes());
-            let plane = |i: usize| wgpu::BindingResource::TextureView(uploaded.get(i).unwrap_or(&self.dummy));
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("to_display_uint"),
-                layout: &self.uint.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: plane(0) },
-                    wgpu::BindGroupEntry { binding: 2, resource: plane(1) },
-                    wgpu::BindGroupEntry { binding: 3, resource: plane(2) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&output_view) },
-                ],
-            })
+            let view = texture.create_view(&Default::default());
+            (texture, view)
         };
+        let (working, working_view) = output("working");
+        let (codes, codes_view) = output("codes");
 
-        let pipeline = if format.is_float() { &self.float } else { &self.uint };
+        let uploaded: Vec<wgpu::TextureView> =
+            (0..planes.len()).map(|i| self.upload_plane(frame, i).create_view(&Default::default())).collect();
+        let (uint_planes, float_plane): (Vec<&wgpu::TextureView>, &wgpu::TextureView) = if format.is_float() {
+            (vec![&self.dummy_uint; 3], &uploaded[0])
+        } else {
+            ((0..3).map(|i| uploaded.get(i).unwrap_or(&self.dummy_uint)).collect(), &self.dummy_float)
+        };
+        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("to_working params"),
+            size: PARAMS_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&params, 0, &params_bytes(format, &conversion));
+        let view = wgpu::BindingResource::TextureView;
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("to_working"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: view(uint_planes[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: view(uint_planes[1]) },
+                wgpu::BindGroupEntry { binding: 3, resource: view(uint_planes[2]) },
+                wgpu::BindGroupEntry { binding: 4, resource: view(float_plane) },
+                wgpu::BindGroupEntry { binding: 5, resource: view(&working_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: view(&codes_view) },
+            ],
+        });
         let mut encoder =
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to_display") });
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to_working") });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(frame.width.div_ceil(WORKGROUP), frame.height.div_ceil(WORKGROUP), 1);
         }
         self.queue.submit([encoder.finish()]);
-        Some(DisplayTexture { texture: output, view: output_view, conversion })
+        Some(DisplayTexture { working, working_view, codes, codes_view, conversion })
     }
 
     /// Uploads plane `i` as an integer (or float) texture with one texel per sample position.
@@ -223,12 +220,7 @@ impl DisplayConverter {
             (plane.data().to_vec(), plane.stride() as u32)
         };
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+            texture.as_image_copy(),
             &data,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
             extent(w, h),
@@ -237,55 +229,39 @@ impl DisplayConverter {
     }
 }
 
-impl Pipeline {
-    fn new(device: &wgpu::Device, label: &str, source: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Self { pipeline, layout }
-    }
-}
+const PARAMS_SIZE: usize = 128;
 
-fn params_for(format: PixelFormat, conversion: &DisplayConversion) -> Params {
+/// Mirrors `Params` in `to_working.wgsl`.
+fn params_bytes(format: PixelFormat, conversion: &DisplayConversion) -> [u8; PARAMS_SIZE] {
     let bits = format.bit_depth().min(16);
     let (kr, kb) = conversion.coefficients();
     let ((y_offset, y_range), (c_offset, c_range)) = conversion.code_ranges(bits);
     let chroma = format.planes().get(1);
-    let kind = match format.planes().len() {
+    let kind: u32 = match format.planes().len() {
+        _ if format.is_float() => 4,
         _ if !format.is_yuv() && format.planes()[0].components >= 3 => 3,
         3 => 0,
         2 => 1,
         _ => 2,
     };
-    Params {
+    let m = conversion.to_working().0;
+    let w = conversion.luminance_weights();
+    let mut words: Vec<u32> = vec![
         kind,
-        shift_x: chroma.map_or(0, |c| u32::from(c.shift_x)),
-        shift_y: chroma.map_or(0, |c| u32::from(c.shift_y)),
-        msb_shift: if format == PixelFormat::P010 { 6 } else { 0 },
-        y_offset,
-        y_range,
-        c_offset,
-        c_range,
-        kr,
-        kb,
-        max_value: ((1u32 << bits) - 1) as f32,
-        has_alpha: u32::from(format.has_alpha()),
+        chroma.map_or(0, |c| u32::from(c.shift_x)),
+        chroma.map_or(0, |c| u32::from(c.shift_y)),
+        if format == PixelFormat::P010 { 6 } else { 0 },
+    ];
+    words.extend([y_offset, y_range, c_offset, c_range, kr, kb, ((1u32 << bits) - 1) as f32].map(f32::to_bits));
+    words.extend([u32::from(format.has_alpha()), transfer_code(conversion.transfer), 0, 0, 0]);
+    // mat3x3<f32> is column-major, each column padded to 16 bytes.
+    words.extend((0..3).flat_map(|c| [m[0][c], m[1][c], m[2][c], 0.0]).map(f32::to_bits));
+    words.extend([w[0], w[1], w[2], 0.0].map(f32::to_bits));
+    let mut bytes = [0u8; PARAMS_SIZE];
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
     }
+    bytes
 }
 
 /// Repacks RGB rows to RGBA with alpha at the maximum code value. A layout change, not a color
@@ -306,30 +282,4 @@ fn rgb_to_rgba(data: &[u8], stride: usize, width: usize, height: usize, wide: bo
 
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d { width, height, depth_or_array_layers: 1 }
-}
-
-fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
-    }
 }

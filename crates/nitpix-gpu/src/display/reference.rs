@@ -1,41 +1,44 @@
-//! CPU reference for `shaders/to_display_uint.wgsl` and `shaders/to_display_float.wgsl` (rule 9).
-//! Same math, same order of operations, in f32.
+//! CPU reference for `shaders/to_working.wgsl` (rule 9), and the per-pixel values the inspector
+//! shows (R-38). Same math, same order of operations, in f32.
 
+use nitpix_core::colorimetry::linearize;
 use nitpix_core::{Frame, PixelFormat, f16_to_f32};
 
 use super::DisplayConversion;
 
-/// Converts a CPU frame to tightly packed RGBA8, as the display shaders do.
-pub fn to_rgba8(frame: &Frame, conversion: &DisplayConversion) -> Vec<u8> {
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    let mut out = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for x in 0..w {
-            out.extend(pixel(frame, conversion, x, y));
-        }
-    }
-    out
+/// One pixel through the first conversion step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelColor {
+    /// Normalized code values: Y, U, V (YUV, gray in Y) or R, G, B, and alpha.
+    pub codes: [f32; 4],
+    /// Nonlinear R'G'B' after the YUV matrix and range (0..1 nominal).
+    pub encoded: [f32; 3],
+    /// Relative linear light in the source primaries (1.0 = reference white).
+    pub linear: [f32; 3],
+    /// Relative linear light in BT.2020: what the `working` texture holds.
+    pub working: [f32; 3],
+    pub alpha: f32,
 }
 
-/// The display RGBA8 of one pixel, as the display shaders compute it (the inspector's "display
-/// RGB", R-10).
-pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) -> [u8; 4] {
+/// Converts pixel (x, y) like `to_working.wgsl`.
+pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) -> PixelColor {
     let planes = frame.cpu_planes().expect("CPU frame");
     let format = frame.format;
-    // Chroma subsampling, from the first chroma plane.
     let (sx, sy) = format.planes().get(1).map_or((0, 0), |c| (c.shift_x, c.shift_y));
     let msb_shift = if format == PixelFormat::P010 { 6 } else { 0 };
     let wide = format.sample_bytes() == 2;
-    let sample = |plane: usize, x: usize, y: usize, component: usize| -> u32 {
+    let sample = |plane: usize, x: usize, y: usize, component: usize| -> f32 {
         let p = &planes[plane];
         let comps = usize::from(format.planes()[plane].components);
         let offset = y * p.stride() + (x * comps + component) * format.sample_bytes();
         let d = p.data();
         let v = if wide { u32::from(u16::from_le_bytes([d[offset], d[offset + 1]])) } else { u32::from(d[offset]) };
-        v >> msb_shift
+        (v >> msb_shift) as f32
     };
+    let bits = format.bit_depth().min(16);
+    let max = ((1u32 << bits) - 1) as f32;
     let (kr, kb) = conversion.coefficients();
-    let ((y_off, y_range), (c_off, c_range)) = conversion.code_ranges(format.bit_depth().min(16));
+    let ((y_off, y_range), (c_off, c_range)) = conversion.code_ranges(bits);
     let yuv_to_rgb = |y: f32, u: f32, v: f32| -> [f32; 3] {
         let yn = (y - y_off) / y_range;
         let cb = (u - c_off) / c_range;
@@ -45,38 +48,34 @@ pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) 
         let g = (yn - kr * r - kb * b) / (1.0 - kr - kb);
         [r, g, b]
     };
-
     let (cx, cy) = (x >> sx, y >> sy);
-    let (rgb, a) = match format {
+    let (encoded, alpha, codes) = match format {
         PixelFormat::Rgba16F | PixelFormat::Rgba32F => {
             let c = float_rgba(frame, x, y);
-            ([c[0], c[1], c[2]], c[3])
+            ([c[0], c[1], c[2]], c[3], c)
         }
         PixelFormat::Rgb8 | PixelFormat::Rgba8 | PixelFormat::Rgb16 | PixelFormat::Rgba16 => {
-            let max = ((1u32 << format.bit_depth()) - 1) as f32;
-            let c = |i| sample(0, x, y, i) as f32 / max;
+            let c = |i| sample(0, x, y, i) / max;
             let a = if format.has_alpha() { c(3) } else { 1.0 };
-            ([c(0), c(1), c(2)], a)
+            ([c(0), c(1), c(2)], a, [c(0), c(1), c(2), a])
         }
         f if !f.is_yuv() => {
-            let g = (sample(0, x, y, 0) as f32 - y_off) / y_range;
-            ([g; 3], 1.0)
-        }
-        _ if planes.len() == 2 => {
-            let yv = sample(0, x, y, 0) as f32;
-            (yuv_to_rgb(yv, sample(1, cx, cy, 0) as f32, sample(1, cx, cy, 1) as f32), 1.0)
+            let yv = sample(0, x, y, 0);
+            ([(yv - y_off) / y_range; 3], 1.0, [yv / max, yv / max, yv / max, 1.0])
         }
         _ => {
-            let yv = sample(0, x, y, 0) as f32;
-            (yuv_to_rgb(yv, sample(1, cx, cy, 0) as f32, sample(2, cx, cy, 0) as f32), 1.0)
+            let yv = sample(0, x, y, 0);
+            let (u, v) = if planes.len() == 2 {
+                (sample(1, cx, cy, 0), sample(1, cx, cy, 1))
+            } else {
+                (sample(1, cx, cy, 0), sample(2, cx, cy, 0))
+            };
+            (yuv_to_rgb(yv, u, v), 1.0, [yv / max, u / max, v / max, 1.0])
         }
     };
-    let [r, g, b] = rgb.map(unorm8);
-    [r, g, b, unorm8(a)]
-}
-
-fn unorm8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    let linear = linearize(conversion.transfer, encoded, conversion.luminance_weights());
+    let working = conversion.to_working().apply(linear);
+    PixelColor { codes, encoded, linear, working, alpha }
 }
 
 fn float_rgba(frame: &Frame, x: usize, y: usize) -> [f32; 4] {

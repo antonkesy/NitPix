@@ -18,7 +18,7 @@ use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
-    "usage: nitpix [--software-decode] [--layout single|side|grid|split] [--zoom <f>] [--play] [--cycle-layouts]
+    "usage: nitpix [--software-decode] [--layout single|side|grid|split] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
               [--exit-after-frames <n>] [FILE...]   (up to four files)";
 
 fn parse_args() -> Result<app::Settings> {
@@ -31,6 +31,7 @@ fn parse_args() -> Result<app::Settings> {
         play: false,
         cycle_layouts: false,
         zoom: None,
+        pin: None,
     };
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -42,6 +43,12 @@ fn parse_args() -> Result<app::Settings> {
             Some("--software-decode") => settings.software_decode = true,
             Some("--play") => settings.play = true,
             Some("--cycle-layouts") => settings.cycle_layouts = true,
+            Some("--pin") => {
+                let p = args.next().context("--pin needs x,y")?;
+                let p = p.to_string_lossy();
+                let (x, y) = p.split_once(',').context("--pin needs x,y")?;
+                settings.pin = Some([x.trim().parse()?, y.trim().parse()?]);
+            }
             Some("--zoom") => {
                 let z = args.next().context("--zoom needs a factor")?;
                 let z = z.to_string_lossy();

@@ -1,10 +1,86 @@
 //! Drawing sources into views: `shaders/view.wgsl` and its CPU reference.
 //!
+//! The view shader turns a frame's linear BT.2020 light (from `crate::display`) into display
+//! values: exposure, tone mapping, BT.709 primaries, sRGB encoding (R-15, D-62).
+//!
 //! A [`ViewLayer`] maps framebuffer pixels to one source's pixels. The app builds one layer per
 //! source per view (two for a split view) and draws them with [`ViewRenderer`] inside egui's
 //! render pass. NitPix draws images with its own shader rather than egui's, which dithers.
 
 pub mod reference;
+
+use nitpix_core::Primaries;
+use nitpix_core::colorimetry::convert_primaries;
+
+/// What a view shows (R-14): the color image, one display channel as gray, alpha, a code-value
+/// plane (Y, U, V for YUV sources; R, G, B code values for RGB sources), or computed luma.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Channel {
+    #[default]
+    Color,
+    R,
+    G,
+    B,
+    A,
+    Y,
+    U,
+    V,
+    Luma,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 9] = [
+        Channel::Color,
+        Channel::R,
+        Channel::G,
+        Channel::B,
+        Channel::A,
+        Channel::Y,
+        Channel::U,
+        Channel::V,
+        Channel::Luma,
+    ];
+
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Channel::Color => "Color",
+            Channel::R => "R",
+            Channel::G => "G",
+            Channel::B => "B",
+            Channel::A => "A",
+            Channel::Y => "Y",
+            Channel::U => "U",
+            Channel::V => "V",
+            Channel::Luma => "Luma",
+        }
+    }
+}
+
+/// The display step's settings (R-15).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplaySettings {
+    pub channel: Channel,
+    /// Exposure in stops (EV): linear light is multiplied by 2^ev.
+    pub exposure_ev: f32,
+    /// Relative peak (1.0 = reference white) tone mapped to display white; `None` turns tone
+    /// mapping off.
+    pub tone_map_peak: Option<f32>,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self { channel: Channel::Color, exposure_ev: 0.0, tone_map_peak: None }
+    }
+}
+
+/// BT.2020 working space to the display's BT.709/sRGB primaries.
+pub fn working_to_display() -> nitpix_core::colorimetry::Mat3 {
+    convert_primaries(Primaries::Bt2020, Primaries::Bt709)
+}
 
 /// A half-plane in framebuffer pixels: points with `dot(normal, p) >= d` are drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,15 +106,19 @@ pub struct ViewLayer {
     pub clip: Option<HalfPlane>,
     /// Draw the pixel grid (R-09); the caller turns it on at >= 8x zoom.
     pub grid: bool,
+    pub display: DisplaySettings,
 }
 
 /// Zoom (screen pixels per source pixel) at which the pixel grid appears (R-09).
 pub const GRID_ZOOM: f32 = 8.0;
 
+const PARAMS_SIZE: usize = 112;
+
 impl ViewLayer {
-    fn params(&self, srgb_target: bool) -> [u8; 48] {
+    /// Mirrors `Params` in `view.wgsl`.
+    fn params(&self, srgb_target: bool) -> [u8; PARAMS_SIZE] {
         let clip = self.clip.unwrap_or(HalfPlane { normal: [0.0, 0.0], d: 0.0 });
-        let floats = [
+        let mut words: Vec<u32> = [
             self.offset[0],
             self.offset[1],
             self.src_size[0] as f32,
@@ -47,11 +127,23 @@ impl ViewLayer {
             clip.normal[1],
             self.scale,
             clip.d,
-        ];
-        let words = [u32::from(self.clip.is_some()), u32::from(self.grid), u32::from(srgb_target), 0];
-        let mut bytes = [0u8; 48];
-        for (chunk, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(floats.map(f32::to_bits).into_iter().chain(words))
-        {
+        ]
+        .map(f32::to_bits)
+        .to_vec();
+        words.extend([
+            u32::from(self.clip.is_some()),
+            u32::from(self.grid),
+            u32::from(srgb_target),
+            self.display.channel.code(),
+            2f32.powf(self.display.exposure_ev).to_bits(),
+            self.display.tone_map_peak.unwrap_or(0.0).to_bits(),
+            0,
+            0,
+        ]);
+        let m = working_to_display().0;
+        words.extend((0..3).flat_map(|c| [m[0][c], m[1][c], m[2][c], 0.0]).map(f32::to_bits));
+        let mut bytes = [0u8; PARAMS_SIZE];
+        for (chunk, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *chunk = v.to_le_bytes();
         }
         bytes
@@ -74,7 +166,10 @@ impl ViewRenderer {
     pub fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("view"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/view.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}\n{}", include_str!("../../shaders/color.wgsl"), include_str!("../../shaders/view.wgsl"))
+                    .into(),
+            ),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view"),
@@ -89,16 +184,8 @@ impl ViewRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                texture_entry(1),
+                texture_entry(2),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -134,7 +221,14 @@ impl ViewRenderer {
         Self { pipeline, layout, srgb_target: target.is_srgb() }
     }
 
-    pub fn prepare(&self, device: &wgpu::Device, texture: &wgpu::TextureView, layer: &ViewLayer) -> PreparedLayer {
+    /// `working` and `codes` are a frame's textures from `crate::display::DisplayTexture`.
+    pub fn prepare(
+        &self,
+        device: &wgpu::Device,
+        working: &wgpu::TextureView,
+        codes: &wgpu::TextureView,
+        layer: &ViewLayer,
+    ) -> PreparedLayer {
         use wgpu::util::DeviceExt;
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("view params"),
@@ -146,7 +240,8 @@ impl ViewRenderer {
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(texture) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(working) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(codes) },
             ],
         });
         PreparedLayer { bind_group }
@@ -157,5 +252,18 @@ impl ViewRenderer {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &layer.bind_group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
     }
 }

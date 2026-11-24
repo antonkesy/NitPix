@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod color;
+pub mod colorimetry;
 pub mod error;
 pub mod format;
 pub mod frame;
