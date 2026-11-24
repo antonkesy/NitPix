@@ -85,6 +85,10 @@ pub struct Slot {
     presented: u64,
     /// Shared with the decode thread, which converts frames with it.
     color_override: Arc<Mutex<ColorOverride>>,
+    /// A CPU copy of the shown frame for the inspector, when frames stay on the GPU (M3a).
+    pub cpu_frame: Option<DecodedFrame>,
+    /// The frame number a CPU copy was last asked for.
+    cpu_requested: Option<usize>,
 }
 
 impl Slot {
@@ -112,6 +116,8 @@ impl Slot {
             queue: VecDeque::new(),
             presented: 0,
             color_override,
+            cpu_frame: None,
+            cpu_requested: None,
         }
     }
 
@@ -206,6 +212,7 @@ impl Slot {
                     }
                 }
                 Event::Error { generation, message } if generation == self.generation => self.error = Some(message),
+                Event::Downloaded { frame } => self.cpu_frame = Some(frame),
                 // Ended: the slot keeps showing its last frame. Anything else is stale.
                 Event::Ended { .. } | Event::Frame { .. } | Event::Error { .. } => {}
             }
@@ -230,6 +237,28 @@ impl Slot {
             self.presented += 1;
         }
         next
+    }
+
+    /// The shown frame with CPU pixels, for the inspector; `None` while a zero-copy frame's
+    /// CPU copy is still on its way (see [`Self::request_cpu_frame`]).
+    pub fn inspectable(&self) -> Option<&DecodedFrame> {
+        let shown = self.shown.as_ref()?;
+        if shown.frame.frame.cpu_planes().is_some() {
+            return Some(&shown.frame);
+        }
+        self.cpu_frame.as_ref().filter(|f| f.meta.number == shown.frame.meta.number)
+    }
+
+    /// Zero-copy frames have no CPU pixels: while paused, ask the decode thread once per frame
+    /// for a downloaded copy so the inspector can read raw values (M3a).
+    pub fn request_cpu_frame(&mut self) {
+        let Some(shown) = &self.shown else { return };
+        let number = shown.frame.meta.number;
+        if self.playing || self.inspectable().is_some() || self.cpu_requested == Some(number) {
+            return;
+        }
+        self.cpu_requested = Some(number);
+        self.worker.send(Command::Download { number });
     }
 
     pub fn log_stats(&self, index: usize, seconds: f64) {

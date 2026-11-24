@@ -48,12 +48,17 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (src.x < 0.0 || src.y < 0.0 || src.x >= p.src_size.x || src.y >= p.src_size.y) {
         discard;
     }
+    // Code values are only shown by the Y, U and V channel views; minified views read every
+    // covered texel each frame, so skip the second texture otherwise.
+    let use_codes = p.channel >= 5u && p.channel <= 7u;
     var w: vec4<f32>;
-    var c: vec4<f32>;
+    var c = vec4<f32>(0.0);
     if (p.scale <= 1.0) {
         let t = vec2<i32>(floor(src));
         w = textureLoad(working, t, 0);
-        c = textureLoad(codes, t, 0);
+        if (use_codes) {
+            c = textureLoad(codes, t, 0);
+        }
     } else {
         let half = 0.5 * p.scale;
         let lo = max(src - vec2<f32>(half), vec2<f32>(0.0));
@@ -66,7 +71,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             for (var x = i32(floor(lo.x)); f32(x) < hi.x; x = x + 1) {
                 let wx = min(hi.x, f32(x + 1)) - max(lo.x, f32(x));
                 sw = sw + textureLoad(working, vec2<i32>(x, y), 0) * (wx * wy);
-                sc = sc + textureLoad(codes, vec2<i32>(x, y), 0) * (wx * wy);
+                if (use_codes) {
+                    sc = sc + textureLoad(codes, vec2<i32>(x, y), 0) * (wx * wy);
+                }
                 area = area + wx * wy;
             }
         }

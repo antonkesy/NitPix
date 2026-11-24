@@ -2,7 +2,7 @@
 
 Compare up to four images or videos at pixel level, with objective quality metrics. Linux and Windows.
 
-**Status:** early development. M3 is done: up to four videos or still images compared side by side, in a grid or split, with synced zoom and playback, HDR tone mapping, channel views and a full pixel inspector. Zero-copy decoding (M3a) is next. The first release, v0.1, follows M4. See [docs/spec.md](docs/spec.md) for the plan, [docs/decisions.md](docs/decisions.md) for the choices made along the way and [docs/milestones/](docs/milestones/) for progress.
+**Status:** early development. M3a is done: up to four videos or still images compared side by side, in a grid or split, with synced zoom and playback, HDR tone mapping, channel views and a full pixel inspector; on Linux, VAAPI-decoded frames go to the GPU without a copy. Zero-copy on Windows (M3b) is next. The first release, v0.1, follows M4. See [docs/spec.md](docs/spec.md) for the plan, [docs/decisions.md](docs/decisions.md) for the choices made along the way and [docs/milestones/](docs/milestones/) for progress.
 
 ## Build
 

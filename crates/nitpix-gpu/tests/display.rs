@@ -136,3 +136,23 @@ fn r_15_known_values() {
     let w = read_rgba16f(ctx, &converter.convert(&frame_of(573, pq), &pq).unwrap().working).unwrap()[0];
     assert!(w.iter().take(3).all(|&v| (v - 1.0).abs() < 0.01), "{w:?}");
 }
+
+/// Output textures are pooled (M3a): a converted frame that is still held keeps its pixels while
+/// later frames are converted, and frames converted into reused textures are still correct.
+#[test]
+fn m3a_pooled_outputs_are_not_reused_while_held() {
+    let ctx = context();
+    let converter = DisplayConverter::new(&ctx.device, &ctx.queue);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let frames: Vec<Frame> =
+        (0..8).map(|_| random_frame(PixelFormat::Yuv420P8, 33, 17, ColorInfo::default(), &mut rng)).collect();
+    let expected: Vec<Vec<[f32; 4]>> =
+        frames.iter().map(|f| read_rgba16f(ctx, &converter.convert(f, &f.color).unwrap().codes).unwrap()).collect();
+    let held = converter.convert(&frames[0], &frames[0].color).unwrap();
+    for (frame, expected) in frames.iter().zip(&expected).skip(1) {
+        // Each converted frame is dropped right away, so its textures go back to the pool.
+        let t = converter.convert(frame, &frame.color).unwrap();
+        assert_eq!(&read_rgba16f(ctx, &t.codes).unwrap(), expected);
+    }
+    assert_eq!(read_rgba16f(ctx, &held.codes).unwrap(), expected[0], "a held frame was overwritten");
+}

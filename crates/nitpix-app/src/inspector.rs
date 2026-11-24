@@ -54,16 +54,19 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, stat
         return;
     };
 
+    for slot in &mut session.slots {
+        slot.request_cpu_frame();
+    }
     let inspections: Vec<Option<Inspection>> = (0..session.slots.len())
         .map(|i| {
             let slot = &session.slots[i];
-            let (shown, size) = (slot.shown.as_ref()?, slot.size()?);
+            let (shown, frame, size) = (slot.shown.as_ref()?, slot.inspectable()?, slot.size()?);
             let s = source_at(position, reference_size, size, &slot.align).floor();
             if s.x < 0.0 || s.y < 0.0 {
                 return None;
             }
             let settings = session.display_settings(i);
-            inspect(&shown.frame.frame, &shown.display.conversion, &settings, s.x as u32, s.y as u32)
+            inspect(&frame.frame, &shown.display.conversion, &settings, s.x as u32, s.y as u32)
         })
         .collect();
     let reference = inspections.get(session.reference).cloned().flatten();
@@ -81,10 +84,14 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, stat
             }
         });
         let Some(inspection) = &inspections[i] else {
-            ui.label("outside the image");
+            if slot.inspectable().is_none() {
+                ui.weak("frame is on the GPU; pause to read its pixels");
+            } else {
+                ui.label("outside the image");
+            }
             continue;
         };
-        let frame = &shown.frame.frame;
+        let Some(frame) = slot.inspectable().map(|f| &f.frame) else { continue };
         let conversion = &shown.display.conversion;
         egui::Grid::new(("inspect", i)).num_columns(2).show(ui, |ui| {
             row(ui, "Pixel", format!("{}, {}  (frame {})", inspection.x, inspection.y, shown.frame.meta.number));

@@ -104,9 +104,13 @@ impl GpuContext {
             compatible_surface: None,
             ..Default::default()
         }))?;
-        let (device, queue) = block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor { label: Some("nitpix headless"), ..Default::default() }),
-        )?;
+        // Zero-copy import (M3a) when the adapter has it.
+        let required_features = crate::interop::zero_copy_features(&adapter);
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("nitpix headless"),
+            required_features,
+            ..Default::default()
+        }))?;
         let ctx = Self { instance, adapter, device, queue };
         tracing::info!(adapter = %ctx.adapter_summary(), "created headless GPU device");
         Ok(ctx)

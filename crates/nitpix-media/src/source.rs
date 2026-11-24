@@ -11,13 +11,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nitpix_core::{Frame, Timestamp};
+use nitpix_core::{Frame, FrameInfo, FrameStorage, HwHandle, Timestamp};
 use rsmpeg::avcodec::{AVCodecParameters, AVPacket};
 use rsmpeg::ffi;
 
 use crate::Error;
 use crate::ffmpeg::convert::{frame_color, pixel_format, to_frame};
-use crate::ffmpeg::decode::{Decoder, HwDecode, picture_type, side_data_names};
+use crate::ffmpeg::decode::{Decoder, HwDecode, Received, picture_type, side_data_names};
 use crate::ffmpeg::demux::{Demuxer, RawVideoOptions};
 use crate::ffmpeg::probe::{frame_hdr, media_info};
 use crate::index::FrameIndex;
@@ -35,11 +35,14 @@ pub struct OpenOptions {
     pub raw: Option<RawVideoOptions>,
     /// Memory budget of the decoded-frame cache (D-20).
     pub cache_bytes: usize,
+    /// Hand hardware frames out as DMA-BUFs instead of downloading them (M3a, Linux VAAPI
+    /// only). The caller must be able to import them (`nitpix_gpu::interop`).
+    pub zero_copy: bool,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { hw: HwDecode::Auto, raw: None, cache_bytes: 512 << 20 }
+        Self { hw: HwDecode::Auto, raw: None, cache_bytes: 512 << 20, zero_copy: false }
     }
 }
 
@@ -90,7 +93,8 @@ impl Source {
         }
         info.video.frame_count = index.len();
 
-        let decoder = Decoder::open(&codecpar, options.hw)?;
+        let mut decoder = Decoder::open(&codecpar, options.hw)?;
+        decoder.set_zero_copy(options.zero_copy);
         let cache = FrameCache::new(options.cache_bytes);
         let mut source = Self {
             path: path.to_owned(),
@@ -145,6 +149,11 @@ impl Source {
             return Ok(frame);
         }
         match self.decode_to(number) {
+            // The decoder already switched to downloading; the frame in flight was lost.
+            Err(Error::ZeroCopyUnavailable(_)) => {
+                self.next = None;
+                self.decode_to(number)
+            }
             Err(Error::UnsupportedPixelFormat(format)) if self.decoder.has_device() => {
                 tracing::warn!(%format, "hardware decoder output has no NitPix layout, switching to software");
                 self.decoder = Decoder::open(&self.codecpar, HwDecode::Off)?;
@@ -153,6 +162,30 @@ impl Source {
                 self.decode_to(number)
             }
             result => result,
+        }
+    }
+
+    /// Frame `number` with its pixels on the CPU, downloading a zero-copy frame if needed (for the
+    /// inspector, which reads samples). Not cached.
+    pub fn frame_cpu(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+        if let Some(frame) = self.cache.get(number).filter(|f| f.frame.cpu_planes().is_some()) {
+            return Ok(frame);
+        }
+        let zero_copy = self.decoder.zero_copy();
+        self.decoder.set_zero_copy(false);
+        self.next = None;
+        let result = self.seek_and_decode(number);
+        self.decoder.set_zero_copy(zero_copy);
+        self.next = None;
+        result
+    }
+
+    /// Stops handing out zero-copy frames, e.g. because importing them failed (M3a).
+    pub fn disable_zero_copy(&mut self) {
+        if self.decoder.zero_copy() {
+            tracing::warn!(path = %self.path.display(), "zero-copy frames can't be displayed, downloading frames instead");
+            self.decoder.set_zero_copy(false);
+            self.next = None;
         }
     }
 
@@ -207,7 +240,12 @@ impl Source {
     /// The next frame in presentation order from the current position, or `None` at the end.
     fn decode_next(&mut self) -> Result<Option<DecodedFrame>, Error> {
         loop {
-            if let Some(av) = self.decoder.receive()? {
+            if let Some(received) = self.decoder.receive()? {
+                let (av, dmabuf) = match received {
+                    Received::Cpu(av) => (av, None),
+                    #[cfg(target_os = "linux")]
+                    Received::DmaBuf { props, dmabuf, format } => (props, Some((dmabuf, format))),
+                };
                 let ts =
                     if av.best_effort_timestamp != ffi::AV_NOPTS_VALUE { av.best_effort_timestamp } else { av.pts };
                 let Some(number) = self.index.number_of(ts) else {
@@ -216,11 +254,17 @@ impl Source {
                 };
                 let indexed = self.index.get(number).copied();
                 let pts = Timestamp::new(ts, self.index.time_base());
-                let frame = to_frame(&av, pts)?;
                 let mut color = frame_color(&av);
                 if let Some((_, Some(range))) = pixel_format(av.format) {
                     color.range = range;
                 }
+                let frame = match dmabuf {
+                    None => to_frame(&av, pts)?,
+                    Some((dmabuf, format)) => {
+                        let info = FrameInfo { width: av.width as u32, height: av.height as u32, format, color };
+                        Frame::new(pts, info, FrameStorage::HwSurface(HwHandle::new(dmabuf)))?
+                    }
+                };
                 if number == 0 {
                     self.fill_frame_hdr(&av);
                 }
@@ -283,7 +327,7 @@ fn index_by_decoding(
     let mut decoder = Decoder::open(codecpar, HwDecode::Off)?;
     let mut frames = Vec::new();
     let mut collect = |decoder: &mut Decoder| -> Result<(), Error> {
-        while let Some(av) = decoder.receive()? {
+        while let Some(Received::Cpu(av)) = decoder.receive()? {
             frames.push((av.best_effort_timestamp, av.flags & ffi::AV_FRAME_FLAG_KEY as i32 != 0));
         }
         Ok(())
@@ -322,6 +366,10 @@ impl FrameCache {
     }
 
     fn insert(&mut self, frame: DecodedFrame) {
+        // Zero-copy frames hold decoder surfaces; caching them would starve the decoder's pool.
+        if frame.frame.cpu_planes().is_none() {
+            return;
+        }
         let size = frame_bytes(&frame.frame);
         if size > self.max_bytes {
             return;

@@ -22,6 +22,10 @@ pub enum Error {
     #[error("frame {number} is out of range (the source has {count} frames)")]
     FrameOutOfRange { number: usize, count: usize },
 
+    /// The zero-copy path can't be used for this stream; the source falls back to downloading.
+    #[error("zero-copy unavailable: {0}")]
+    ZeroCopyUnavailable(String),
+
     #[error(transparent)]
     Core(#[from] nitpix_core::Error),
 }

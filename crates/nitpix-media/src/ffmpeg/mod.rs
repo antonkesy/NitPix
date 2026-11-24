@@ -3,6 +3,8 @@
 pub(crate) mod convert;
 pub mod decode;
 pub mod demux;
+#[cfg(target_os = "linux")]
+pub(crate) mod hw;
 pub mod loader;
 pub(crate) mod probe;
 pub mod version;

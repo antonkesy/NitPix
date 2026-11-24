@@ -1,10 +1,12 @@
 //! Video decoding with automatic hardware acceleration and software fallback (R-13).
 //!
-//! Hardware frames are downloaded to the CPU (the copy path, D-03/M3a). If the hardware decoder
+//! Hardware frames are downloaded to the CPU (the copy path, D-03), or with zero-copy on Linux
+//! handed out as DMA-BUFs (M3a, D-67). If the hardware decoder
 //! can't handle a stream, FFmpeg falls back to software inside `get_format`, and NitPix reports
 //! which one is actually used once frames arrive.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avutil::{AVFrame, AVHWDeviceContext};
@@ -82,6 +84,25 @@ impl fmt::Display for HwApi {
     }
 }
 
+/// Bytes copied from hardware frames to the CPU since start (the M3a zero-copy check).
+static DOWNLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn downloaded_bytes() -> u64 {
+    DOWNLOADED_BYTES.load(Ordering::Relaxed)
+}
+
+/// A decoded frame: in CPU memory, or exported from a VAAPI surface as DMA-BUFs (M3a).
+pub enum Received {
+    Cpu(AVFrame),
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        /// Timestamps, color tags and side data; its surface is kept alive by `dmabuf`.
+        props: AVFrame,
+        dmabuf: nitpix_core::hw::DmaBufFrame,
+        format: nitpix_core::PixelFormat,
+    },
+}
+
 pub struct Decoder {
     ctx: AVCodecContext,
     codec_name: String,
@@ -89,6 +110,8 @@ pub struct Decoder {
     /// `get_format` found the stream unsupported; see [`Decoder::last_frame_hw`].
     device: Option<HwApi>,
     last_frame_hw: Option<bool>,
+    /// Export VAAPI frames as DMA-BUFs instead of downloading them (M3a).
+    zero_copy: bool,
 }
 
 impl Decoder {
@@ -126,7 +149,7 @@ impl Decoder {
                 match ctx.open(None) {
                     Ok(_) => {
                         tracing::info!(%api, codec = %codec_name, "hardware decoding enabled");
-                        return Ok(Self { ctx, codec_name, device: Some(api), last_frame_hw: None });
+                        return Ok(Self { ctx, codec_name, device: Some(api), last_frame_hw: None, zero_copy: false });
                     }
                     Err(e) => tracing::debug!(%api, codec = %codec_name, "opening hardware decoder failed: {e}"),
                 }
@@ -136,7 +159,17 @@ impl Decoder {
 
         let mut ctx = new_context()?;
         ctx.open(None).map_err(|e| Error::Decode(format!("opening decoder {codec_name}: {e}")))?;
-        Ok(Self { ctx, codec_name, device: None, last_frame_hw: None })
+        Ok(Self { ctx, codec_name, device: None, last_frame_hw: None, zero_copy: false })
+    }
+
+    /// Hand out VAAPI frames as DMA-BUFs instead of downloading them. Only VAAPI on Linux
+    /// supports it; elsewhere this has no effect.
+    pub fn set_zero_copy(&mut self, on: bool) {
+        self.zero_copy = on && cfg!(target_os = "linux") && self.device == Some(HwApi::Vaapi);
+    }
+
+    pub fn zero_copy(&self) -> bool {
+        self.zero_copy
     }
 
     pub fn codec_name(&self) -> &str {
@@ -168,9 +201,8 @@ impl Decoder {
         }
     }
 
-    /// The next decoded frame on the CPU, or `None` if more input is needed or the decoder is
-    /// drained.
-    pub fn receive(&mut self) -> Result<Option<AVFrame>, Error> {
+    /// The next decoded frame, or `None` if more input is needed or the decoder is drained.
+    pub fn receive(&mut self) -> Result<Option<Received>, Error> {
         let frame = match self.ctx.receive_frame() {
             Ok(frame) => frame,
             Err(RsmpegError::DecoderDrainError | RsmpegError::DecoderFlushedError) => return Ok(None),
@@ -188,13 +220,25 @@ impl Decoder {
             self.last_frame_hw = Some(is_hw);
         }
         if !is_hw {
-            return Ok(Some(frame));
+            return Ok(Some(Received::Cpu(frame)));
         }
-        let mut cpu = AVFrame::new();
-        cpu.hwframe_transfer_data(&frame).map_err(|e| Error::Decode(format!("downloading hardware frame: {e}")))?;
-        // SAFETY: both frames are valid; this copies timestamps, color tags and side data only.
-        unsafe { ffi::av_frame_copy_props(cpu.as_mut_ptr(), frame.as_ptr()) };
-        Ok(Some(cpu))
+        #[cfg(target_os = "linux")]
+        if self.zero_copy {
+            let mut props = AVFrame::new();
+            // SAFETY: both frames are valid; this copies timestamps, color tags and side data only.
+            unsafe { ffi::av_frame_copy_props(props.as_mut_ptr(), frame.as_ptr()) };
+            props.set_width(frame.width);
+            props.set_height(frame.height);
+            match super::hw::export_dmabuf(frame) {
+                Ok((dmabuf, format)) => return Ok(Some(Received::DmaBuf { props, dmabuf, format })),
+                Err(why) => {
+                    tracing::warn!(codec = %self.codec_name, "zero-copy unavailable ({why}), downloading frames instead");
+                    self.zero_copy = false;
+                    return Err(Error::ZeroCopyUnavailable(why));
+                }
+            }
+        }
+        Ok(Some(Received::Cpu(download(&frame)?)))
     }
 
     /// Drops buffered frames, e.g. after a seek.
@@ -203,10 +247,55 @@ impl Decoder {
     }
 }
 
+/// Copies a hardware frame to the CPU, counting the bytes (the copy path).
+pub(crate) fn download(frame: &AVFrame) -> Result<AVFrame, Error> {
+    let mut cpu = AVFrame::new();
+    cpu.hwframe_transfer_data(frame).map_err(|e| Error::Decode(format!("downloading hardware frame: {e}")))?;
+    // SAFETY: both frames are valid; this copies timestamps, color tags and side data only.
+    unsafe { ffi::av_frame_copy_props(cpu.as_mut_ptr(), frame.as_ptr()) };
+    let bytes = cpu.image_get_buffer_size(1).unwrap_or(0) as u64;
+    DOWNLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    Ok(cpu)
+}
+
 fn supports_device(codec: &AVCodec, api: HwApi) -> bool {
+    if api == HwApi::Vaapi && !vaapi_libraries_present() {
+        return false;
+    }
     (0..).map_while(|i| codec.hw_config(i)).any(|c| {
         c.device_type == api.device_type() && c.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
     })
+}
+
+/// The FFmpeg build loads libva lazily through generated stubs that abort the process if the
+/// library is missing, so check that the system has it before creating a VAAPI device.
+#[cfg(target_os = "linux")]
+fn vaapi_libraries_present() -> bool {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    }
+    const RTLD_LAZY: c_int = 1;
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| {
+        let missing: Vec<&CStr> = [c"libva.so.2", c"libva-drm.so.2"]
+            .into_iter()
+            // SAFETY: dlopen with a NUL-terminated name; the handle is never closed, which is
+            // what FFmpeg's stubs do with the same libraries anyway.
+            .filter(|name| unsafe { dlopen(name.as_ptr(), RTLD_LAZY) }.is_null())
+            .collect();
+        if !missing.is_empty() {
+            tracing::info!("VAAPI unavailable: {missing:?} not found");
+        }
+        missing.is_empty()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn vaapi_libraries_present() -> bool {
+    false
 }
 
 /// Picks the hardware pixel format of the attached device if FFmpeg offers it, else the first

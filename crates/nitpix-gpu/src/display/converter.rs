@@ -4,6 +4,8 @@
 //! Meant to run on the decode thread (D-21): `wgpu::Device` and `wgpu::Queue` can be used from any
 //! thread, and the UI only binds the finished textures.
 
+use std::sync::{Arc, Mutex};
+
 use nitpix_core::{ColorInfo, Frame, PixelFormat};
 
 use super::{DisplayConversion, transfer_code};
@@ -18,6 +20,39 @@ pub struct DisplayTexture {
     pub codes: wgpu::Texture,
     pub codes_view: wgpu::TextureView,
     pub conversion: DisplayConversion,
+    /// Hands the textures back to the converter's pool once the last clone is dropped.
+    _lease: Arc<Lease>,
+}
+
+/// The two output textures of one conversion.
+#[derive(Clone, Debug)]
+struct Outputs {
+    working: (wgpu::Texture, wgpu::TextureView),
+    codes: (wgpu::Texture, wgpu::TextureView),
+}
+
+/// Output textures that are no longer shown, kept for reuse: allocating a fresh pair for every
+/// 4K frame costs far more than converting it (fresh memory is zeroed by the kernel).
+type Pool = Arc<Mutex<Vec<Outputs>>>;
+
+/// Spare output pairs kept per converter; frames in flight are not counted.
+const POOL_SIZE: usize = 4;
+
+#[derive(Debug)]
+struct Lease {
+    outputs: Option<Outputs>,
+    pool: Pool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // wgpu orders the reuse after any submitted work that still reads the textures.
+        if let (Some(outputs), Ok(mut pool)) = (self.outputs.take(), self.pool.lock())
+            && pool.len() < POOL_SIZE
+        {
+            pool.push(outputs);
+        }
+    }
 }
 
 pub struct DisplayConverter {
@@ -27,6 +62,7 @@ pub struct DisplayConverter {
     layout: wgpu::BindGroupLayout,
     dummy_uint: wgpu::TextureView,
     dummy_float: wgpu::TextureView,
+    pool: Pool,
 }
 
 const WORKGROUP: u32 = 8;
@@ -115,36 +151,39 @@ impl DisplayConverter {
             layout,
             dummy_uint: dummy(wgpu::TextureFormat::R8Uint),
             dummy_float: dummy(wgpu::TextureFormat::Rgba16Float),
+            pool: Pool::default(),
         }
     }
 
-    /// Converts a CPU frame using the color description `color` (the frame's own tags, or the
-    /// user's override, R-16). Returns `None` for frames without CPU planes.
+    /// Converts a frame using the color description `color` (the frame's own tags, or the
+    /// user's override, R-16). CPU frames are uploaded; zero-copy DMA-BUF frames are imported
+    /// (M3a) and the call waits until the GPU has read them, so the decoder may reuse the
+    /// surface afterwards. Returns `None` if the frame can't be read (e.g. a failed import).
     pub fn convert(&self, frame: &Frame, color: &ColorInfo) -> Option<DisplayTexture> {
-        let planes = frame.cpu_planes()?;
         let format = frame.format;
-        let conversion = DisplayConversion::for_frame(format, color);
-        let output = |label| {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: extent(frame.width, frame.height),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: OUTPUT,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&Default::default());
-            (texture, view)
+        let (uploaded, imported): (Vec<wgpu::TextureView>, bool) = match &frame.storage {
+            nitpix_core::FrameStorage::Cpu(planes) => (
+                (0..planes.len()).map(|i| self.upload_plane(frame, i).create_view(&Default::default())).collect(),
+                false,
+            ),
+            #[cfg(target_os = "linux")]
+            nitpix_core::FrameStorage::HwSurface(handle) => {
+                let dmabuf = handle.downcast_ref::<nitpix_core::hw::DmaBufFrame>()?;
+                match crate::interop::import_dmabuf(&self.device, dmabuf, format, frame.width, frame.height) {
+                    Ok(textures) => (textures.iter().map(|t| t.create_view(&Default::default())).collect(), true),
+                    Err(e) => {
+                        tracing::warn!("zero-copy import failed: {e}");
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
         };
-        let (working, working_view) = output("working");
-        let (codes, codes_view) = output("codes");
+        let conversion = DisplayConversion::for_frame(format, color);
+        let outputs = self.outputs(frame.width, frame.height);
+        let (working, working_view) = outputs.working.clone();
+        let (codes, codes_view) = outputs.codes.clone();
 
-        let uploaded: Vec<wgpu::TextureView> =
-            (0..planes.len()).map(|i| self.upload_plane(frame, i).create_view(&Default::default())).collect();
         let (uint_planes, float_plane): (Vec<&wgpu::TextureView>, &wgpu::TextureView) = if format.is_float() {
             (vec![&self.dummy_uint; 3], &uploaded[0])
         } else {
@@ -179,8 +218,44 @@ impl DisplayConverter {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(frame.width.div_ceil(WORKGROUP), frame.height.div_ceil(WORKGROUP), 1);
         }
-        self.queue.submit([encoder.finish()]);
-        Some(DisplayTexture { working, working_view, codes, codes_view, conversion })
+        let submission = self.queue.submit([encoder.finish()]);
+        if imported {
+            // The decoder gets the surface back when the caller drops the frame; make sure the GPU
+            // has read it by then.
+            let wait = wgpu::PollType::Wait { submission_index: Some(submission), timeout: None };
+            if let Err(e) = self.device.poll(wait) {
+                tracing::warn!("waiting for the zero-copy conversion failed: {e}");
+            }
+        }
+        let _lease = Arc::new(Lease { outputs: Some(outputs), pool: self.pool.clone() });
+        Some(DisplayTexture { working, working_view, codes, codes_view, conversion, _lease })
+    }
+
+    /// A pair of output textures of this size, from the pool if one is free.
+    fn outputs(&self, width: u32, height: u32) -> Outputs {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.retain(|o| o.working.0.width() == width && o.working.0.height() == height);
+            if let Some(outputs) = pool.pop() {
+                return outputs;
+            }
+        }
+        let output = |label| {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent(width, height),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OUTPUT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            (texture, view)
+        };
+        Outputs { working: output("working"), codes: output("codes") }
     }
 
     /// Uploads plane `i` as an integer (or float) texture with one texel per sample position.

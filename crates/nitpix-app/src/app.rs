@@ -22,6 +22,8 @@ pub struct Settings {
     /// Close after this many frames (scripted window checks, D-42).
     pub exit_after_frames: Option<u64>,
     pub software_decode: bool,
+    /// Copy hardware frames to the CPU even where they could be imported directly (M3a).
+    pub no_zero_copy: bool,
     /// Up to four files, opened into slots 1–4.
     pub open: Vec<PathBuf>,
     pub layout: Option<Layout>,
@@ -48,6 +50,8 @@ pub struct NitPixApp {
     /// Slot "Open" targets; `slots.len()` means a new slot.
     open_target: usize,
     software_decode: bool,
+    /// Import hardware frames without a copy (M3a): the GPU supports it and it isn't turned off.
+    zero_copy: bool,
     frames: u64,
     settings: Settings,
     started: Instant,
@@ -55,8 +59,16 @@ pub struct NitPixApp {
 
 impl NitPixApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, ffmpeg: String) -> Self {
+        let mut zero_copy = false;
         let (gpu, adapter) = match &cc.wgpu_render_state {
             Some(rs) => {
+                let supported = nitpix_gpu::interop::supports_dmabuf(&rs.device);
+                zero_copy = supported && !settings.no_zero_copy;
+                if zero_copy {
+                    tracing::info!("zero-copy available: hardware frames are imported as DMA-BUFs");
+                } else if !supported {
+                    tracing::info!("zero-copy unavailable (no DMA-BUF import on this GPU device), using the copy path");
+                }
                 let info = rs.adapter.get_info();
                 rs.renderer.write().callback_resources.insert(ViewRenderer::new(&rs.device, rs.target_format));
                 (
@@ -85,6 +97,7 @@ impl NitPixApp {
             path_input: String::new(),
             open_target: 0,
             software_decode: settings.software_decode,
+            zero_copy,
             frames: 0,
             settings,
             started: Instant::now(),
@@ -93,7 +106,7 @@ impl NitPixApp {
 
     fn options(&self, raw: Option<RawVideoOptions>) -> OpenOptions {
         let hw = if self.software_decode { HwDecode::Off } else { HwDecode::Auto };
-        OpenOptions { hw, raw, ..Default::default() }
+        OpenOptions { hw, raw, zero_copy: self.zero_copy && !self.software_decode, ..Default::default() }
     }
 
     /// Opens `path` into slot `target` (or a new slot), asking for raw video parameters first.
@@ -240,6 +253,12 @@ impl NitPixApp {
                 egui::CollapsingHeader::new("System").show(ui, |ui| {
                     ui.label(format!("GPU: {}", self.adapter));
                     ui.label(format!("FFmpeg: {}", self.ffmpeg));
+                    let zero_copy = if self.zero_copy && !self.software_decode { "on" } else { "off (copy path)" };
+                    ui.label(format!("Zero-copy: {zero_copy}"));
+                    ui.label(format!(
+                        "Downloaded: {:.1} MiB",
+                        nitpix_media::downloaded_bytes() as f64 / (1 << 20) as f64
+                    ));
                 });
             });
         });
@@ -472,6 +491,7 @@ impl eframe::App for NitPixApp {
                 for (i, slot) in self.session.slots.iter().enumerate() {
                     slot.log_stats(i, seconds);
                 }
+                tracing::info!(bytes = nitpix_media::downloaded_bytes(), "downloaded from hardware frames");
                 tracing::info!(frames = self.frames, "closing after requested frame count");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

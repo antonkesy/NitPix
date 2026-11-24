@@ -12,6 +12,8 @@ pub mod error;
 pub mod format;
 pub mod frame;
 pub mod graph;
+#[cfg(unix)]
+pub mod hw;
 pub mod node;
 pub mod time;
 pub mod timeline;

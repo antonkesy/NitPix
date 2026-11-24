@@ -52,6 +52,19 @@ impl AnySource {
             Self::Still(s) => s.frame(number),
         }
     }
+
+    fn disable_zero_copy(&mut self) {
+        if let Self::Video(s) = self {
+            s.disable_zero_copy();
+        }
+    }
+
+    fn frame_cpu(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+        match self {
+            Self::Video(s) => s.frame_cpu(number),
+            Self::Still(s) => s.frame(number),
+        }
+    }
 }
 
 /// Frames buffered between the decode thread and the UI.
@@ -65,6 +78,9 @@ pub enum Command {
     Play { from: usize, last: usize, loop_start: Option<usize> },
     /// Stop sending frames.
     Stop,
+    /// Send frame `number` with its pixels on the CPU (for the inspector when frames stay on
+    /// the GPU, M3a).
+    Download { number: usize },
 }
 
 #[derive(Debug)]
@@ -87,6 +103,10 @@ pub enum Event {
     /// Playback reached `last` with no loop.
     Ended {
         generation: u64,
+    },
+    /// The CPU copy asked for with `Download`.
+    Downloaded {
+        frame: DecodedFrame,
     },
 }
 
@@ -201,6 +221,15 @@ fn run(
                     playing = Some(Playing { generation, next: from.min(last), last, loop_start });
                 }
                 Command::Stop => {}
+                Command::Download { number } => {
+                    let event = match source.frame_cpu(number) {
+                        Ok(frame) => Event::Downloaded { frame },
+                        Err(e) => Event::Error { generation, message: e.to_string() },
+                    };
+                    if !send(event) {
+                        return;
+                    }
+                }
             }
             continue;
         }
@@ -245,8 +274,28 @@ fn run(
 
 fn decode(source: &mut AnySource, hook: &mut Option<FrameHook>, number: usize, generation: u64) -> Event {
     match source.frame(number) {
-        Ok(frame) => {
-            let display = hook.as_mut().and_then(|hook| hook(&frame));
+        Ok(mut frame) => {
+            let mut display = hook.as_mut().and_then(|hook| hook(&frame));
+            let zero_copy = matches!(frame.frame.storage, nitpix_core::FrameStorage::HwSurface(_));
+            if zero_copy && display.is_none() && hook.is_some() {
+                // The GPU couldn't import the frame: fall back to the copy path for good.
+                source.disable_zero_copy();
+                match source.frame_cpu(number) {
+                    Ok(cpu) => {
+                        frame = cpu;
+                        display = hook.as_mut().and_then(|hook| hook(&frame));
+                    }
+                    Err(e) => return Event::Error { generation, message: e.to_string() },
+                }
+            }
+            // A zero-copy frame's surface goes back to the decoder once converted: the UI only
+            // needs the converted textures (M3a).
+            if matches!(frame.frame.storage, nitpix_core::FrameStorage::HwSurface(_)) {
+                frame.frame.storage = match &display {
+                    Some(handle) => nitpix_core::FrameStorage::Gpu(handle.clone()),
+                    None => nitpix_core::FrameStorage::Gpu(nitpix_core::GpuHandle::new(())),
+                };
+            }
             Event::Frame { generation, frame, display }
         }
         Err(e) => {

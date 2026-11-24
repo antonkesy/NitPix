@@ -368,3 +368,40 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 - **Decision:** For PQ/HLG sources only, with a toggle: extended Reinhard on max(R, G, B), which keeps hue.
   - The peak comes from the mastering display's maximum luminance, else MaxCLL, else 1000 cd/m², divided by 203.
   - That peak maps to display white. SDR sources are never tone mapped.
+
+## M3a
+
+### D-64 · Vulkan Video spike on Intel: VAAPI stays · Default
+- **Result of D-11:** on the Intel test machine (Raptor Lake-P, Mesa ANV, iHD 26.2.4), FFmpeg 8.1's Vulkan decoder doesn't start: "Device does not support the VK_KHR_video_decode_queue extension". VAAPI decodes every corpus clip.
+- **Decision:** Intel and AMD keep VAAPI → DMA-BUF → Vulkan import. Look at Vulkan Video again when ANV exposes video decode by default.
+
+### D-65 · NVIDIA zero-copy is deferred · Default
+- **Context:** D-08 (NitPix creates the VkDevice for FFmpeg's Vulkan Video decoder) needs an NVIDIA GPU to build and test against, and there is none on the development machine.
+- **Decision:** NVIDIA on Linux uses the copy path (CUDA or software decode, then upload) until the D-08 device setup can be built on real hardware. It isn't written blind. The M3a NVIDIA criteria stay open as [HW] items.
+
+### D-66 · How DMA-BUF frames are imported · Default
+- **Result of D-09:** each plane is imported as its own integer texture (R8/RG8 for NV12, R16/RG16 for P010), through wgpu-hal's `texture_from_dmabuf_fd` and `create_texture_from_hal`. Those are the same texture formats the copy path uploads, so `to_working.wgsl` is shared and the two paths give bit-identical results. wgpu's multi-planar NV12/P010 textures would need a different shader path for no gain.
+- **Result of D-10:** FFmpeg maps the surface to DRM PRIME with one layer per plane. A frame whose layers carry more than one plane (e.g. a CCS aux plane) isn't imported; that source switches to the copy path with a warning. iHD exports single-plane layers.
+- `hwcontext_drm.h` isn't in the generated FFmpeg bindings, so its structs are mirrored by hand in `nitpix-media::ffmpeg::hw`, with a test on their sizes.
+- There is no `trait HwInterop` yet: frames carry a `FrameStorage::HwSurface` handle, and the converter imports the handle types it knows (`DmaBufFrame` on Linux). M3b adds the Windows handle the same way; a trait comes if a third implementation needs one.
+
+### D-67 · Zero-copy frame lifetime and fallbacks · Default
+- **Decision:**
+  - Zero-copy is on when hardware decoding is VAAPI and the wgpu device has `VULKAN_EXTERNAL_MEMORY_DMA_BUF` (requested at device creation when the adapter has it). `--no-zero-copy` turns it off to compare with the copy path.
+  - The decode thread imports and converts each frame right away, waits for that GPU submission, and then gives the surface back to the decoder. The UI only ever holds the converted textures, so the decoder's fixed VAAPI surface pool never runs dry.
+  - Zero-copy frames aren't kept in the decoded-frame cache (D-20); the converted textures are.
+  - The inspector needs CPU samples. When the shown frame has none and playback is paused, that one frame is decoded again on the copy path. The download is counted like any other.
+  - Every failure (export, an unsupported surface format, import) is logged once, and that source continues on the copy path from the same frame. A device without DMA-BUF import is logged once at startup.
+  - Bytes downloaded from hardware frames are counted (`nitpix_media::downloaded_bytes`), shown in the System panel and logged at exit.
+
+### D-68 · Pooled conversion outputs · Default
+- **Context:** allocating the two `Rgba16Float` output textures for each 4K frame (132 MB, which the kernel zeroes) took about 40 ms, 10× the conversion itself.
+- **Decision:** each converter keeps up to four spare output pairs of the current size. A pair goes back to the pool when the last clone of its `DisplayTexture` is dropped; wgpu orders reuse after any GPU work still reading it.
+
+### D-69 · Views read code values only for Y, U and V · Default
+- **Context:** below 1× the view shader averages every covered source texel (D-07), so a minified 4K view reads the whole frame on every UI frame.
+- **Decision:** the second texture (code values) is only read for the Y, U and V channel views. Output is unchanged; a 4×4K grid plays about 35 % faster on the Intel iGPU.
+
+### D-70 · Check for libva before trying VAAPI · Default
+- **Context:** the pinned FFmpeg build loads libva through generated stubs that abort the process when `libva.so.2` or `libva-drm.so.2` is missing. On a Linux system without libva (e.g. the Nix devShell), automatic hardware decoding crashed instead of falling back.
+- **Decision:** before creating a VAAPI device, NitPix `dlopen`s both libraries once. If either is missing, VAAPI is skipped with one log line and the next decoder is tried.

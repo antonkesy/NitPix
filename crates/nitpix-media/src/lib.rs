@@ -15,7 +15,7 @@ mod still;
 pub mod worker;
 
 pub use error::Error;
-pub use ffmpeg::decode::{HwApi, HwDecode};
+pub use ffmpeg::decode::{HwApi, HwDecode, downloaded_bytes};
 pub use ffmpeg::demux::RawVideoOptions;
 pub use index::{FrameIndex, IndexedFrame};
 pub use info::{ColorNames, ContentLight, DecoderInfo, FrameMeta, HdrInfo, MasteringDisplay, MediaInfo, VideoInfo};

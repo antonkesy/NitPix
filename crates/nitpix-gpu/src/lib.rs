@@ -8,6 +8,8 @@
 mod context;
 pub mod display;
 pub mod inspect;
+#[allow(unsafe_code)]
+pub mod interop;
 mod readback;
 pub mod view;
 

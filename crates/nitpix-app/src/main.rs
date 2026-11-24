@@ -18,7 +18,7 @@ use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
-    "usage: nitpix [--software-decode] [--layout single|side|grid|split] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
+    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
               [--exit-after-frames <n>] [FILE...]   (up to four files)";
 
 fn parse_args() -> Result<app::Settings> {
@@ -26,6 +26,7 @@ fn parse_args() -> Result<app::Settings> {
     let mut settings = app::Settings {
         exit_after_frames: None,
         software_decode: false,
+        no_zero_copy: false,
         open: Vec::new(),
         layout: None,
         play: false,
@@ -41,6 +42,7 @@ fn parse_args() -> Result<app::Settings> {
                 settings.exit_after_frames = Some(n.parse().with_context(|| format!("invalid frame count `{n}`"))?);
             }
             Some("--software-decode") => settings.software_decode = true,
+            Some("--no-zero-copy") => settings.no_zero_copy = true,
             Some("--play") => settings.play = true,
             Some("--cycle-layouts") => settings.cycle_layouts = true,
             Some("--pin") => {
@@ -105,6 +107,13 @@ fn main() -> Result<()> {
     // Vulkan on Linux, DX12 on Windows: no OpenGL fallback adapter.
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = nitpix_gpu::primary_backends();
+        // Ask for DMA-BUF import where the adapter has it, for zero-copy decoding (M3a).
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            descriptor.required_features |= nitpix_gpu::interop::zero_copy_features(adapter);
+            descriptor
+        });
     }
     eframe::run_native("NitPix", options, Box::new(move |cc| Ok(Box::new(app::NitPixApp::new(cc, settings, ffmpeg)))))
         .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
