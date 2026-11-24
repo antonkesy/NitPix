@@ -1,5 +1,7 @@
 name: CI
 
+# Every check lives in `cargo xtask ci`, so `cargo xtask ci` locally runs the same thing.
+
 on:
   push:
     branches: [main]
@@ -7,11 +9,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # GPU tests must run on the software adapter: lavapipe on Linux, WARP on Windows.
-  NITPIX_REQUIRE_SOFTWARE_ADAPTER: "1"
 
 jobs:
-  check:
+  ci:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -19,8 +19,11 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-latest
+            args: ""
           - name: Windows
             os: windows-latest
+            # cargo deny runs once, on Linux.
+            args: --no-deny
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -31,19 +34,10 @@ jobs:
       - name: Install lavapipe
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-      - name: Format
+      - name: Install cargo-deny
         if: runner.os == 'Linux'
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build
-        run: cargo build --workspace
-      - name: Test
-        run: cargo test --workspace
-
-  deny:
-    name: cargo deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: cargo xtask ci
+        run: cargo xtask ci ${{ matrix.args }}

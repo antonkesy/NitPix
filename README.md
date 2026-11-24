@@ -10,8 +10,10 @@ Needs Rust stable and a Vulkan (Linux) or DX12 (Windows) GPU driver.
 
 ```sh
 cargo run -p nitpix-app --release
-cargo test --workspace
+cargo xtask ci          # the same checks GitHub CI runs
 ```
+
+`cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine.
 
 ### Nix
 
