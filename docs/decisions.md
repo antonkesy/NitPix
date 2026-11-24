@@ -235,3 +235,16 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 
 ### D-42 · Scripted window check · Default
 - **Decision:** `nitpix --exit-after-frames <n>` draws `n` frames, closes the window and exits with status 0. The [HW] window checks use it, so "the window opens" has a pass/fail result.
+
+## M1a
+
+### D-43 · libclang 21 or older for FFmpeg bindings · Accepted
+- **Context:** rsmpeg 0.18 requires rusty_ffmpeg 0.16.x, which generates its bindings with bindgen 0.71. With libclang 22 (Arch's current LLVM), bindgen 0.71 turns about 15 structs, `AVFormatContext` among them, into opaque placeholders, and rsmpeg then fails to compile. bindgen 0.73 fixes this (tested), but rsmpeg can't use it yet. CI runners ship older LLVM versions and are unaffected.
+- **Decision:** Builds need libclang 21 or older, selected through `LIBCLANG_PATH`. The Nix devShell sets it to nixpkgs' libclang 21. On Arch: `pacman -S clang21` and `LIBCLANG_PATH=/usr/lib/llvm21/lib`. `cargo xtask ci`, `win-test` and `win-deploy` check for libclang 22+ first and fail with that hint.
+- **Revisit:** when rsmpeg moves to a rusty_ffmpeg with bindgen ≥ 0.73.
+
+### D-44 · The pinned FFmpeg build in practice · Default
+- **Pin:** BtbN `autobuild-2026-10-31-12-59`, FFmpeg n8.1.3, LGPL shared, Linux x64 and Windows x64, with SHA-256 sums in `xtask/src/ffmpeg.rs`. Month-end autobuilds are kept long-term; dailies disappear after about two weeks. rsmpeg 0.18 targets the 8.0 API, and its bindings are generated from the 8.1 headers at build time; 8.1 keeps the 8.0 ABI (same library majors).
+- **Contents (checked):** libvmaf, libplacebo, zimg, libvpl, SVT-AV1, libaom, dav1d, VAAPI, Vulkan, CUDA/NVDEC/NVENC and AMF are in. `dnn_processing` is not, so M7 hides that preset (as R-30 already requires for missing filters). x264 and x265 are not (LGPL build).
+- **Layout:** `cargo xtask fetch-ffmpeg` puts the host build in `.ffmpeg/host` (`--target windows` puts it in `.ffmpeg/win64` for cross builds). `.cargo/config.toml` sets `FFMPEG_DLL_PATH` and `FFMPEG_INCLUDE_DIR` to it, so a plain `cargo build` works. rusty_ffmpeg is always used in that `FFMPEG_DLL_PATH` mode, because its other modes pick the link method from the build host's OS, which breaks cross builds.
+- **Finding the libraries at runtime:** on Linux, binaries that link FFmpeg get an rpath to the build's lib dir. It must be `DT_RPATH` (`--disable-new-dtags`), because `DT_RUNPATH` doesn't apply to libswresample, which only libavcodec loads. On Windows, tests find the DLLs through `PATH` (`xtask ci` and `win-test` set it).

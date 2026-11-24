@@ -1,6 +1,20 @@
 //! Demux, decode, encode (FFmpeg), frame index and image loading.
 //!
-//! Empty in M0; decoding arrives in M1a. Raw FFmpeg calls will live in the `ffmpeg` module,
-//! the only place in this crate allowed to use `unsafe` (D-15).
+//! Raw FFmpeg calls live in the `ffmpeg` module, the only place in this crate allowed to use
+//! `unsafe` (D-15).
 
 #![deny(unsafe_code)]
+
+mod error;
+#[allow(unsafe_code)]
+pub mod ffmpeg;
+mod index;
+mod info;
+mod source;
+
+pub use error::Error;
+pub use ffmpeg::decode::{HwApi, HwDecode};
+pub use ffmpeg::demux::RawVideoOptions;
+pub use index::{FrameIndex, IndexedFrame};
+pub use info::{ColorNames, ContentLight, DecoderInfo, FrameMeta, HdrInfo, MasteringDisplay, MediaInfo, VideoInfo};
+pub use source::{DecodedFrame, OpenOptions, Source};

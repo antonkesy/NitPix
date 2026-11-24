@@ -2,7 +2,7 @@
 //!
 //! 1. `cargo nextest archive` for x86_64-pc-windows-msvc, with cargo-xwin's environment.
 //! 2. Upload the archive, a tarball of the workspace files tests read at runtime (testdata/,
-//!    .config/nextest.toml, crate directories) and FFmpeg DLLs if `FFMPEG_DIR` is set.
+//!    .config/nextest.toml, crate directories) and the pinned FFmpeg DLLs (`.ffmpeg/win64`).
 //! 3. Run `cargo-nextest nextest run --archive-file ... --workspace-remap ...` there.
 //! 4. Copy junit.xml back to `<target>/xtask/win-test-junit.xml`.
 //!
@@ -16,7 +16,10 @@ use anyhow::{Result, bail};
 
 use crate::config;
 use crate::remote::{download, powershell, ps_quote, upload};
-use crate::tools::{WINDOWS_TARGET, cargo, ffmpeg_dlls, require, run as run_cmd, target_dir, workspace_root, xwin_env};
+use crate::tools::{
+    WINDOWS_TARGET, cargo, check_libclang, ffmpeg_dlls, require, run as run_cmd, target_dir, windows_ffmpeg,
+    windows_ffmpeg_env, workspace_root, xwin_env,
+};
 
 const ARCHIVE: &str = "nitpix-win-tests.tar.zst";
 const WORKSPACE_TAR: &str = "nitpix-ws.tar.gz";
@@ -54,11 +57,14 @@ pub fn run(args: &[String]) -> Result<()> {
     let archive = out.join(ARCHIVE);
     let ws_tar = out.join(WORKSPACE_TAR);
 
+    check_libclang()?;
+    let ffmpeg = windows_ffmpeg()?;
     println!("==> building the Windows test archive");
     run_cmd(
         cargo()
             .current_dir(&ws)
             .envs(xwin_env()?)
+            .envs(windows_ffmpeg_env(&ffmpeg))
             .args(["nextest", "archive", "--target", WINDOWS_TARGET, "--archive-file"])
             .arg(&archive),
     )?;
@@ -86,7 +92,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ),
     )?;
     upload(win, &[archive.as_path(), ws_tar.as_path()], &win.test_dir)?;
-    let dlls = ffmpeg_dlls()?;
+    let dlls = ffmpeg_dlls(&ffmpeg)?;
     if !dlls.is_empty() {
         powershell(win, &format!("New-Item -ItemType Directory -Force -Path (Join-Path {root} 'bin') | Out-Null"))?;
         let dll_refs: Vec<&Path> = dlls.iter().map(|p| p.as_path()).collect();

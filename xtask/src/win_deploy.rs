@@ -1,7 +1,7 @@
 //! `cargo xtask win-deploy`: release build, zipped and unpacked on the Windows machine.
 //!
-//! Zip layout (matches the release zip): `nitpix.exe`, `LICENSE`, and `ffmpeg\*.dll` when
-//! `FFMPEG_DIR` is set (D-02).
+//! Zip layout (matches the release zip): `nitpix.exe`, `LICENSE` and `ffmpeg\*.dll` from the
+//! pinned build (D-01, D-02).
 
 use std::process::Command;
 
@@ -9,7 +9,10 @@ use anyhow::{Context, Result};
 
 use crate::config;
 use crate::remote::{powershell, ps_quote, upload};
-use crate::tools::{WINDOWS_TARGET, cargo, ffmpeg_dlls, require, run as run_cmd, target_dir, workspace_root, xwin_env};
+use crate::tools::{
+    WINDOWS_TARGET, cargo, check_libclang, ffmpeg_dlls, require, run as run_cmd, target_dir, windows_ffmpeg,
+    windows_ffmpeg_env, workspace_root, xwin_env,
+};
 
 const ZIP: &str = "nitpix-windows-x64.zip";
 
@@ -21,7 +24,9 @@ pub fn run() -> Result<()> {
     require("ssh", "install an OpenSSH client")?;
 
     println!("==> building release for {WINDOWS_TARGET}");
-    run_cmd(cargo().current_dir(&ws).envs(xwin_env()?).args([
+    check_libclang()?;
+    let ffmpeg = windows_ffmpeg()?;
+    run_cmd(cargo().current_dir(&ws).envs(xwin_env()?).envs(windows_ffmpeg_env(&ffmpeg)).args([
         "build",
         "--release",
         "--target",
@@ -40,7 +45,7 @@ pub fn run() -> Result<()> {
     let exe = target.join(WINDOWS_TARGET).join("release/nitpix.exe");
     std::fs::copy(&exe, stage.join("nitpix.exe")).with_context(|| format!("copying {}", exe.display()))?;
     std::fs::copy(ws.join("LICENSE"), stage.join("LICENSE")).context("copying LICENSE")?;
-    let dlls = ffmpeg_dlls()?;
+    let dlls = ffmpeg_dlls(&ffmpeg)?;
     if !dlls.is_empty() {
         let ffmpeg = stage.join("ffmpeg");
         std::fs::create_dir_all(&ffmpeg)?;

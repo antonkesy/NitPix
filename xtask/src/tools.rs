@@ -60,6 +60,40 @@ fn parse_exports(text: &str) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
+/// rsmpeg's bindings come from rusty_ffmpeg 0.16, whose bindgen 0.71 mis-parses FFmpeg's headers
+/// with libclang 22 or newer (D-43). Fails early with a hint instead of opaque rsmpeg errors.
+pub fn check_libclang() -> Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    let dirs: Vec<PathBuf> = match std::env::var_os("LIBCLANG_PATH") {
+        Some(dir) => vec![dir.into()],
+        None => ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"].iter().map(PathBuf::from).collect(),
+    };
+    // The highest libclang.so.N in the search dirs is what clang-sys picks.
+    let newest = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|name| libclang_major(&name))
+        .max();
+    match newest {
+        Some(major) if major >= 22 => bail!(
+            "libclang {major} found{}, but FFmpeg bindings need libclang 21 or older (D-43).\n\
+             Install an older one (Arch: `pacman -S clang21`) and set LIBCLANG_PATH \
+             (e.g. /usr/lib/llvm21/lib), or use the Nix devShell.",
+            std::env::var("LIBCLANG_PATH").map(|p| format!(" in LIBCLANG_PATH={p}")).unwrap_or_default()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// `libclang.so.22.1` -> 22. Unversioned `libclang.so` says nothing.
+fn libclang_major(file_name: &str) -> Option<u32> {
+    file_name.strip_prefix("libclang.so.")?.split('.').next()?.parse().ok()
+}
+
 pub fn require(program: &str, hint: &str) -> Result<()> {
     match Command::new(program).arg("--version").output() {
         Ok(_) => Ok(()),
@@ -75,10 +109,23 @@ pub fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// DLLs of a prebuilt FFmpeg (`$FFMPEG_DIR/bin/*.dll`), if `FFMPEG_DIR` is set.
-pub fn ffmpeg_dlls() -> Result<Vec<PathBuf>> {
-    let Some(dir) = std::env::var_os("FFMPEG_DIR") else { return Ok(Vec::new()) };
-    let bin = Path::new(&dir).join("bin");
+/// The pinned Windows FFmpeg build: fetched if needed. Returns its directory.
+pub fn windows_ffmpeg() -> Result<PathBuf> {
+    crate::ffmpeg::fetch(crate::ffmpeg::Platform::Win64, cfg!(windows))
+}
+
+/// Environment for building against the Windows FFmpeg build in `dir` (overrides the host build
+/// set in `.cargo/config.toml`).
+pub fn windows_ffmpeg_env(dir: &Path) -> Vec<(String, String)> {
+    vec![
+        ("FFMPEG_DLL_PATH".into(), dir.join("lib").display().to_string()),
+        ("FFMPEG_INCLUDE_DIR".into(), dir.join("include").display().to_string()),
+    ]
+}
+
+/// The FFmpeg DLLs in `dir/bin`.
+pub fn ffmpeg_dlls(dir: &Path) -> Result<Vec<PathBuf>> {
+    let bin = dir.join("bin");
     let mut dlls: Vec<PathBuf> = std::fs::read_dir(&bin)
         .with_context(|| format!("reading {}", bin.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -91,6 +138,14 @@ pub fn ffmpeg_dlls() -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libclang_major_from_file_name() {
+        assert_eq!(libclang_major("libclang.so.22.1.8"), Some(22));
+        assert_eq!(libclang_major("libclang.so.21"), Some(21));
+        assert_eq!(libclang_major("libclang.so"), None);
+        assert_eq!(libclang_major("libclang-cpp.so.22"), None);
+    }
 
     #[test]
     fn parses_xwin_exports() {

@@ -1,6 +1,8 @@
 //! `cargo xtask`: build and test automation for NitPix.
 //!
 //! - `ci`: the GitHub CI checks, run locally.
+//! - `fetch-ffmpeg`: download the pinned FFmpeg build into `.ffmpeg/`.
+//! - `gen-testdata`: regenerate the test corpus in `testdata/`.
 //! - `win-test`: cross-build the test suite for Windows, run it on the Windows test machine over
 //!   SSH and pull the JUnit results back.
 //! - `win-deploy`: cross-build a release, zip it and unpack it on the Windows test machine.
@@ -9,6 +11,8 @@
 
 mod ci;
 mod config;
+mod ffmpeg;
+mod gen_testdata;
 mod remote;
 mod tools;
 mod win_deploy;
@@ -24,13 +28,21 @@ commands:
       Run the CI checks locally: fmt, clippy -D warnings, build, test (GPU tests
       on the software adapter unless --any-adapter) and cargo deny. --windows
       also runs win-test.
+  fetch-ffmpeg [--target windows|linux]
+      Download the pinned FFmpeg build (checksum-verified) into .ffmpeg/host,
+      or .ffmpeg/win64 for cross builds. Builds find .ffmpeg/host through
+      .cargo/config.toml.
+  gen-testdata
+      Regenerate testdata/ (Linux): clips encoded with the system ffmpeg
+      (needs libx264, libx265, libsvtav1), expected ffprobe output and
+      per-frame checksums from the pinned build.
   win-test [--software-only] [-- <nextest filters>]
       Cross-build the tests for x86_64-pc-windows-msvc, run them on the Windows
       machine with cargo-nextest and copy junit.xml back. Fails if the remote
       session can only see a software GPU adapter, unless --software-only.
   win-deploy
       Cross-build a release, zip nitpix.exe with its licenses (and FFmpeg DLLs
-      when FFMPEG_DIR is set) and unpack it on the Windows machine.
+      from .ffmpeg/win64) and unpack it on the Windows machine.
 ";
 
 fn main() -> Result<()> {
@@ -39,6 +51,8 @@ fn main() -> Result<()> {
     let rest: Vec<String> = args.collect();
     match command.as_deref() {
         Some("ci") => ci::run(&rest),
+        Some("fetch-ffmpeg") => ffmpeg::run(&rest),
+        Some("gen-testdata") => gen_testdata::run(&rest),
         Some("win-test") => win_test::run(&rest),
         Some("win-deploy") => {
             if !rest.is_empty() {

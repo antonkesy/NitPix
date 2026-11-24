@@ -1,0 +1,345 @@
+//! [`Source`]: exact, frame-number based access to a video file.
+//!
+//! - Frame `n` is always the `n`-th frame in presentation order (D-19), whatever the GOP layout.
+//! - Asking for the next few frames decodes forward; anything else seeks to the keyframe before
+//!   the target and decodes up to it. Every frame decoded on the way is cached (D-20), so
+//!   stepping back within the GOP is instant.
+//! - If hardware decoding produces a pixel format NitPix has no layout for, the source reopens
+//!   the decoder in software and carries on.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use nitpix_core::{Frame, Timestamp};
+use rsmpeg::avcodec::{AVCodecParameters, AVPacket};
+use rsmpeg::ffi;
+
+use crate::Error;
+use crate::ffmpeg::convert::{frame_color, pixel_format, to_frame};
+use crate::ffmpeg::decode::{Decoder, HwDecode, picture_type, side_data_names};
+use crate::ffmpeg::demux::{Demuxer, RawVideoOptions};
+use crate::ffmpeg::probe::{frame_hdr, media_info};
+use crate::index::FrameIndex;
+use crate::info::{DecoderInfo, FrameMeta, MediaInfo};
+
+/// Decode forward instead of seeking when the target is at most this many frames ahead.
+const SEQUENTIAL_WINDOW: usize = 48;
+/// How often a seek falls back to an earlier keyframe before giving up.
+const SEEK_ATTEMPTS: usize = 4;
+
+#[derive(Clone, Debug)]
+pub struct OpenOptions {
+    pub hw: HwDecode,
+    /// Set for headerless raw video (R-03).
+    pub raw: Option<RawVideoOptions>,
+    /// Memory budget of the decoded-frame cache (D-20).
+    pub cache_bytes: usize,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self { hw: HwDecode::Auto, raw: None, cache_bytes: 512 << 20 }
+    }
+}
+
+/// A decoded frame with its metadata. Cloning shares the pixels.
+#[derive(Clone, Debug)]
+pub struct DecodedFrame {
+    pub frame: Frame,
+    pub meta: FrameMeta,
+}
+
+pub struct Source {
+    path: PathBuf,
+    options: OpenOptions,
+    info: MediaInfo,
+    index: FrameIndex,
+    demuxer: Demuxer,
+    codecpar: AVCodecParameters,
+    decoder: Decoder,
+    /// Frame number the decoder outputs next when decoding sequentially, if known.
+    next: Option<usize>,
+    /// A packet the decoder refused because its output queue was full.
+    pending: Option<AVPacket>,
+    drained: bool,
+    cache: FrameCache,
+}
+
+impl Source {
+    /// Opens a file, builds its frame index and decodes the first frame. This reads the whole
+    /// file once, so call it off the UI thread (rule 5).
+    pub fn open(path: &Path, options: OpenOptions) -> Result<Self, Error> {
+        let started = Instant::now();
+        let demuxer = Demuxer::open(path, options.raw.as_ref())?;
+        let codecpar = demuxer.codecpar();
+        let mut info = media_info(path, &demuxer);
+        let time_base = demuxer.time_base();
+
+        let mut scanner = Demuxer::open(path, options.raw.as_ref())?;
+        let index = match FrameIndex::from_packets(&scanner.scan_packets()?, time_base) {
+            Some(index) => index,
+            None => {
+                tracing::info!(path = %path.display(), "packets lack timestamps, indexing by decoding");
+                index_by_decoding(&mut scanner, &codecpar, time_base)?
+            }
+        };
+        drop(scanner);
+        if index.is_empty() {
+            return Err(Error::Open { path: path.to_owned(), message: "no video frames".into() });
+        }
+        info.video.frame_count = index.len();
+
+        let decoder = Decoder::open(&codecpar, options.hw)?;
+        let cache = FrameCache::new(options.cache_bytes);
+        let mut source = Self {
+            path: path.to_owned(),
+            options,
+            info,
+            index,
+            demuxer,
+            codecpar,
+            decoder,
+            next: Some(0),
+            pending: None,
+            drained: false,
+            cache,
+        };
+
+        let first = source.frame(0)?;
+        source.info.video.frame_color = first.meta.color;
+        source.info.video.decoder =
+            DecoderInfo { name: source.decoder.codec_name().to_owned(), hw: source.decoder.active_hw() };
+        tracing::info!(
+            path = %path.display(),
+            frames = source.index.len(),
+            decoder = %source.info.video.decoder.describe(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "opened source"
+        );
+        Ok(source)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    pub fn index(&self) -> &FrameIndex {
+        &self.index
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Frame `number` in presentation order, exactly.
+    pub fn frame(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+        if number >= self.index.len() {
+            return Err(Error::FrameOutOfRange { number, count: self.index.len() });
+        }
+        if let Some(frame) = self.cache.get(number) {
+            return Ok(frame);
+        }
+        match self.decode_to(number) {
+            Err(Error::UnsupportedPixelFormat(format)) if self.decoder.has_device() => {
+                tracing::warn!(%format, "hardware decoder output has no NitPix layout, switching to software");
+                self.decoder = Decoder::open(&self.codecpar, HwDecode::Off)?;
+                self.info.video.decoder.hw = None;
+                self.next = None;
+                self.decode_to(number)
+            }
+            result => result,
+        }
+    }
+
+    fn decode_to(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+        let sequential = self.next.is_some_and(|next| number >= next && number - next <= SEQUENTIAL_WINDOW);
+        if sequential {
+            while let Some(frame) = self.decode_next()? {
+                self.cache.insert(frame.clone());
+                match frame.meta.number.cmp(&number) {
+                    std::cmp::Ordering::Equal => return Ok(frame),
+                    std::cmp::Ordering::Greater => break,
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+        }
+        self.seek_and_decode(number)
+    }
+
+    fn seek_and_decode(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+        let mut key = self.index.keyframe_at_or_before(number).unwrap_or(0);
+        for _ in 0..SEEK_ATTEMPTS {
+            let pts = self.index.get(key).map(|f| f.pts).unwrap_or_default();
+            self.demuxer.seek(pts)?;
+            self.reset_decoder();
+            while let Some(frame) = self.decode_next()? {
+                let n = frame.meta.number;
+                if n >= key {
+                    self.cache.insert(frame.clone());
+                }
+                if n == number {
+                    return Ok(frame);
+                }
+                if n > number {
+                    break; // landed past the target: try an earlier keyframe
+                }
+            }
+            if key == 0 {
+                break;
+            }
+            key = self.index.keyframe_at_or_before(key - 1).unwrap_or(0);
+        }
+        Err(Error::Seek(format!("frame {number} was never decoded")))
+    }
+
+    fn reset_decoder(&mut self) {
+        self.decoder.flush();
+        self.pending = None;
+        self.drained = false;
+        self.next = None;
+    }
+
+    /// The next frame in presentation order from the current position, or `None` at the end.
+    fn decode_next(&mut self) -> Result<Option<DecodedFrame>, Error> {
+        loop {
+            if let Some(av) = self.decoder.receive()? {
+                let ts =
+                    if av.best_effort_timestamp != ffi::AV_NOPTS_VALUE { av.best_effort_timestamp } else { av.pts };
+                let Some(number) = self.index.number_of(ts) else {
+                    tracing::warn!(pts = ts, "decoded frame is not in the index, skipped");
+                    continue;
+                };
+                let indexed = self.index.get(number).copied();
+                let pts = Timestamp::new(ts, self.index.time_base());
+                let frame = to_frame(&av, pts)?;
+                let mut color = frame_color(&av);
+                if let Some((_, Some(range))) = pixel_format(av.format) {
+                    color.range = range;
+                }
+                if number == 0 {
+                    self.fill_frame_hdr(&av);
+                }
+                let meta = FrameMeta {
+                    number,
+                    pts,
+                    dts: (av.pkt_dts != ffi::AV_NOPTS_VALUE).then_some(av.pkt_dts),
+                    picture_type: picture_type(av.pict_type),
+                    key_frame: av.flags & ffi::AV_FRAME_FLAG_KEY as i32 != 0,
+                    packet_size: indexed.and_then(|f| f.packet_size),
+                    side_data: side_data_names(&av),
+                    color,
+                };
+                self.next = Some(number + 1);
+                return Ok(Some(DecodedFrame { frame, meta }));
+            }
+            if self.drained {
+                return Ok(None);
+            }
+            let packet = match self.pending.take() {
+                Some(packet) => Some(packet),
+                None => self.demuxer.read_video_packet()?,
+            };
+            match packet {
+                Some(packet) => {
+                    if !self.decoder.send(Some(&packet))? {
+                        self.pending = Some(packet);
+                    }
+                }
+                None => {
+                    self.decoder.send(None)?;
+                    self.drained = true;
+                }
+            }
+        }
+    }
+
+    /// Streams often carry HDR metadata only in the bitstream; take it from the first frame.
+    fn fill_frame_hdr(&mut self, av: &ffi::AVFrame) {
+        let from_frame = frame_hdr(av);
+        let hdr = &mut self.info.video.hdr;
+        hdr.mastering_display = hdr.mastering_display.or(from_frame.mastering_display);
+        hdr.content_light = hdr.content_light.or(from_frame.content_light);
+        hdr.hdr10_plus |= from_frame.hdr10_plus;
+        hdr.dolby_vision |= from_frame.dolby_vision;
+    }
+
+    pub fn options(&self) -> &OpenOptions {
+        &self.options
+    }
+}
+
+/// Decodes the whole stream once to learn each frame's timestamp, for streams whose packets have
+/// none.
+fn index_by_decoding(
+    demuxer: &mut Demuxer,
+    codecpar: &AVCodecParameters,
+    time_base: nitpix_core::Rational,
+) -> Result<FrameIndex, Error> {
+    let mut decoder = Decoder::open(codecpar, HwDecode::Off)?;
+    let mut frames = Vec::new();
+    let mut collect = |decoder: &mut Decoder| -> Result<(), Error> {
+        while let Some(av) = decoder.receive()? {
+            frames.push((av.best_effort_timestamp, av.flags & ffi::AV_FRAME_FLAG_KEY as i32 != 0));
+        }
+        Ok(())
+    };
+    while let Some(packet) = demuxer.read_video_packet()? {
+        while !decoder.send(Some(&packet))? {
+            collect(&mut decoder)?;
+        }
+        collect(&mut decoder)?;
+    }
+    decoder.send(None)?;
+    collect(&mut decoder)?;
+    Ok(FrameIndex::from_decoded(frames, time_base))
+}
+
+/// Recently decoded frames, least recently used evicted first once over budget (D-20).
+struct FrameCache {
+    max_bytes: usize,
+    used: usize,
+    tick: u64,
+    frames: HashMap<usize, (DecodedFrame, u64)>,
+}
+
+impl FrameCache {
+    fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, used: 0, tick: 0, frames: HashMap::new() }
+    }
+
+    fn get(&mut self, number: usize) -> Option<DecodedFrame> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.frames.get_mut(&number).map(|(frame, used)| {
+            *used = tick;
+            frame.clone()
+        })
+    }
+
+    fn insert(&mut self, frame: DecodedFrame) {
+        let size = frame_bytes(&frame.frame);
+        if size > self.max_bytes {
+            return;
+        }
+        self.tick += 1;
+        if let Some((old, _)) = self.frames.insert(frame.meta.number, (frame, self.tick)) {
+            self.used -= frame_bytes(&old.frame);
+        }
+        self.used += size;
+        while self.used > self.max_bytes {
+            let Some((&oldest, _)) = self.frames.iter().min_by_key(|(_, (_, t))| *t) else { break };
+            if let Some((evicted, _)) = self.frames.remove(&oldest) {
+                self.used -= frame_bytes(&evicted.frame);
+            }
+        }
+    }
+}
+
+fn frame_bytes(frame: &Frame) -> usize {
+    frame.cpu_planes().map_or(0, |planes| planes.iter().map(|p| p.data().len()).sum())
+}

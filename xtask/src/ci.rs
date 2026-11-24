@@ -8,7 +8,8 @@
 
 use anyhow::{Result, bail};
 
-use crate::tools::{cargo, require, run as run_cmd, workspace_root};
+use crate::ffmpeg;
+use crate::tools::{cargo, check_libclang, require, run as run_cmd, workspace_root};
 use crate::win_test;
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -27,6 +28,9 @@ pub fn run(args: &[String]) -> Result<()> {
         require("cargo-deny", "install cargo-deny, use the Nix devShell, or pass --no-deny")?;
     }
 
+    check_libclang()?;
+    let ffmpeg_dir = ffmpeg::fetch(ffmpeg::Platform::host(), true)?;
+
     let ws = workspace_root();
     let step = |name: &str, args: &[&str]| -> Result<()> {
         println!("==> {name}");
@@ -34,6 +38,13 @@ pub fn run(args: &[String]) -> Result<()> {
         cmd.current_dir(&ws).args(args);
         if !any_adapter {
             cmd.env("NITPIX_REQUIRE_SOFTWARE_ADAPTER", "1");
+        }
+        if cfg!(windows) {
+            // Test binaries find the FFmpeg DLLs through PATH (Linux uses rpath, see nitpix-media/build.rs).
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![ffmpeg_dir.join("bin")];
+            paths.extend(std::env::split_paths(&path));
+            cmd.env("PATH", std::env::join_paths(paths).expect("valid PATH"));
         }
         run_cmd(&mut cmd)
     };

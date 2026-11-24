@@ -14,10 +14,13 @@ publish = false
 
 [workspace.dependencies]
 nitpix-core = { path = "crates/nitpix-core" }
+nitpix-media = { path = "crates/nitpix-media" }
 nitpix-nodes = { path = "crates/nitpix-nodes" }
 
 anyhow = "1.0.105"
+crossbeam-channel = "0.5.17"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+rsmpeg = { version = "0.18.0", default-features = false, features = ["ffmpeg8"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

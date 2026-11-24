@@ -31,9 +31,14 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install lavapipe
+      - name: Cache FFmpeg build
+        uses: actions/cache@v4
+        with:
+          path: .ffmpeg/downloads
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('xtask/src/ffmpeg.rs') }}
+      - name: Install lavapipe and libclang
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libclang-dev
       - name: Install cargo-deny
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@v2

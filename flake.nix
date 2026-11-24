@@ -54,9 +54,12 @@
           vulkan-tools
           vulkan-validation-layers
           zip
+          unzip
           openssh
         ];
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+        # rusty_ffmpeg's bindgen 0.71 breaks with libclang 22+ (D-43).
+        LIBCLANG_PATH = "${pkgs.llvmPackages_21.libclang.lib}/lib";
         VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
         # lavapipe, the software adapter CI uses for GPU and golden tests.
         VK_ADD_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";

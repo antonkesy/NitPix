@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# The pinned FFmpeg build from `cargo xtask fetch-ffmpeg` (D-01). Variables already set in the
+# environment win, so a different FFmpeg 8.x can be used at build time by exporting them.
+[env]
+FFMPEG_DLL_PATH = { value = ".ffmpeg/host/lib", relative = true }
+FFMPEG_INCLUDE_DIR = { value = ".ffmpeg/host/include", relative = true }
