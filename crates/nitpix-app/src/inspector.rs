@@ -67,6 +67,8 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, stat
         })
         .collect();
     let reference = inspections.get(session.reference).cloned().flatten();
+    let reference_format =
+        session.slots.get(session.reference).and_then(|s| s.shown.as_ref()).map(|s| s.frame.frame.format);
 
     for (i, slot) in session.slots.iter().enumerate() {
         let Some(shown) = &slot.shown else { continue };
@@ -103,7 +105,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, stat
             if i != session.reference
                 && let Some(reference) = &reference
             {
-                row(ui, "Δ reference", difference(inspection, reference));
+                row(ui, "Δ reference", difference(inspection, reference, Some(frame.format) == reference_format));
             }
         });
         if state.grid > 0 && state.plane < frame.format.planes().len() {
@@ -136,12 +138,11 @@ fn row(ui: &mut egui::Ui, key: &str, value: String) {
     ui.end_row();
 }
 
-/// Raw differences per plane when the formats match, and the luminance difference.
-fn difference(a: &Inspection, reference: &Inspection) -> String {
+/// Raw differences per plane when the pixel formats are the same (codes of different bit depths
+/// or layouts can't be subtracted), and the luminance difference.
+fn difference(a: &Inspection, reference: &Inspection, same_format: bool) -> String {
     let mut parts = Vec::new();
-    let same_layout = a.samples.len() == reference.samples.len()
-        && a.samples.iter().zip(&reference.samples).all(|(x, y)| x.values.len() == y.values.len());
-    if same_layout {
+    if same_format {
         let raw: Vec<String> = a
             .samples
             .iter()
@@ -192,6 +193,23 @@ fn values(format: PixelFormat, sample: &PlaneSample) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_38_raw_difference_only_for_the_same_format() {
+        let inspection = |y: u32, nits: f32| Inspection {
+            x: 0,
+            y: 0,
+            samples: vec![PlaneSample { plane: 0, x: 0, y: 0, values: vec![Sample::Int(y)] }],
+            normalized: vec![vec![0.0]],
+            linear: [0.0; 3],
+            nits,
+            display: [0; 3],
+            alpha: 1.0,
+        };
+        let (a, b) = (inspection(659, 100.0), inspection(172, 70.0));
+        assert_eq!(difference(&a, &b, true), "raw +487, +30.00 cd/m²");
+        assert_eq!(difference(&a, &b, false), "+30.00 cd/m²");
+    }
 
     #[test]
     fn plane_names() {
