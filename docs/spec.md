@@ -1,6 +1,6 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-71)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-73)
 
 ## Overview
 

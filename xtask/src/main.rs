@@ -32,10 +32,11 @@ commands:
       Download the pinned FFmpeg build (checksum-verified) into .ffmpeg/host,
       or .ffmpeg/win64 for cross builds. Builds find .ffmpeg/host through
       .cargo/config.toml.
-  gen-testdata
+  gen-testdata [--metrics]
       Regenerate testdata/ (Linux): clips encoded with the system ffmpeg
-      (needs libx264, libx265, libsvtav1), expected ffprobe output and
-      per-frame checksums from the pinned build.
+      (needs libx264, libx265, libsvtav1), expected ffprobe output,
+      per-frame checksums and metric results from the pinned build.
+      --metrics regenerates only the metric pairs.
   win-test [--software-only] [-- <nextest filters>]
       Cross-build the tests for x86_64-pc-windows-msvc, run them on the Windows
       machine with cargo-nextest and copy junit.xml back. Fails if the remote

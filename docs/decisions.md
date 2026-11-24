@@ -430,3 +430,15 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - Superseded: D-06, D-36 and D-37 fully, and parts of D-03, D-15, D-17 and D-18 (each says which).
   - Variants to compare are made with other tools and opened as files. Different resolutions are shown together (R-40), but metrics need equal sizes (R-41), so a scaled variant has to be made outside NitPix.
   - Screenshots, metric export and session files (R-22, R-23) record analysis results and stay.
+
+### D-72 · M3b deferred until a Windows machine is set up · Accepted
+- **Context:** every M3b criterion is [HW] on the Windows test machine, and none is configured, so D3D12 interop could only be written blind and cross-compiled.
+- **Decision:** like NVIDIA zero-copy (D-65), M3b waits for hardware. M4 starts now; Windows uses the copy path.
+
+## M4
+
+### D-73 · Metric reference data and inputs · Default
+- **Reference data:** `cargo xtask gen-testdata --metrics` re-encodes three corpus clips at low quality (8-bit 4:2:0, 10-bit 4:2:0 PQ, 10-bit 4:4:4). It stores the pinned FFmpeg's per-frame `psnr` and `ssim` metadata and libvmaf's JSON log (VMAF, `float_ms_ssim`) next to them, so tests need no FFmpeg binary.
+- **Inputs:** every metric reads a frame's color components at native bit depth. NV12/P010 compare with planar 4:2:0 of the same depth, and alpha is ignored. Metrics refuse float formats and different sample layouts, with the reason shown (R-41).
+- **MS-SSIM** runs on luma only, as libvmaf does, so it isn't available for RGB sources; PSNR and SSIM handle RGB per component as FFmpeg does.
+- **Precision:** the CPU references follow FFmpeg and libvmaf (integer sums for SSIM; libvmaf's float/double mix for MS-SSIM). They match to about 1e-6, 1000× inside N-05.

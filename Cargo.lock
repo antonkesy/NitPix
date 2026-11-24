@@ -1534,6 +1534,11 @@ dependencies = [
 [[package]]
 name = "nitpix-metrics"
 version = "0.0.0"
+dependencies = [
+ "nitpix-core",
+ "nitpix-media",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "nohash-hasher"

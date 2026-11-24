@@ -10,6 +10,11 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+nitpix-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+nitpix-media.workspace = true
 
 [lints]
 workspace = true

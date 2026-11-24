@@ -1,0 +1,108 @@
+frame:0    pts:0       pts_time:0
+lavfi.psnr.mse.y=1083.071411
+lavfi.psnr.psnr.y=29.850943
+lavfi.psnr.mse.u=246.902863
+lavfi.psnr.psnr.u=36.272251
+lavfi.psnr.mse.v=323.545380
+lavfi.psnr.psnr.v=35.098160
+lavfi.psnr.mse_avg=551.173218
+lavfi.psnr.psnr_avg=32.784630
+frame:1    pts:40      pts_time:0.04
+lavfi.psnr.mse.y=1030.350098
+lavfi.psnr.psnr.y=30.067665
+lavfi.psnr.mse.u=257.063232
+lavfi.psnr.psnr.u=36.097115
+lavfi.psnr.mse.v=386.213165
+lavfi.psnr.psnr.v=34.329243
+lavfi.psnr.mse_avg=557.875488
+lavfi.psnr.psnr_avg=32.732140
+frame:2    pts:80      pts_time:0.08
+lavfi.psnr.mse.y=1034.669067
+lavfi.psnr.psnr.y=30.049498
+lavfi.psnr.mse.u=266.063812
+lavfi.psnr.psnr.u=35.947655
+lavfi.psnr.mse.v=405.352905
+lavfi.psnr.psnr.v=34.119179
+lavfi.psnr.mse_avg=568.695251
+lavfi.psnr.psnr_avg=32.648716
+frame:3    pts:120     pts_time:0.12
+lavfi.psnr.mse.y=1073.635742
+lavfi.psnr.psnr.y=29.888943
+lavfi.psnr.mse.u=278.502686
+lavfi.psnr.psnr.u=35.749218
+lavfi.psnr.mse.v=426.970551
+lavfi.psnr.psnr.v=33.893532
+lavfi.psnr.mse_avg=593.036316
+lavfi.psnr.psnr_avg=32.466702
+frame:4    pts:160     pts_time:0.16
+lavfi.psnr.mse.y=1043.485352
+lavfi.psnr.psnr.y=30.012650
+lavfi.psnr.mse.u=267.069977
+lavfi.psnr.psnr.u=35.931263
+lavfi.psnr.mse.v=396.671814
+lavfi.psnr.psnr.v=34.213200
+lavfi.psnr.mse_avg=569.075745
+lavfi.psnr.psnr_avg=32.645813
+frame:5    pts:200     pts_time:0.2
+lavfi.psnr.mse.y=1166.050781
+lavfi.psnr.psnr.y=29.530338
+lavfi.psnr.mse.u=280.410645
+lavfi.psnr.psnr.u=35.719566
+lavfi.psnr.mse.v=419.857788
+lavfi.psnr.psnr.v=33.966492
+lavfi.psnr.mse_avg=622.106384
+lavfi.psnr.psnr_avg=32.258865
+frame:6    pts:240     pts_time:0.24
+lavfi.psnr.mse.y=1090.673096
+lavfi.psnr.psnr.y=29.820566
+lavfi.psnr.mse.u=277.426239
+lavfi.psnr.psnr.u=35.766037
+lavfi.psnr.mse.v=419.373962
+lavfi.psnr.psnr.v=33.971497
+lavfi.psnr.mse_avg=595.824402
+lavfi.psnr.psnr_avg=32.446331
+frame:7    pts:280     pts_time:0.28
+lavfi.psnr.mse.y=1204.121704
+lavfi.psnr.psnr.y=29.390808
+lavfi.psnr.mse.u=306.457672
+lavfi.psnr.psnr.u=35.333809
+lavfi.psnr.mse.v=467.036957
+lavfi.psnr.psnr.v=33.504002
+lavfi.psnr.mse_avg=659.205444
+lavfi.psnr.psnr_avg=32.007305
+frame:8    pts:320     pts_time:0.32
+lavfi.psnr.mse.y=1217.696167
+lavfi.psnr.psnr.y=29.342123
+lavfi.psnr.mse.u=282.262909
+lavfi.psnr.psnr.u=35.690975
+lavfi.psnr.mse.v=444.242279
+lavfi.psnr.psnr.v=33.721313
+lavfi.psnr.mse_avg=648.067139
+lavfi.psnr.psnr_avg=32.081314
+frame:9    pts:360     pts_time:0.36
+lavfi.psnr.mse.y=1230.617065
+lavfi.psnr.psnr.y=29.296284
+lavfi.psnr.mse.u=302.900330
+lavfi.psnr.psnr.u=35.384514
+lavfi.psnr.mse.v=470.331573
+lavfi.psnr.psnr.v=33.473473
+lavfi.psnr.mse_avg=667.949646
+lavfi.psnr.psnr_avg=31.950075
+frame:10   pts:400     pts_time:0.4
+lavfi.psnr.mse.y=1291.258057
+lavfi.psnr.psnr.y=29.087381
+lavfi.psnr.mse.u=322.689331
+lavfi.psnr.psnr.u=35.109665
+lavfi.psnr.mse.v=498.227142
+lavfi.psnr.psnr.v=33.223240
+lavfi.psnr.mse_avg=704.058167
+lavfi.psnr.psnr_avg=31.721428
+frame:11   pts:440     pts_time:0.44
+lavfi.psnr.mse.y=1256.337158
+lavfi.psnr.psnr.y=29.206451
+lavfi.psnr.mse.u=295.409424
+lavfi.psnr.psnr.u=35.493271
+lavfi.psnr.mse.v=440.904175
+lavfi.psnr.psnr.v=33.754070
+lavfi.psnr.mse_avg=664.216919
+lavfi.psnr.psnr_avg=31.974413

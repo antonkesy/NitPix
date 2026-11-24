@@ -1,0 +1,72 @@
+frame:0    pts:0       pts_time:0
+lavfi.ssim.Y=0.911460
+lavfi.ssim.U=0.961142
+lavfi.ssim.V=0.958822
+lavfi.ssim.All=0.943808
+lavfi.ssim.dB=12.503241
+frame:1    pts:40      pts_time:0.04
+lavfi.ssim.Y=0.913841
+lavfi.ssim.U=0.957071
+lavfi.ssim.V=0.955387
+lavfi.ssim.All=0.942100
+lavfi.ssim.dB=12.373192
+frame:2    pts:80      pts_time:0.08
+lavfi.ssim.Y=0.914741
+lavfi.ssim.U=0.954623
+lavfi.ssim.V=0.954665
+lavfi.ssim.All=0.941343
+lavfi.ssim.dB=12.316821
+frame:3    pts:120     pts_time:0.12
+lavfi.ssim.Y=0.913986
+lavfi.ssim.U=0.954094
+lavfi.ssim.V=0.950597
+lavfi.ssim.All=0.939559
+lavfi.ssim.dB=12.186704
+frame:4    pts:160     pts_time:0.16
+lavfi.ssim.Y=0.916465
+lavfi.ssim.U=0.957518
+lavfi.ssim.V=0.955449
+lavfi.ssim.All=0.943144
+lavfi.ssim.dB=12.452234
+frame:5    pts:200     pts_time:0.2
+lavfi.ssim.Y=0.906878
+lavfi.ssim.U=0.955655
+lavfi.ssim.V=0.950525
+lavfi.ssim.All=0.937686
+lavfi.ssim.dB=12.054132
+frame:6    pts:240     pts_time:0.24
+lavfi.ssim.Y=0.914099
+lavfi.ssim.U=0.956174
+lavfi.ssim.V=0.952736
+lavfi.ssim.All=0.941003
+lavfi.ssim.dB=12.291695
+frame:7    pts:280     pts_time:0.28
+lavfi.ssim.Y=0.911373
+lavfi.ssim.U=0.950323
+lavfi.ssim.V=0.949700
+lavfi.ssim.All=0.937132
+lavfi.ssim.dB=12.015714
+frame:8    pts:320     pts_time:0.32
+lavfi.ssim.Y=0.909195
+lavfi.ssim.U=0.954811
+lavfi.ssim.V=0.951688
+lavfi.ssim.All=0.938565
+lavfi.ssim.dB=12.115832
+frame:9    pts:360     pts_time:0.36
+lavfi.ssim.Y=0.907366
+lavfi.ssim.U=0.952041
+lavfi.ssim.V=0.946864
+lavfi.ssim.All=0.935424
+lavfi.ssim.dB=11.899288
+frame:10   pts:400     pts_time:0.4
+lavfi.ssim.Y=0.904658
+lavfi.ssim.U=0.948422
+lavfi.ssim.V=0.945511
+lavfi.ssim.All=0.932864
+lavfi.ssim.dB=11.730449
+frame:11   pts:440     pts_time:0.44
+lavfi.ssim.Y=0.906097
+lavfi.ssim.U=0.953671
+lavfi.ssim.V=0.952035
+lavfi.ssim.All=0.937268
+lavfi.ssim.dB=12.025083

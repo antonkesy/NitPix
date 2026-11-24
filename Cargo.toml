@@ -40,3 +40,7 @@ undocumented_unsafe_blocks = "deny"
 
 [profile.release]
 debug = "line-tables-only"
+
+# The CPU reference metrics are tested on whole clips; unoptimized they take half a minute.
+[profile.dev.package.nitpix-metrics]
+opt-level = 3

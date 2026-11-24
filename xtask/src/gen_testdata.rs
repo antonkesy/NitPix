@@ -6,6 +6,8 @@
 //!   tests compare against:
 //!   - `<clip>.ffprobe.json`: `ffprobe -show_streams -show_frames` (R-36, R-37);
 //!   - `<clip>.framecrc`: Adler-32 of every decoded frame in its native pixel format (seek tests).
+//! - Metric pairs (M4): a corpus clip re-encoded at low quality, plus the pinned FFmpeg's
+//!   per-frame psnr, ssim and libvmaf (VMAF, float_ms_ssim) results for the pair (N-05).
 //!
 //! Every file is small, and the corpus is committed so tests and CI never need an encoder.
 //! `testdata/README.md` lists what each clip is for.
@@ -274,9 +276,11 @@ fn stills(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    if !args.is_empty() {
-        bail!("gen-testdata takes no arguments");
-    }
+    let metrics_only = match args {
+        [] => false,
+        [flag] if flag == "--metrics" => true,
+        _ => bail!("gen-testdata takes no arguments except --metrics"),
+    };
     if cfg!(windows) {
         bail!("gen-testdata runs on Linux (the corpus is committed, so Windows never needs it)");
     }
@@ -286,6 +290,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let out = workspace_root().join("testdata");
     std::fs::create_dir_all(&out)?;
 
+    if metrics_only {
+        return metric_pairs(&encoder, &pinned, &out);
+    }
     for clip in CLIPS {
         println!("==> {}", clip.name);
         let path = out.join(clip.name);
@@ -310,6 +317,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     stills(&encoder, &pinned, &out)?;
+    metric_pairs(&encoder, &pinned, &out)?;
     println!("==> testdata regenerated in {}", out.display());
     Ok(())
 }
@@ -363,5 +371,57 @@ fn framecrc(bin: &Path, clip: &Clip, path: &Path) -> Result<()> {
         bail!("framecrc failed on {}: {}", clip.name, String::from_utf8_lossy(&output.stderr));
     }
     std::fs::write(path.with_file_name(format!("{}.framecrc", clip.name)), output.stdout)?;
+    Ok(())
+}
+
+/// Metric pairs (N-05): (reference clip from `CLIPS`, distorted clip, encoder options). The
+/// distorted clip re-encodes the decoded reference, so both have the same frames and timestamps.
+const METRIC_PAIRS: &[(&str, &str, &[&str])] = &[
+    (
+        "h264_420p8_bframes.mp4",
+        "metric_h264_420p8_crf40.mp4",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "40"],
+    ),
+    (
+        "hevc_420p10_pq.mkv",
+        "metric_hevc_420p10_crf36.mkv",
+        &["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-crf", "36", "-x265-params", "log-level=error"],
+    ),
+    ("h264_444p10.mkv", "metric_h264_444p10_crf40.mkv", &["-c:v", "libx264", "-pix_fmt", "yuv444p10le", "-crf", "40"]),
+];
+
+/// For each pair: the distorted clip, and FFmpeg's results with the distorted clip as the first
+/// input and the reference as the second:
+/// - `<distorted>.psnr.txt` and `<distorted>.ssim.txt`: per-frame `lavfi.*` metadata as printed
+///   by the `metadata` filter;
+/// - `<distorted>.vmaf.json`: libvmaf's JSON log (VMAF with the default model, float_ms_ssim).
+fn metric_pairs(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {
+    for (reference, distorted, args) in METRIC_PAIRS {
+        println!("==> {distorted}");
+        let (reference, distorted) = (out.join(reference), out.join(distorted));
+        run_cmd(
+            Command::new(encoder)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&reference)
+                .args(["-map_metadata", "-1", "-fflags", "+bitexact"])
+                .args(*args)
+                .arg(&distorted),
+        )?;
+        let name = distorted.file_name().unwrap().to_string_lossy().into_owned();
+        let compare = |filter: String| {
+            run_cmd(
+                Command::new(pinned.join("ffmpeg"))
+                    .current_dir(out)
+                    .args(["-hide_banner", "-loglevel", "error", "-i"])
+                    .arg(&distorted)
+                    .arg("-i")
+                    .arg(&reference)
+                    .args(["-lavfi", &format!("[0:v][1:v]{filter}"), "-f", "null", "-"]),
+            )
+        };
+        compare(format!("psnr,metadata=mode=print:file={name}.psnr.txt"))?;
+        compare(format!("ssim,metadata=mode=print:file={name}.ssim.txt"))?;
+        compare(format!("libvmaf=log_fmt=json:log_path={name}.vmaf.json:feature=name=float_ms_ssim"))?;
+    }
     Ok(())
 }
