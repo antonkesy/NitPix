@@ -42,6 +42,15 @@ pub fn shade(rgba: &[u8], layer: &ViewLayer, pos: [f32; 2], srgb_target: bool) -
         }
         sum.map(|s| s / area)
     };
+    if color[3] < 1.0 {
+        let cell = [(pos[0] / 8.0).floor() as i32, (pos[1] / 8.0).floor() as i32];
+        let checker = if (cell[0] + cell[1]) & 1 == 0 { 0.6 } else { 0.4 };
+        let alpha = color[3];
+        for c in &mut color[..3] {
+            *c = checker + (*c - checker) * alpha;
+        }
+        color[3] = 1.0;
+    }
     if layer.grid {
         let f = [src[0].fract(), src[1].fract()];
         if f[0] < layer.scale || f[1] < layer.scale {
@@ -91,6 +100,15 @@ mod tests {
         l.clip = Some(HalfPlane { normal: [1.0, 0.0], d: 4.0 });
         assert_eq!(shade(&CHECKER, &l, [3.5, 0.5], false), None);
         assert!(shade(&CHECKER, &l, [4.5, 0.5], false).is_some());
+    }
+
+    #[test]
+    fn r_01_alpha_over_checkerboard() {
+        let half = [255u8, 255, 255, 128];
+        let l = ViewLayer { scale: 1.0, offset: [0.0, 0.0], src_size: [1, 1], clip: None, grid: false };
+        let c = shade(&half, &l, [0.5, 0.5], false).unwrap();
+        // White at ~50 % over the light square (0.6).
+        assert!((c[0] - (0.6 + 0.4 * 128.0 / 255.0)).abs() < 1e-6 && c[3] == 1.0, "{c:?}");
     }
 
     #[test]

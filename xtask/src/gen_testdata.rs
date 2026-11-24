@@ -212,6 +212,67 @@ const CLIPS: &[Clip] = &[
     },
 ];
 
+/// Still images for R-01: (file, ffmpeg filter + encoder options, pixel format of the raw
+/// reference dump). Each is a 64×48 image with distinctive values in every channel; the dump is
+/// the pinned FFmpeg's decode, little-endian, planes as FFmpeg lays them out.
+const STILLS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        "png_rgba8.png",
+        "format=rgba,geq=r='X*4':g='Y*5':b='(X+Y)*2':a='255-X*3'",
+        &["-c:v", "png", "-pix_fmt", "rgba"],
+        "rgba",
+    ),
+    (
+        "png_rgba16.png",
+        "format=rgba64le,geq=r='X*1000+7':g='Y*1300+3':b='(X+Y)*500':a='65535-X*900'",
+        &["-c:v", "png", "-pix_fmt", "rgba64be"],
+        "rgba64le",
+    ),
+    ("png_gray16.png", "format=gray16le,geq=lum='X*1000+Y*7'", &["-c:v", "png", "-pix_fmt", "gray16be"], "gray16le"),
+    (
+        "tiff_rgb16.tif",
+        "format=rgb48le,geq=r='X*900':g='Y*1200+5':b='(X*Y)*20'",
+        &["-c:v", "tiff", "-pix_fmt", "rgb48le"],
+        "rgb48le",
+    ),
+    (
+        "exr_rgba32f.exr",
+        // Float expressions: values in 0..1 with alpha below 1, red up to 1.26 to exercise clamping.
+        "format=gbrapf32le,geq=r='X/50':g='Y/48':b='(X+Y)/112':a='1-X/80'",
+        &["-c:v", "exr", "-pix_fmt", "gbrapf32le"],
+        "gbrapf32le",
+    ),
+    ("jpeg_420.jpg", "format=yuvj420p", &["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "3"], "yuvj420p"),
+    (
+        "avif_420p10.avif",
+        "format=yuv420p10le",
+        &["-c:v", "libaom-av1", "-still-picture", "1", "-crf", "20", "-pix_fmt", "yuv420p10le"],
+        "yuv420p10le",
+    ),
+];
+
+fn stills(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {
+    for (name, filter, args, raw_format) in STILLS {
+        println!("==> {name}");
+        let path = out.join(name);
+        run_cmd(
+            Command::new(encoder)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=1"])
+                .args(["-frames:v", "1", "-map_metadata", "-1", "-fflags", "+bitexact", "-vf", filter])
+                .args(*args)
+                .arg(&path),
+        )?;
+        run_cmd(
+            Command::new(pinned.join("ffmpeg"))
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-bitexact", "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-c:v", "rawvideo", "-pix_fmt", raw_format, "-f", "rawvideo"])
+                .arg(path.with_file_name(format!("{name}.raw"))),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         bail!("gen-testdata takes no arguments");
@@ -248,6 +309,7 @@ pub fn run(args: &[String]) -> Result<()> {
             dump_frame(&pinned, clip, &path)?;
         }
     }
+    stills(&encoder, &pinned, &out)?;
     println!("==> testdata regenerated in {}", out.display());
     Ok(())
 }

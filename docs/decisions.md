@@ -335,3 +335,21 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 
 ### D-58 · Scripted UI checks · Default
 - **Decision:** `--layout`, `--zoom`, `--play` and `--cycle-layouts` (switches layout, split kind and active slot every 40 frames) let the UI acceptance checks run without a pointer. With `--exit-after-frames`, each slot logs its decoder and the frames presented.
+
+## M2
+
+### D-59 · How still images are read · Default
+- **Decision:**
+  - PNG, TIFF and EXR are read with the `image` crate (in the stack; only its `png`, `tiff` and `exr` features).
+  - JPEG, AVIF and every other format go through FFmpeg, as one-frame sources. That way JPEG's YCbCr samples stay as coded (full-range 4:2:0) instead of being converted to RGB by an image decoder (rule 6).
+  - Bit depth is kept. 16-bit becomes little-endian `u16`; EXR stays `f32`.
+  - Gray+alpha has no NitPix layout and becomes RGBA with the gray value copied into R, G and B; RGB float gets an opaque alpha. Both are layout changes only.
+  - Tags: images read with the `image` crate are full range, RGB, and linear for EXR; nothing else is read yet (ICC profiles and PNG `cICP` come with color in M3).
+  - Checked: every test image matches the pinned FFmpeg's decode of the same file byte for byte (float for EXR).
+
+### D-60 · Alpha over a checkerboard · Default
+- **Decision:** The view shader composites pixels with alpha below 1 over a screen-space checkerboard of 8-pixel squares, 40 % and 60 % gray. Below 1×, the area filter averages straight (not premultiplied) color and alpha.
+
+### D-61 · AVIF alpha is not shown yet · Default
+- **Context:** AVIF keeps alpha in a separate auxiliary image, and FFmpeg 8.1 decodes only the color image through the normal path.
+- **Decision:** AVIF images show their color planes, decoded and tested like video; their alpha is ignored for now. Merging the alpha item comes when it's needed, e.g. through FFmpeg's stream groups or libavif.

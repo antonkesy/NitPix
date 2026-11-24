@@ -8,6 +8,7 @@
 //   covers (D-07).
 // - Pixel grid at >= 8x zoom (R-09).
 // - An optional half-plane clip, for split views (R-06): pixels with dot(n, p) < d are not drawn.
+// - Transparent pixels are composited over a checkerboard of 8 px squares (R-01).
 
 struct Params {
     offset: vec2<f32>,
@@ -72,6 +73,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
         color = sum / area;
+    }
+    if (color.a < 1.0) {
+        let cell = vec2<i32>(floor(pos / 8.0));
+        let checker = select(vec3<f32>(0.4), vec3<f32>(0.6), ((cell.x + cell.y) & 1) == 0);
+        color = vec4<f32>(mix(checker, color.rgb, color.a), 1.0);
     }
     if (p.grid == 1u) {
         // Darken the first screen pixel after each source pixel boundary: 1 px lines.

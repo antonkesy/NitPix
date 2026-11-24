@@ -11,7 +11,48 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use nitpix_core::GpuHandle;
 
-use crate::{DecodedFrame, FrameIndex, MediaInfo, OpenOptions, Source};
+use crate::{DecodedFrame, Error, FrameIndex, MediaInfo, OpenOptions, Source, Still, is_still_image};
+
+/// A video (FFmpeg) or a still image read with the `image` crate (R-01).
+enum AnySource {
+    Video(Source),
+    Still(Still),
+}
+
+impl AnySource {
+    fn open(path: &std::path::Path, options: OpenOptions) -> Result<Self, Error> {
+        if options.raw.is_none() && is_still_image(path) {
+            Still::open(path).map(Self::Still)
+        } else {
+            Source::open(path, options).map(Self::Video)
+        }
+    }
+
+    fn info(&self) -> &MediaInfo {
+        match self {
+            Self::Video(s) => s.info(),
+            Self::Still(s) => s.info(),
+        }
+    }
+
+    fn index(&self) -> &FrameIndex {
+        match self {
+            Self::Video(s) => s.index(),
+            Self::Still(s) => s.index(),
+        }
+    }
+
+    fn frame_count(&self) -> usize {
+        self.index().len()
+    }
+
+    fn frame(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+        match self {
+            Self::Video(s) => s.frame(number),
+            Self::Still(s) => s.frame(number),
+        }
+    }
+}
 
 /// Frames buffered between the decode thread and the UI.
 pub const QUEUE_LEN: usize = 8;
@@ -117,7 +158,7 @@ fn run(
         wake();
         ok
     };
-    let mut source = match Source::open(&path, options) {
+    let mut source = match AnySource::open(&path, options) {
         Ok(source) => source,
         Err(e) => {
             tracing::error!(path = %path.display(), "open failed: {e}");
@@ -202,7 +243,7 @@ fn run(
     }
 }
 
-fn decode(source: &mut Source, hook: &mut Option<FrameHook>, number: usize, generation: u64) -> Event {
+fn decode(source: &mut AnySource, hook: &mut Option<FrameHook>, number: usize, generation: u64) -> Event {
     match source.frame(number) {
         Ok(frame) => {
             let display = hook.as_mut().and_then(|hook| hook(&frame));

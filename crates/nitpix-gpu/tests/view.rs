@@ -27,6 +27,10 @@ fn context() -> &'static GpuContext {
 }
 
 fn source(width: u32, height: u32) -> (wgpu::Texture, Vec<u8>) {
+    source_with_alpha(width, height, false)
+}
+
+fn source_with_alpha(width: u32, height: u32, random_alpha: bool) -> (wgpu::Texture, Vec<u8>) {
     let ctx = context();
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let pixels: Vec<u8> = (0..width * height * 4)
@@ -34,7 +38,7 @@ fn source(width: u32, height: u32) -> (wgpu::Texture, Vec<u8>) {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            if i % 4 == 3 { 255 } else { state as u8 }
+            if i % 4 == 3 && !random_alpha { 255 } else { state as u8 }
         })
         .collect();
     let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -116,7 +120,10 @@ fn expected(pixels: &[u8], layers: &[ViewLayer], width: u32, height: u32) -> Vec
 }
 
 fn check(name: &str, layers: &[ViewLayer]) {
-    let (texture, pixels) = source(23, 17);
+    check_source(name, layers, source(23, 17));
+}
+
+fn check_source(name: &str, layers: &[ViewLayer], (texture, pixels): (wgpu::Texture, Vec<u8>)) {
     let (w, h) = (64, 48);
     let actual = render(&texture, layers, w, h);
     let expected = expected(&pixels, layers, w, h);
@@ -155,4 +162,10 @@ fn r_06_split_clips_each_side() {
     left.clip = Some(HalfPlane { normal: [-0.6, -0.8], d: -40.0 });
     right.clip = Some(HalfPlane { normal: [0.6, 0.8], d: 40.0 });
     check("diagonal split", &[left, right]);
+}
+
+#[test]
+fn r_01_alpha_over_checkerboard() {
+    check_source("alpha 4x", &[layer(0.25, [0.37, -2.21])], source_with_alpha(23, 17, true));
+    check_source("alpha 1/2.7x", &[layer(2.7, [0.13, 0.29])], source_with_alpha(23, 17, true));
 }

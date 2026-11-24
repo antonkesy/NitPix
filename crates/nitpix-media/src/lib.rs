@@ -11,6 +11,7 @@ pub mod ffmpeg;
 mod index;
 mod info;
 mod source;
+mod still;
 pub mod worker;
 
 pub use error::Error;
@@ -19,4 +20,5 @@ pub use ffmpeg::demux::RawVideoOptions;
 pub use index::{FrameIndex, IndexedFrame};
 pub use info::{ColorNames, ContentLight, DecoderInfo, FrameMeta, HdrInfo, MasteringDisplay, MediaInfo, VideoInfo};
 pub use source::{DecodedFrame, OpenOptions, Source};
+pub use still::{Still, is_still_image};
 pub use worker::{Command, Event, FrameHook, SourceWorker};
