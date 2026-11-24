@@ -5,6 +5,7 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 **Status:**
 - **Accepted:** came out of the Nov 24, 2026 spec review and was applied by the maintainer.
 - **Default:** the simplest reading, chosen while applying the review. Change it here if you disagree.
+- **Superseded:** replaced by the later entry named in it; kept for the history.
 
 ## Toolchain and dependencies
 
@@ -22,19 +23,22 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - **Both:** at startup NitPix logs the loaded version, configuration and library path, refuses a major mismatch with a clear error, and warns when an override was set but the bundled libs were loaded anyway (e.g. different library names).
 - **Risk:** delay-load supports only function imports. Check in M1 that rsmpeg pulls in no FFmpeg data symbols.
 
-### D-15 · Where `unsafe` is allowed · Accepted
+### D-15 · Where `unsafe` is allowed · Accepted (nitpix-ffi part superseded by D-71)
+- **Update (D-71):** `nitpix-ffi` is gone; only `nitpix-gpu::interop` and `nitpix-media::ffmpeg` may use `unsafe`.
 - **Context:** HW frame mapping, `AVD3D12VADeviceContext` setup, AVFrame lifetimes and plane access go through raw `rsmpeg::ffi` calls. Those live in `nitpix-media`, which the old rule didn't cover. `nitpix-ffi` is the plugin ABI crate, not a home for FFmpeg code.
 - **Decision:** `unsafe` is allowed in `nitpix-ffi`, `nitpix-gpu::interop` and `nitpix-media::ffmpeg`. Each exposes a safe API. All other crates use `#![forbid(unsafe_code)]`.
 
 ### D-16 · VMAF through FFmpeg's `libvmaf` filter · Accepted
-- **Context:** The spec planned a separate libvmaf FFI binding in `nitpix-metrics`. The pinned FFmpeg build already contains libvmaf, and M7 builds libavfilter graph support anyway.
-- **Decision:** Run VMAF (and the `float_ms_ssim` reference in tests) through libavfilter, using `nitpix-media`'s filter wrapper. There's no libvmaf FFI. If the loaded FFmpeg lacks `libvmaf`, the metric is hidden with a log line (same mechanism as M7).
+- **Context:** The spec planned a separate libvmaf FFI binding in `nitpix-metrics`. The pinned FFmpeg build already contains libvmaf, and M7 was going to build libavfilter graph support anyway (M7 is gone since D-71; the wrapper now serves VMAF only).
+- **Decision:** Run VMAF (and the `float_ms_ssim` reference in tests) through libavfilter, using `nitpix-media`'s filter wrapper. There's no libvmaf FFI. If the loaded FFmpeg lacks `libvmaf`, the metric is hidden with a log line.
 
-### D-17 · Pre-approved dependencies · Accepted
+### D-17 · Pre-approved dependencies · Accepted (`libloading` superseded by D-71)
+- **Update (D-71):** `libloading` was only for plugins and is no longer pre-approved.
 - **Context:** The architecture already relies on crates the stack table didn't list, so rule 7 would have stopped work for an approval each time.
 - **Decision:** Pre-approved: `ash`, `windows`, `bytemuck`, `criterion` (dev), `toml` (xtask), `libloading` (M9), and the tools `cargo-deny` and `cargo-about`. Anything else still needs asking.
 
-### D-18 · ONNX Runtime packaging and the license allowlist · Accepted
+### D-18 · ONNX Runtime packaging and the license allowlist · Accepted (ONNX part superseded by D-71)
+- **Update (D-71):** there is no ONNX Runtime and no ort. The license allowlist below still applies.
 - **Context:**
   - ort's CUDA and TensorRT backends rely on NVIDIA libraries under proprietary licenses, and the DirectML redistributable is under a Microsoft license.
   - ort's default build downloads ONNX Runtime binaries during the build, which the Nix sandbox blocks.
@@ -57,7 +61,8 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 
 ## Frame model and graph
 
-### D-03 · Native format through the graph; explicit convert nodes · Accepted
+### D-03 · Native format through the graph; explicit convert nodes · Accepted (graph part superseded by D-71)
+- **Update (D-71):** there is no graph. Frames keep their native format from decoder to display and metrics, and every conversion stays an explicit, named step.
 - **Context:**
   - The spec made linear-light Rgba16Float in BT.2020 the working format and had metrics read graph outputs.
   - FFmpeg's psnr, ssim and libvmaf measure the coded YUV integer values. Converting 10/12-bit YUV (especially PQ) to f16 linear and back is not lossless.
@@ -77,9 +82,9 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 ### D-05 · Opaque GPU and HW storage in `nitpix-core` · Default
 - **Context:** `nitpix-core` is meant to have no GPU and no FFmpeg dependency, yet `Frame` holds `Gpu(texture)` and `HwSurface(handle)`.
 - **Decision:** `GpuHandle` and `HwHandle` wrap `Arc<dyn Any + Send + Sync>`. `nitpix-gpu` and `nitpix-media` downcast them to their own types, so core stays free of wgpu and FFmpeg.
-- **Why this over making core depend on wgpu:** core can be tested on its own, and the M9 plugin ABI doesn't inherit wgpu types.
+- **Why this over making core depend on wgpu:** core can be tested on its own (the plugin ABI that was the other reason is gone, D-71).
 
-### D-06 · Sequential nodes, plus Node trait changes · Accepted (semantics: Default)
+### D-06 · Sequential nodes, plus Node trait changes · Superseded by D-71
 - **Context:** `process(&Frame) -> Frame` gives one output per input, immediately. Encoders hold frames back (B-frames, lookahead), and each encoded frame depends on all earlier ones. Some FFmpeg filters and video models also keep state across frames.
 - **Decision:**
   - Add `NodeKind::{Stateless, Sequential}`. Sequential nodes use `send(Option<&Frame>)`, `receive()` and `reset()`.
@@ -203,11 +208,11 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 - **Context:** `tracing` needs a subscriber to print anything, and the stack didn't list one.
 - **Decision:** Use `tracing-subscriber` (with `env-filter`, so `RUST_LOG` works) in `nitpix-app` and future binaries only. Libraries emit through `tracing` and never install a subscriber.
 
-### D-36 · The pipeline owns parameter values · Default
+### D-36 · The pipeline owns parameter values · Superseded by D-71
 - **Context:** The Node trait sets parameters but has no getter, yet cache keys (hash of every parameter up to a node) and sessions (R-23) need the current values.
 - **Decision:** `Pipeline` validates each value against the node's `ParamSpec`, passes it to `Node::set_param`, and stores it only if the node accepts it. The stored values are hashed into the cache key and will be what sessions save. Nodes don't expose a getter.
 
-### D-37 · `NodeCtx` carries services as `dyn Any` · Default
+### D-37 · `NodeCtx` carries services as `dyn Any` · Superseded by D-71
 - **Context:** GPU nodes need the wgpu device, but `nitpix-core` has no GPU types (D-05).
 - **Decision:** `NodeCtx` holds an optional `&(dyn Any + Send + Sync)`. `nitpix-gpu` will pass its context there, and GPU nodes downcast it with `ctx.services::<T>()`.
 
@@ -245,7 +250,7 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 
 ### D-44 · The pinned FFmpeg build in practice · Default
 - **Pin:** BtbN `autobuild-2026-10-31-12-59`, FFmpeg n8.1.3, LGPL shared, Linux x64 and Windows x64, with SHA-256 sums in `xtask/src/ffmpeg.rs`. Month-end autobuilds are kept long-term; dailies disappear after about two weeks. rsmpeg 0.18 targets the 8.0 API, and its bindings are generated from the 8.1 headers at build time; 8.1 keeps the 8.0 ABI (same library majors).
-- **Contents (checked):** libvmaf, libplacebo, zimg, libvpl, SVT-AV1, libaom, dav1d, VAAPI, Vulkan, CUDA/NVDEC/NVENC and AMF are in. `dnn_processing` is not, so M7 hides that preset (as R-30 already requires for missing filters). x264 and x265 are not (LGPL build).
+- **Contents (checked):** libvmaf, libplacebo, zimg, libvpl, SVT-AV1, libaom, dav1d, VAAPI, Vulkan, CUDA/NVDEC/NVENC and AMF are in. `dnn_processing` is not. x264 and x265 are not (LGPL build).
 - **Layout:** `cargo xtask fetch-ffmpeg` puts the host build in `.ffmpeg/host` (`--target windows` puts it in `.ffmpeg/win64` for cross builds). `.cargo/config.toml` sets `FFMPEG_DLL_PATH` and `FFMPEG_INCLUDE_DIR` to it, so a plain `cargo build` works. rusty_ffmpeg is always used in that `FFMPEG_DLL_PATH` mode, because its other modes pick the link method from the build host's OS, which breaks cross builds.
 - **Finding the libraries at runtime (Linux):**
   - `DT_RUNPATH` only covers a binary's direct dependencies, and the linker drops FFmpeg libraries a binary doesn't call (e.g. libswresample, which only libavcodec uses).
@@ -405,3 +410,23 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 ### D-70 · Check for libva before trying VAAPI · Default
 - **Context:** the pinned FFmpeg build loads libva through generated stubs that abort the process when `libva.so.2` or `libva-drm.so.2` is missing. On a Linux system without libva (e.g. the Nix devShell), automatic hardware decoding crashed instead of falling back.
 - **Decision:** before creating a VAAPI device, NitPix `dlopen`s both libraries once. If either is missing, VAAPI is skipped with one log line and the next decoder is tried.
+
+## Scope
+
+### D-71 · Analysis only: no generative or processing features · Accepted
+- **Context:** the maintainer narrowed NitPix to an analysis tool. Generating or altering content (upscaling, filtering, encoding, ML models, plugins that process frames) is out of scope.
+- **Decision:**
+  - Removed from the plan:
+    - R-25 to R-35 and R-39 (pipelines, scaler/downscale/filter/ONNX/encode nodes, plugins, per-node info);
+    - N-03;
+    - milestones M6 to M9;
+    - the "add scale node" action in R-41;
+    - ONNX Runtime in releases.
+  - VMAF (R-19) is analysis and moves to M4.
+  - Removed from the code:
+    - the `Node` trait, `Pipeline` and their error variants in `nitpix-core`;
+    - the `nitpix-nodes` crate (pass-through node);
+    - the `nitpix-ffi` crate (plugin ABI placeholder).
+  - Superseded: D-06, D-36 and D-37 fully, and parts of D-03, D-15, D-17 and D-18 (each says which).
+  - Variants to compare are made with other tools and opened as files. Different resolutions are shown together (R-40), but metrics need equal sizes (R-41), so a scaled variant has to be made outside NitPix.
+  - Screenshots, metric export and session files (R-22, R-23) record analysis results and stay.

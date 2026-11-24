@@ -32,7 +32,7 @@ wgpu = "30.0.2"
 windows = "0.62.2"
 
 [workspace.lints.rust]
-# Only nitpix-ffi, nitpix-gpu::interop and nitpix-media::ffmpeg may opt in (D-15).
+# Only nitpix-gpu::interop and nitpix-media::ffmpeg may opt in (D-15).
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

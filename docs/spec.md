@@ -1,12 +1,12 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-70)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-71)
 
 ## Overview
 
-Build a cross-platform desktop tool (Linux and Windows) for comparing up to 4 images or videos at pixel level, with objective quality metrics. Every source runs through a node pipeline, so upscalers and encoders can be added later and their effect seen live.
+Build a cross-platform desktop tool (Linux and Windows) for comparing up to 4 images or videos at pixel level, with objective quality metrics.
 
-**Focus: comparison comes first.** NitPix is a tool for comparing images and videos and inspecting every detail of them. Processing nodes (upscalers, filters, encoders) exist to create variants of a source to compare. When features conflict, comparing and inspecting wins.
+**Analysis only.** NitPix compares images and videos and inspects every detail of them, exactly as decoded. It never generates or alters content: there are no upscalers, filters, encoders, ML models or processing plugins. Variants to compare (an upscaled, filtered or re-encoded version) are made with other tools and opened as files. (D-71)
 
 Name: NitPix.
 
@@ -15,15 +15,12 @@ Name: NitPix.
 - Image and video loading, synced multi-view comparison, pixel inspection
 - Difference views and quality metrics (PSNR, SSIM, MS-SSIM, FLIP, VMAF)
 - Correct handling of YUV, bit depth and HDR transfer functions
-- A processing node graph per source, starting with a pass-through node
-- Later: upscale nodes (WGSL shaders, FFmpeg filters, user-supplied ONNX models) and encode/decode round-trip nodes
 
 ### Non-goals
 
-- Editing or exporting processed video as a product (only screenshots and metrics)
+- Generating, processing or encoding images or video: no upscalers, filters, encoders, ML models or processing plugins (D-71). Export is limited to screenshots and metrics.
 - Cloud, accounts, or networking
 - macOS (for now) and mobile platforms
-- A visual node editor; pipelines are always edited as a list in the side panel
 - HDR display output (for now). HDR sources are always tone-mapped to an SDR display (R-15). (D-27)
 
 ## Platforms and releases
@@ -36,8 +33,8 @@ NitPix is public open source on GitHub. The first public release, v0.1, ships af
 | GPU | Intel iGPU / Arc, NVIDIA | AMD: CI on software Vulkan / WARP, bugs fixed from user reports |
 
 - Release artifacts on GitHub Releases, built by CI on a `v*` tag. No installers.
-  - **Windows x64 zip:** `nitpix.exe`, the LGPL FFmpeg DLLs in an `ffmpeg\` subfolder (not next to the exe, see D-02), the ONNX Runtime CPU library, licenses.
-  - **Linux x86_64 tarball:** binary, LGPL FFmpeg shared libs in `lib/` found via `$ORIGIN/lib` runpath, the ONNX Runtime CPU library, licenses. Built on the oldest supported Ubuntu runner (currently ubuntu-22.04, glibc 2.35); the glibc baseline is stated in the release notes. (D-29)
+  - **Windows x64 zip:** `nitpix.exe`, the LGPL FFmpeg DLLs in an `ffmpeg\` subfolder (not next to the exe, see D-02), licenses.
+  - **Linux x86_64 tarball:** binary, LGPL FFmpeg shared libs in `lib/` found via `$ORIGIN/lib` runpath, licenses. Built on the oldest supported Ubuntu runner (currently ubuntu-22.04, glibc 2.35); the glibc baseline is stated in the release notes. (D-29)
 - Versioning: v0.1 after M4, then one minor version per milestone; the changelog is built from `docs/milestones/`.
 
 ## Agent working rules
@@ -48,12 +45,11 @@ NitPix is public open source on GitHub. The first public release, v0.1, ships af
 2. Each milestone ends with: `cargo build` on both CI targets (Linux, Windows), `cargo clippy -- -D warnings`, `cargo test` green, and a short `docs/milestones/Mn.md` note on what was done, what was deferred, and the [HW] sign-off.
 3. Requirement IDs (R-xx) go in commit messages and test names so coverage can be traced.
 4. `unsafe` is allowed only in these modules (D-15):
-   - `nitpix-ffi` (plugin C ABI);
    - `nitpix-gpu::interop` (HW frame import, wgpu-hal access);
    - `nitpix-media::ffmpeg` (raw `rsmpeg::ffi` calls: hw contexts, frame mapping, plane access, the FFmpeg loader).
 
    Each wraps its unsafe code in a safe API. Every other crate has `#![forbid(unsafe_code)]`. Every `unsafe` block gets a `// SAFETY:` comment.
-5. Never block the UI thread on decode, processing, texture upload or metrics. Anything over ~2 ms goes to a worker.
+5. Never block the UI thread on decode, texture upload or metrics. Anything over ~2 ms goes to a worker.
 6. Never silently convert color. Every conversion (YUV→RGB, transfer function, bit depth) is an explicit, named step in code.
 7. Ask before adding a dependency not listed in the stack (including the pre-approved list below). Prefer fewer crates.
 8. If a requirement is ambiguous, pick the simplest reading, write it in `docs/decisions.md`, and continue.
@@ -66,35 +62,31 @@ Rust stable (2024 edition), one cargo workspace. Versions are pinned in `Cargo.l
 | Area | Choice | Notes |
 |---|---|---|
 | UI | egui + eframe (wgpu backend) | Docking via egui_dock |
-| GPU | wgpu | Vulkan / DX12; WGSL shaders for display, diff, metrics, scalers |
-| Decode / encode | FFmpeg **8.x** via rsmpeg (`ffmpeg8` feature) | One pinned build everywhere: BtbN LGPL shared builds for Linux and Windows, used by CI, releases, `win-test` and `xtask fetch-ffmpeg` (D-01). Hardware decode: QSV, VAAPI, NVDEC, D3D11VA, D3D12VA, Vulkan |
+| GPU | wgpu | Vulkan / DX12; WGSL shaders for display, diff, metrics |
+| Decode | FFmpeg **8.x** via rsmpeg (`ffmpeg8` feature) | One pinned build everywhere: BtbN LGPL shared builds for Linux and Windows, used by CI, releases, `win-test` and `xtask fetch-ffmpeg` (D-01). Hardware decode: QSV, VAAPI, NVDEC, D3D11VA, D3D12VA, Vulkan |
 | Still images | image, exr, tiff | AVIF via FFmpeg |
 | Raw YUV / Y4M | FFmpeg `rawvideo` / `yuv4mpegpipe` demuxers | User gives width, height, pixel format, fps; passed as demuxer options. No own reader (D-26) |
 | Metrics | Own WGSL compute (PSNR, SSIM, MS-SSIM, FLIP) | VMAF via FFmpeg's `libvmaf` filter (libavfilter, CPU), no separate libvmaf FFI (D-16) |
-| FFmpeg upscaling (M7) | libavfilter via rsmpeg | scale/zscale, libplacebo, scale_vaapi, vpp_qsv, dnn_processing (OpenVINO), Intel SR (disabled for now) |
 | Plotting | egui_plot | Per-frame metric graphs |
 | Serialization | serde + serde_json | Session files and metric export; JSON only, no RON (D-28) |
 | Errors / logs | thiserror, anyhow (bin only), tracing, tracing-subscriber (bin only, D-35) | |
 | Concurrency | crossbeam-channel, rayon | No async runtime needed |
 | CI | GitHub Actions: windows-latest, ubuntu-22.04 / ubuntu-latest | Pinned FFmpeg build fetched and bundled per platform |
-| ONNX models (M7) | ort (ONNX Runtime), `load-dynamic` | User-supplied `.onnx` only, no models shipped. Releases bundle the ONNX Runtime CPU build. OpenVINO, CUDA/TensorRT and DirectML backends come from an ONNX Runtime the user supplies (`ORT_DYLIB_PATH`); NitPix never ships them (D-18) |
 
-**Pre-approved dependencies** (no need to ask, D-17): `ash` (Vulkan interop), `windows` (D3D12 / DXGI interop), `bytemuck`, `criterion` (dev), `toml` (xtask config), `libloading` (M9 plugins), `cargo-deny` and `cargo-about` (tools).
+**Pre-approved dependencies** (no need to ask, D-17): `ash` (Vulkan interop), `windows` (D3D12 / DXGI interop), `bytemuck`, `criterion` (dev), `toml` (xtask config), `cargo-deny` and `cargo-about` (tools).
 
 ## Architecture
 
-Decoded frames flow through each slot's node graph; the compositor and the metrics engine both read the graph outputs, never the raw source.
+The compositor and the metrics engine both read each source's decoded frames, in their native format.
 
 ### Crates
 
 | Crate | Responsibility |
 |---|---|
-| nitpix-core | Frame, PixelFormat, ColorInfo, Node trait, graph, frame cache. No GPU, no FFmpeg (GPU and HW storage are opaque handles, see below) |
-| nitpix-media | Demux, decode, encode, frame index, image loading, FFmpeg loader. Raw FFmpeg calls in `nitpix-media::ffmpeg` |
-| nitpix-gpu | wgpu device, texture upload, WGSL kernels (convert, scale, diff, metrics), HW frame interop in `nitpix-gpu::interop` |
+| nitpix-core | Frame, PixelFormat, ColorInfo, color math, source timing. No GPU, no FFmpeg (GPU and HW storage are opaque handles, see below) |
+| nitpix-media | Demux, decode, frame index, frame cache, image loading, FFmpeg loader, libavfilter wrapper for VMAF. Raw FFmpeg calls in `nitpix-media::ffmpeg` |
+| nitpix-gpu | wgpu device, texture upload, WGSL kernels (convert, display, diff, metrics), HW frame interop in `nitpix-gpu::interop` |
 | nitpix-metrics | Metric API, CPU references, VMAF via `nitpix-media`'s libavfilter wrapper |
-| nitpix-nodes | Built-in nodes: passthrough, convert, scalers, downscale, FFmpeg filter, ONNX model, encode round-trip |
-| nitpix-ffi | Plugin C ABI (M9) |
 | nitpix-app | egui UI, sessions, input, export |
 
 ### Frame model
@@ -118,53 +110,16 @@ enum FrameStorage {
 // GpuHandle / HwHandle wrap Arc<dyn Any + Send + Sync>, so nitpix-core needs neither wgpu nor FFmpeg. (D-05)
 ```
 
-**Formats through the graph (D-03).**
-- Frames keep their native format (e.g. Yuv420P10, limited range, PQ) through the graph. A pass-through node never touches pixels.
-- A node declares the input format it needs. GPU nodes that work in RGB need linear-light Rgba16Float in BT.2020 primaries.
-- When a node's input needs differ from what it receives, the graph inserts an explicit, named `convert` node. It shows in the pipeline list and in R-39 node info, so no conversion is hidden (rule 6).
-- Metrics read the graph output in its native format (see "Metrics" below).
-
-### Node graph
-
-```rust
-enum NodeKind {
-    Stateless,   // output depends only on this input frame: process()
-    Sequential,  // keeps state across frames, may delay output (encoders, temporal filters/models): send()/receive()
-}
-
-trait Node: Send {
-    fn id(&self) -> &str;
-    fn kind(&self) -> NodeKind { NodeKind::Stateless }
-    fn params(&self) -> &[ParamSpec];                                   // drives the side-panel UI
-    fn set_param(&mut self, key: &str, v: ParamValue) -> Result<()>;   // validates; error shown in the panel
-    fn input_requirement(&self) -> FormatRequirement { FormatRequirement::Any }
-    fn output_info(&self, input: &FrameInfo) -> Result<FrameInfo>;
-    fn is_expensive(&self) -> bool { false }                            // encode, ONNX → run ahead, cache
-
-    // Stateless nodes
-    fn process(&mut self, ctx: &mut NodeCtx, input: &Frame) -> Result<Frame>;
-
-    // Sequential nodes (default impls return Err(Unsupported))
-    fn send(&mut self, ctx: &mut NodeCtx, input: Option<&Frame>) -> Result<()>;  // None = flush
-    fn receive(&mut self, ctx: &mut NodeCtx) -> Result<Option<Frame>>;
-    fn reset(&mut self);
-}
-```
-
-- Pipeline per slot is a linear chain in the MVP (a DAG later if needed).
-- Cache key = (source id, pts, hash of the params of this node and every node before it). A parameter change invalidates only nodes from that point on.
-- Expensive nodes run ahead of the playhead on a worker pool; the view shows the newest finished frame with a "processing" badge.
-- **Sequential nodes (D-06):**
-  - They run front to back over the active range (the loop A–B range if set, else the whole clip) on a worker, starting at the range start. Seeking does not restart them, and finished frames are cached.
-  - For a frame not produced yet, the view shows the newest finished frame with the "processing" badge, and metrics for that frame are marked pending, never computed from unprocessed input.
-  - A parameter change calls `reset()` and restarts from the range start.
+**Native formats (D-03).**
+- Frames keep their native format (e.g. Yuv420P10, limited range, PQ) from decoder to display and metrics.
+- Every conversion (YUV→RGB, transfer function, bit depth) is an explicit, named step (rule 6). The display path shows which conversion it applies.
+- Metrics read the decoded frames in their native format (see "Metrics" below).
 
 ### Threading
 
 - One decode thread per source, bounded forward queue (8 frames).
 - Per source, a background index pass demuxes the whole file once (PTS, DTS, keyframe flag, packet size). It gives exact frame count, frame-accurate seeking, VFR handling and R-37 packet info. Picture type comes from decoded frames. (D-19)
 - Per source, a backward cache of recently decoded frames, bounded by a memory budget (default: one GOP), so frame step −1 doesn't re-decode from the keyframe every time. (D-20)
-- Pipeline worker pool (rayon) for CPU nodes; GPU nodes submit on a shared wgpu queue.
 - Texture upload (copy path) runs on a worker through wgpu's `Queue`, which can be used from any thread. (D-21)
 - Metrics worker computes per frame and pushes results to the UI over a channel.
 - UI thread only draws.
@@ -207,7 +162,7 @@ Required device extensions/features are requested at wgpu device creation; if th
 
 ### Metrics (D-03, D-04, D-22 to D-25)
 
-- Metrics run on the graph output in its native format, at native bit depth. Per-metric format rules (D-04):
+- Metrics run on the decoded frames in their native format, at native bit depth. Per-metric format rules (D-04):
   - PSNR-Y, SSIM, MS-SSIM and VMAF use the Y plane (and U/V where the metric reports them) of YUV sources.
   - PSNR-RGB and FLIP use RGB. For YUV sources that means an explicit, named YUV→RGB step.
   - For HDR sources, PSNR and SSIM run on code values (as FFmpeg does). FLIP uses LDR-FLIP for SDR and HDR-FLIP for PQ/HLG.
@@ -241,37 +196,37 @@ IDs are stable. M = milestone that delivers it.
 | R-16 | Read color tags from the file; allow manual override per source | M3 |
 | R-17 | Difference view: abs diff of 2 sources, amplification 1×–256×, heatmap colormap | M4 |
 | R-18 | Metrics vs. a chosen reference: PSNR (Y and RGB), SSIM, MS-SSIM, FLIP, computed as in "Metrics" above | M4 |
-| R-19 | VMAF for video (FFmpeg `libvmaf` filter, default model); hidden with a log line if the loaded FFmpeg lacks it | M8 |
+| R-19 | VMAF for video (FFmpeg `libvmaf` filter, default model); hidden with a log line if the loaded FFmpeg lacks it | M4 |
 | R-20 | Per-frame metric graph, click to seek; average, min, max | M4 |
 | R-21 | Metrics on region of interest (rectangle) or full frame | M4 |
 | R-22 | Export: screenshot of current view (PNG), metrics as CSV and JSON | M5 |
-| R-23 | Session file (JSON): sources, layout, viewport, pipelines, offsets; reopen restores state exactly | M5 |
+| R-23 | Session file (JSON): sources, layout, viewport, offsets, color overrides; reopen restores state exactly | M5 |
 | R-24 | Keyboard shortcuts for all view modes and playback; shown in a help overlay | M5 |
-| R-25 | Per-slot pipeline: Source → nodes → View; add, remove, reorder, edit parameters in side panel | M6 |
-| R-26 | Parameter change re-renders the current frame without restarting playback (sequential nodes restart their own run, see Node graph) | M6 |
-| R-27 | Same source may be used in several slots with different pipelines | M6 |
-| R-28 | Scaler nodes (WGSL): nearest, bilinear, bicubic, Lanczos-3, FSR1 EASU+RCAS | M6 |
-| R-29 | Downscale node, so "downscale → upscale vs. original" can be compared | M6 |
-| R-30 | FFmpeg filter node: runs a libavfilter graph per frame, on hw frames (VAAPI, QSV, D3D12) without leaving the GPU where the filter allows. Presets: swscale/zscale (Lanczos, spline), libplacebo (ewa_lanczos etc.), scale_vaapi, vpp_qsv; Intel super resolution behind the cargo feature `intel-sr`, off by default until the filter is merged upstream; plus a raw filtergraph text field. Filters that keep state across frames run as sequential nodes | M7 |
-| R-31 | Encode round-trip node (sequential): encode then decode with chosen encoder, preset, rate control (CRF/QP/CBR/VBR), bitrate | M8 |
-| R-32 | Encoders: libx264, libx265, SVT-AV1, plus QSV, NVENC, AMF when present | M8 |
-| R-33 | Show per-node stats next to metrics: encoded bitrate, encode time, inference time | M8 |
-| R-34 | Plugin nodes from dynamic libraries via a versioned C ABI | M9 |
-| R-35 | ONNX model node: the user picks any .onnx file (none shipped). Input/output layout and scale factor are read from the model and can be overridden; tiled inference with overlap; backend chosen automatically with manual override | M7 |
+| R-25 | *Removed (D-71):* per-slot processing pipeline | — |
+| R-26 | *Removed (D-71):* live re-render on pipeline parameter changes | — |
+| R-27 | *Removed (D-71):* one source in several slots with different pipelines | — |
+| R-28 | *Removed (D-71):* WGSL scaler nodes | — |
+| R-29 | *Removed (D-71):* downscale node | — |
+| R-30 | *Removed (D-71):* FFmpeg filter node | — |
+| R-31 | *Removed (D-71):* encode round-trip node | — |
+| R-32 | *Removed (D-71):* encoder selection | — |
+| R-33 | *Removed (D-71):* per-node encode and inference stats | — |
+| R-34 | *Removed (D-71):* plugin nodes | — |
+| R-35 | *Removed (D-71):* ONNX model node | — |
 | R-36 | Media info panel per source: file, container, codec, profile/level, resolution, SAR/DAR, pixel format, bit depth, chroma subsampling and siting, primaries/transfer/matrix/range, HDR metadata (mastering display, MaxCLL/MaxFALL, HDR10+/Dolby Vision present), fps, frame count, duration, bitrate, decoder used (HW/SW and which API) | M1a |
 | R-37 | Frame info for the current frame of every source: frame number, PTS/DTS, picture type (I/P/B), keyframe flag, packet size in bytes, frame side data | M1a |
 | R-38 | Full pixel inspector, for every source at the cursor or a pinned pixel: coordinates, raw value per plane at native bit depth (incl. which chroma sample is used), normalized value, display RGB, linear-light RGB, luminance in nits for HDR, difference to the reference; 5×5 or 9×9 neighbourhood grid; pinned pixels stay pinned across frames and zoom | M3 |
-| R-39 | Media and pixel info also after each pipeline node (including inserted `convert` nodes): format, resolution and color tags per node; the inspector can show any node's output, not just the final one | M6 |
+| R-39 | *Removed (D-71):* media and pixel info per pipeline node | — |
 | R-40 | Sources of different resolution are never pre-scaled to a common size. Each view samples its source's own pixel grid directly in one pass; synced zoom and pan map each source's grid onto the reference's by the size ratio, so all views show the same field of view (a 4K source next to a 1080p reference is minified 2× at reference 1:1). A per-source manual offset and scale override lets the user align them, or show a source at its own 1:1 (D-07) | M1b |
-| R-41 | Metrics and difference view require equal resolution. Otherwise they are disabled with the reason shown (e.g. "1920×1080 vs. 3840×2160") and, from M6 on, a one-click "add scale node" to that slot's pipeline | M4 |
+| R-41 | Metrics and difference view require equal resolution. Otherwise they are disabled with the reason shown (e.g. "1920×1080 vs. 3840×2160") | M4 |
 
 ## Non-functional
 
 | ID | Requirement |
 |---|---|
-| N-01 | 4× 4K 10-bit video in sync at ≥ 30 fps with hardware decode, on a mid-range discrete or recent integrated GPU, no processing nodes |
-| N-02 | UI stays responsive (≤ 16 ms frame) during decode, metrics and encode |
-| N-03 | Parameter change to a shader node visible in ≤ 100 ms |
+| N-01 | 4× 4K 10-bit video in sync at ≥ 30 fps with hardware decode, on a mid-range discrete or recent integrated GPU |
+| N-02 | UI stays responsive (≤ 16 ms frame) during decode and metrics |
+| N-03 | *Removed (D-71):* shader node parameter latency |
 | N-04 | Identical inputs give matching display on Linux and Windows (golden tests on the rendered image texture, not the egui frame): bit-identical for nearest-neighbour and integer-only paths; ≤ 1 LSB of the 8-bit display output for paths with transfer-function or tone-mapping math (D-30) |
 | N-05 | Metric values match reference tools within tolerance: PSNR ±0.01 dB vs. FFmpeg psnr, SSIM ±0.001 vs. FFmpeg ssim, MS-SSIM ±0.001 vs. libvmaf float_ms_ssim, FLIP ±0.001 (mean) vs. NVIDIA's reference FLIP, VMAF ±0.1 vs. FFmpeg libvmaf |
 
@@ -281,10 +236,10 @@ Each milestone is shippable on its own. Acceptance criteria are the definition o
 
 ### M0 — Skeleton
 
-Workspace, crates, CI on Linux and Windows, eframe window with wgpu, empty node graph with a pass-through node.
+Workspace, crates, CI on Linux and Windows, eframe window with wgpu.
 - [CI] CI green on both targets. A headless test creates a wgpu device on the software adapter (lavapipe / WARP), clears a texture to a color and reads it back.
 - [HW] The window opens and clears to a color on Linux and on the Windows machine.
-- [CI] Frame type and Node trait (both node kinds, opaque storage handles) exist with unit tests.
+- [CI] Frame type (with opaque storage handles) exists with unit tests.
 - [HW] Windows cross-build from Linux works: `cargo xtask win-test` builds the tests for `x86_64-pc-windows-msvc`, runs them on the Windows machine and reports results (see Testing and CI).
 - [HW] `win-test` checks that a hardware D3D12 adapter is visible from the OpenSSH session and logs the adapter list. If only WARP is visible, record it in `docs/decisions.md` and switch [HW] Windows runs to a scheduled task in the logged-in session. (D-31)
 
@@ -333,40 +288,15 @@ D3D12VA on the wgpu device (all vendors); D3D11/QSV via shared handle.
 
 ### M4 — Diff and metrics
 
-R-17, R-18, R-20, R-21, R-41.
+R-17 to R-21, R-41.
 - [CI] Metrics match reference tools within N-05 tolerances on the test corpus.
+- [CI] Without `libvmaf` in the loaded FFmpeg, VMAF is hidden with a log line.
 - [HW] Metrics for 1080p run at ≥ 30 fps on GPU.
 
 ### M5 — Export and sessions
 
 R-22 to R-24.
 - [CI] Save, close, reopen a session: identical view and metric values.
-
-### M6 — Pipeline and shader scalers
-
-R-25 to R-29, R-39.
-- [CI] Same clip in 4 slots: original, Lanczos, bicubic, FSR1 after a 2× downscale; metrics vs. original update live.
-- [HW] Changing a parameter meets N-03.
-
-### M7 — FFmpeg upscaling and ONNX models
-
-R-30, R-35.
-- [CI] Same clip in 4 slots after a 2× downscale: original, zscale Lanczos, libplacebo ewa_lanczos, a user-loaded ONNX model; metrics vs. original update live.
-- [HW] On Linux with an Intel GPU, scale_vaapi / vpp_qsv keep frames on the GPU end to end (0 bytes downloaded, same check as M3a).
-- [CI] Filters missing from the loaded FFmpeg build are detected at startup (`avfilter_get_by_name`) and their presets hidden, with a log line. The Intel SR preset is compiled out unless the `intel-sr` feature is on.
-- [CI] A raw filtergraph string (e.g. `scale=1920:1080:flags=spline`) works as a node and validates before it is applied.
-- [CI] Loading an ONNX model with an unsupported layout shows a clear error naming the expected input shape; tiling leaves no visible seams.
-
-### M8 — Encode round-trip
-
-R-19, R-31 to R-33.
-- [HW] Compare x264 CRF 20 vs. CRF 28 vs. one hardware encoder side by side, with bitrate and VMAF shown. (x264 needs a GPL FFmpeg supplied by the user, see License.)
-- [CI] Encoding runs ahead of the playhead in the background; scrubbing back uses cached frames.
-
-### M9 — Plugins
-
-R-34.
-- [CI] An example plugin (e.g. a sharpen filter) built out of tree loads and appears in the node list.
 
 ## Testing and CI
 
@@ -377,7 +307,7 @@ R-34.
 - **Golden images:** render fixed views headlessly with wgpu, compare PNGs of the image texture (not the egui frame); tolerance 0 for nearest-neighbour and integer-only views, ≤ 1 LSB otherwise (N-04).
 - **Seek tests:** for each clip, step through every frame forward and back and check the frame's PTS and hash.
 - **CI:** build, clippy, test on Linux and Windows. GPU tests run on a software adapter (lavapipe / WARP) in CI, on real GPUs locally. `cargo deny` checks licenses.
-- **Windows from a Linux dev machine:** cross-compile with cargo-xwin to `x86_64-pc-windows-msvc` (MSVC, not GNU: FFmpeg import libs, ONNX Runtime and OpenVINO ship MSVC binaries). FFmpeg comes from the pinned prebuilt LGPL shared Windows build, pointed to by `FFMPEG_DIR`.
+- **Windows from a Linux dev machine:** cross-compile with cargo-xwin to `x86_64-pc-windows-msvc` (MSVC, not GNU, matching the native Windows CI). FFmpeg comes from the pinned prebuilt LGPL shared Windows build, pointed to by `FFMPEG_DIR`.
   - `cargo xtask win-test`: cargo nextest archive for the Windows target → copy archive, `testdata/` and FFmpeg DLLs over SSH (OpenSSH server on the Windows machine) → run `cargo-nextest run --archive-file` there with `--workspace-remap` → pull JUnit results back. Only cargo-nextest is installed on the Windows machine, no Rust toolchain. It also logs the visible D3D12 adapters (M0).
   - `cargo xtask win-deploy`: release build, zip of exe + DLLs + licenses, copied to the Windows machine.
   - Host and user come from `.cargo/xtask.toml` (not committed). The native Windows CI runner stays the source of truth for releases.
@@ -389,8 +319,6 @@ R-34.
 NitPix is licensed under MIT, copyright Anton Kesy. Every dependency it ships with must be compatible with that.
 
 - **FFmpeg:** bundle an LGPL build (no `--enable-gpl`), dynamically linked as shared libraries the user can replace. Never statically link FFmpeg.
-- **Bring your own FFmpeg:** a setting or env var (`NITPIX_FFMPEG_DIR`) points NitPix at a user-supplied FFmpeg of the same major version, e.g. a GPL build with libx264/libx265. On Linux this can simply be the system FFmpeg when its major matches. See "FFmpeg loading" for how the override is applied.
-- **Encoders without GPL:** SVT-AV1 (BSD), QSV, NVENC and AMF are available in the bundled build. x264/x265 show up only when the loaded FFmpeg provides them (R-32).
-- **ONNX Runtime:** releases ship the CPU build only (MIT). CUDA/TensorRT (NVIDIA proprietary licenses), DirectML and OpenVINO backends are used only from an ONNX Runtime the user supplies; NitPix never redistributes them.
-- **Other deps:** wgpu, egui (MIT/Apache-2.0), ort (MIT/Apache-2.0), libplacebo, zimg and libvmaf (inside the FFmpeg build). Check new deps with `cargo deny` in CI; allowed: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, BSD-2-Clause-Patent, plus OFL-1.1 and Ubuntu-font-1.0 for egui's bundled fonts (D-18).
+- **Bring your own FFmpeg:** a setting or env var (`NITPIX_FFMPEG_DIR`) points NitPix at a user-supplied FFmpeg of the same major version, e.g. a GPL build with more decoders. On Linux this can simply be the system FFmpeg when its major matches. See "FFmpeg loading" for how the override is applied.
+- **Other deps:** wgpu, egui (MIT/Apache-2.0), and libvmaf (inside the FFmpeg build). Check new deps with `cargo deny` in CI; allowed: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, BSD-2-Clause-Patent, plus OFL-1.1 and Ubuntu-font-1.0 for egui's bundled fonts (D-18).
 - **Repo:** `LICENSE` at the root, `THIRD_PARTY_NOTICES.md` generated in release builds (cargo about), FFmpeg's LGPL text and source offer shipped with every release.

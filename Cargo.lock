@@ -1507,10 +1507,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nitpix-ffi"
-version = "0.0.0"
-
-[[package]]
 name = "nitpix-gpu"
 version = "0.0.0"
 dependencies = [
@@ -1538,13 +1534,6 @@ dependencies = [
 [[package]]
 name = "nitpix-metrics"
 version = "0.0.0"
-
-[[package]]
-name = "nitpix-nodes"
-version = "0.0.0"
-dependencies = [
- "nitpix-core",
-]
 
 [[package]]
 name = "nohash-hasher"
