@@ -14,6 +14,8 @@ cargo run -p nitpix-app --release -- some-video.mkv
 cargo xtask ci             # the same checks GitHub CI runs
 ```
 
+A [justfile](justfile) has shortcuts for these and more (`just run a.mkv b.mkv`, `just test`, `just lint`, `just clean`); `just` lists them.
+
 `NITPIX_FFMPEG_DIR=/path/to/lib` runs NitPix with another FFmpeg 8.x build, e.g. a GPL one with x264/x265.
 
 `cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine.
