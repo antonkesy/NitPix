@@ -161,7 +161,7 @@ fn short_import_libs(lib: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sha256(path: &Path) -> Result<String> {
+pub(crate) fn sha256(path: &Path) -> Result<String> {
     let output = if cfg!(windows) {
         let script = format!(
             "(Get-FileHash -Algorithm SHA256 -LiteralPath {}).Hash",

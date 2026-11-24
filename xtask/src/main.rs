@@ -12,6 +12,7 @@
 mod ci;
 mod config;
 mod ffmpeg;
+mod flip_images;
 mod gen_testdata;
 mod remote;
 mod tools;
@@ -32,6 +33,9 @@ commands:
       Download the pinned FFmpeg build (checksum-verified) into .ffmpeg/host,
       or .ffmpeg/win64 for cross builds. Builds find .ffmpeg/host through
       .cargo/config.toml.
+  fetch-flip-images
+      Download NVIDIA's FLIP sample images (checksum-verified) into .flip/,
+      for the FLIP reference test. `ci` fetches them too.
   gen-testdata [--metrics]
       Regenerate testdata/ (Linux): clips encoded with the system ffmpeg
       (needs libx264, libx265, libsvtav1), expected ffprobe output,
@@ -53,6 +57,7 @@ fn main() -> Result<()> {
     match command.as_deref() {
         Some("ci") => ci::run(&rest),
         Some("fetch-ffmpeg") => ffmpeg::run(&rest),
+        Some("fetch-flip-images") => flip_images::run(&rest),
         Some("gen-testdata") => gen_testdata::run(&rest),
         Some("win-test") => win_test::run(&rest),
         Some("win-deploy") => {

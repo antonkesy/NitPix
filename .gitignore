@@ -1,4 +1,5 @@
 /target
 /.ffmpeg
+/.flip
 /result
 .cargo/xtask.toml

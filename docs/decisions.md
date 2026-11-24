@@ -463,3 +463,10 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - **Color mode:** |ΔR|, |ΔG|, |ΔB|.
   - **Heat-map mode:** the largest channel difference through black–red–yellow–white, whose brightness rises steadily.
   - The metrics region (R-21) is outlined on every view and can be drawn with Ctrl+drag.
+
+### D-77 · FLIP: port and reference data · Default
+- **Decision:**
+  - `nitpix-metrics::flip` ports the CPU path of NVIDIA's `FLIP.h` (BSD-3-Clause, commit d3ab02a) in `f32`, in the same order as the C++ code.
+  - LDR-FLIP uses FLIP's default 67 PPD. HDR-FLIP uses ACES and FLIP's automatic exposure range from the reference.
+  - **Reference data:** running NVIDIA's tool isn't needed. Its own test (`src/tests/test.py`) records the expected means for its sample images (LDR 0.159693, HDR 0.283547), and the port reproduces both exactly.
+  - The sample images are too big for `testdata/`. `cargo xtask fetch-flip-images` downloads them from the pinned commit into `.flip/`, checksum-verified, and `cargo xtask ci` does it too. Without them the test is skipped.

@@ -30,6 +30,7 @@ pub fn run(args: &[String]) -> Result<()> {
 
     check_libclang()?;
     let ffmpeg_dir = ffmpeg::fetch(ffmpeg::Platform::host(), true)?;
+    crate::flip_images::fetch()?;
 
     let ws = workspace_root();
     let step = |name: &str, args: &[&str]| -> Result<()> {
