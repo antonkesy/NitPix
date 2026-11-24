@@ -8,3 +8,4 @@ pub(crate) mod hw;
 pub mod loader;
 pub(crate) mod probe;
 pub mod version;
+pub mod vmaf;

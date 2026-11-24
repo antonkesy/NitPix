@@ -26,6 +26,9 @@ pub enum Error {
     #[error("zero-copy unavailable: {0}")]
     ZeroCopyUnavailable(String),
 
+    #[error("VMAF: {0}")]
+    Vmaf(String),
+
     #[error(transparent)]
     Core(#[from] nitpix_core::Error),
 }
