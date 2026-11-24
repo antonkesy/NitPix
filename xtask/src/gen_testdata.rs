@@ -167,6 +167,32 @@ const CLIPS: &[Clip] = &[
         size: SIZE,
         input_args: &[],
     },
+    // R-12: the same 2 s of content at 24 and 30 fps, for timestamp alignment.
+    Clip {
+        name: "sync_24fps.mp4",
+        args: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "30", "-g", "24", "-bf", "2"],
+        rate: 24,
+        frames: 48,
+        size: SIZE,
+        input_args: &[],
+    },
+    Clip {
+        name: "sync_30fps.mp4",
+        args: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "30", "-g", "30", "-bf", "2"],
+        rate: 30,
+        frames: 60,
+        size: SIZE,
+        input_args: &[],
+    },
+    // R-40: twice the resolution of the other 24 fps clips, for different-size comparison.
+    Clip {
+        name: "h264_420p8_640x360.mp4",
+        args: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "30", "-g", "24"],
+        rate: 24,
+        frames: 24,
+        size: "640x360",
+        input_args: &[],
+    },
     // R-03: headerless raw video; size, format and rate are in the name and given when opening.
     Clip {
         name: "raw_64x48_yuv420p10le_25.yuv",
@@ -218,9 +244,33 @@ pub fn run(args: &[String]) -> Result<()> {
         )?;
         probe(&pinned, clip, &path)?;
         framecrc(&pinned, clip, &path)?;
+        if FRAME_DUMPS.contains(&clip.name) {
+            dump_frame(&pinned, clip, &path)?;
+        }
     }
     println!("==> testdata regenerated in {}", out.display());
     Ok(())
+}
+
+/// Clips whose decoded frame `DUMP_FRAME` is stored raw, for the inspector test (R-10): 8 and
+/// 10 bit.
+const FRAME_DUMPS: &[&str] = &["h264_420p8_bframes.mp4", "hevc_420p10_pq.mkv"];
+const DUMP_FRAME: u32 = 5;
+
+/// Decoded frame `DUMP_FRAME` in its native pixel format, planes tightly packed:
+/// `<clip>.frame5.raw`.
+fn dump_frame(bin: &Path, clip: &Clip, path: &Path) -> Result<()> {
+    let out = path.with_file_name(format!("{}.frame{DUMP_FRAME}.raw", clip.name));
+    run_cmd(
+        Command::new(bin.join("ffmpeg"))
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-bitexact"])
+            .args(clip.input_args)
+            .arg("-i")
+            .arg(path)
+            .args(["-map", "0:v:0", "-vf", &format!("select=eq(n\\,{DUMP_FRAME})"), "-frames:v", "1"])
+            .args(["-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo"])
+            .arg(&out),
+    )
 }
 
 fn probe(bin: &Path, clip: &Clip, path: &Path) -> Result<()> {

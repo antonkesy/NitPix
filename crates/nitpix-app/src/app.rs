@@ -1,42 +1,52 @@
-//! The NitPix window (M1a: one source).
+//! The NitPix window: up to four sources compared in sync (M1b).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
-use nitpix_media::{HwDecode, OpenOptions};
+use nitpix_gpu::view::ViewRenderer;
+use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
 use crate::info_panel;
+use crate::inspector;
 use crate::raw_dialog::{self, DialogResult, RawDialog};
-use crate::view::View;
-use crate::viewer::{Gpu, Viewer};
+use crate::session::{Layout, MAX_SLOTS, Session, SplitKind};
+use crate::slot::Gpu;
+use crate::views::{self, Hover, ViewsState};
 
-/// The window background. Shown wherever no panel paints over it.
+/// The window background. Shown wherever no panel or image paints over it.
 pub const CLEAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x38);
 
 pub struct Settings {
     /// Close after this many frames (scripted window checks, D-42).
     pub exit_after_frames: Option<u64>,
     pub software_decode: bool,
-    pub open: Option<PathBuf>,
-    /// Start playing as soon as the file is open (scripted playback checks).
+    /// Up to four files, opened into slots 1–4.
+    pub open: Vec<PathBuf>,
+    pub layout: Option<Layout>,
+    /// Start playing (looping) as soon as everything is open (scripted playback checks).
     pub play: bool,
+    /// Cycle through all layouts and split kinds while running (scripted layout check).
+    pub cycle_layouts: bool,
+    /// Start at this zoom (screen pixels per reference pixel) instead of fit.
+    pub zoom: Option<f32>,
 }
 
 pub struct NitPixApp {
     gpu: Option<Gpu>,
     adapter: String,
     ffmpeg: String,
-    viewer: Option<Viewer>,
-    view: View,
-    raw_dialog: Option<RawDialog>,
+    session: Session,
+    views: ViewsState,
+    hover: Option<Hover>,
+    raw_dialog: Option<(RawDialog, usize)>,
     path_input: String,
+    /// Slot "Open" targets; `slots.len()` means a new slot.
+    open_target: usize,
     software_decode: bool,
-    error: Option<String>,
     frames: u64,
-    exit_after_frames: Option<u64>,
-    pending_open: Option<PathBuf>,
-    play_on_open: bool,
+    settings: Settings,
+    started: Instant,
 }
 
 impl NitPixApp {
@@ -44,57 +54,67 @@ impl NitPixApp {
         let (gpu, adapter) = match &cc.wgpu_render_state {
             Some(rs) => {
                 let info = rs.adapter.get_info();
-                let gpu = Gpu { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() };
-                (Some(gpu), format!("{} ({:?})", info.name, info.backend))
+                rs.renderer.write().callback_resources.insert(ViewRenderer::new(&rs.device, rs.target_format));
+                (
+                    Some(Gpu { device: rs.device.clone(), queue: rs.queue.clone() }),
+                    format!("{} ({:?})", info.name, info.backend),
+                )
             }
             None => (None, "no wgpu renderer".to_owned()),
         };
         tracing::info!(%adapter, "wgpu renderer ready");
+        let mut session = Session::default();
+        if let Some(layout) = settings.layout {
+            session.layout = layout;
+        }
+        session.view.zoom = settings.zoom;
         Self {
             gpu,
             adapter,
             ffmpeg,
-            viewer: None,
-            view: View::default(),
+            session,
+            views: ViewsState::default(),
+            hover: None,
             raw_dialog: None,
-            path_input: settings.open.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            path_input: String::new(),
+            open_target: 0,
             software_decode: settings.software_decode,
-            error: None,
             frames: 0,
-            exit_after_frames: settings.exit_after_frames,
-            pending_open: settings.open,
-            play_on_open: settings.play,
+            settings,
+            started: Instant::now(),
         }
     }
 
-    fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if raw_dialog::is_raw(&path) {
-            self.raw_dialog = Some(RawDialog::new(path));
-        } else {
-            self.open_with(path, None, ctx);
-        }
-    }
-
-    fn open_with(&mut self, path: PathBuf, raw: Option<nitpix_media::RawVideoOptions>, ctx: &egui::Context) {
-        let Some(gpu) = self.gpu.clone() else {
-            self.error = Some("no GPU renderer".into());
-            return;
-        };
-        if let Some(old) = self.viewer.take() {
-            old.close();
-        }
-        tracing::info!(path = %path.display(), "opening");
-        self.path_input = path.display().to_string();
-        self.error = None;
-        self.view.reset();
+    fn options(&self, raw: Option<RawVideoOptions>) -> OpenOptions {
         let hw = if self.software_decode { HwDecode::Off } else { HwDecode::Auto };
-        self.viewer = Some(Viewer::open(path, OpenOptions { hw, raw, ..Default::default() }, gpu, ctx));
+        OpenOptions { hw, raw, ..Default::default() }
     }
 
-    fn reopen(&mut self, ctx: &egui::Context) {
-        if let Some(viewer) = &self.viewer {
-            let path = viewer.path.clone();
-            self.open(path, ctx);
+    /// Opens `path` into slot `target` (or a new slot), asking for raw video parameters first.
+    fn open(&mut self, target: usize, path: PathBuf, ctx: &egui::Context) {
+        if raw_dialog::is_raw(&path) {
+            self.raw_dialog = Some((RawDialog::new(path), target));
+        } else {
+            self.open_with(target, path, None, ctx);
+        }
+    }
+
+    fn open_with(&mut self, target: usize, path: PathBuf, raw: Option<RawVideoOptions>, ctx: &egui::Context) {
+        let Some(gpu) = self.gpu.clone() else { return };
+        tracing::info!(slot = target + 1, path = %path.display(), "opening");
+        let options = self.options(raw);
+        self.session.open(target, path, options, &gpu, ctx);
+        // A layout given on the command line wins over the automatic one.
+        if let Some(layout) = self.settings.layout {
+            self.session.layout = layout;
+        }
+        self.open_target = self.session.slots.len().min(MAX_SLOTS - 1);
+    }
+
+    fn reopen_all(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = self.session.slots.iter().map(|s| s.path.clone()).collect();
+        for (i, path) in paths.into_iter().enumerate() {
+            self.open(i, path, ctx);
         }
     }
 
@@ -102,69 +122,115 @@ impl NitPixApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let Some(viewer) = self.viewer.as_mut() else { return };
-        let last = viewer.frame_count().saturating_sub(1);
+        let s = &mut self.session;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) {
-                viewer.toggle_play();
+                s.toggle_play();
             }
             if i.key_pressed(egui::Key::ArrowRight) {
-                viewer.step(1);
+                s.step(1);
             }
             if i.key_pressed(egui::Key::ArrowLeft) {
-                viewer.step(-1);
+                s.step(-1);
             }
             if i.key_pressed(egui::Key::Home) {
-                viewer.show(0);
+                s.seek(s.range().0);
             }
             if i.key_pressed(egui::Key::End) {
-                viewer.show(last);
+                s.seek(s.range().1);
+            }
+            // Flip between sources instantly (R-07).
+            let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4];
+            for (n, key) in keys.into_iter().enumerate() {
+                if i.key_pressed(key) && n < s.slots.len() {
+                    s.active = n;
+                }
             }
         });
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.strong("NitPix");
                 ui.separator();
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.path_input)
                         .hint_text("Path to a video file")
-                        .desired_width(420.0),
+                        .desired_width(320.0),
                 );
+                let slots = self.session.slots.len();
+                self.open_target = self.open_target.min(slots.min(MAX_SLOTS - 1));
+                let label = |t: usize| if t >= slots { "new slot".to_owned() } else { format!("slot {}", t + 1) };
+                egui::ComboBox::from_id_salt("open target").selected_text(label(self.open_target)).show_ui(ui, |ui| {
+                    for t in 0..=slots.min(MAX_SLOTS - 1) {
+                        ui.selectable_value(&mut self.open_target, t, label(t));
+                    }
+                });
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("Open").clicked() || enter) && !self.path_input.trim().is_empty() {
                     let path = PathBuf::from(self.path_input.trim());
-                    self.open(path, ui.ctx());
+                    self.path_input.clear();
+                    self.open(self.open_target, path, ui.ctx());
                 }
+                ui.separator();
+                for layout in Layout::ALL {
+                    if ui.selectable_label(self.session.layout == layout, layout.label()).clicked() {
+                        self.session.layout = layout;
+                        self.settings.layout = None;
+                    }
+                }
+                if self.session.layout == Layout::Split {
+                    let split = &mut self.session.split;
+                    egui::ComboBox::from_id_salt("split kind").selected_text(split.kind.label()).show_ui(ui, |ui| {
+                        for kind in SplitKind::ALL {
+                            ui.selectable_value(&mut split.kind, kind, kind.label());
+                        }
+                    });
+                    for (name, side) in [("A", &mut split.a), ("B", &mut split.b)] {
+                        egui::ComboBox::from_id_salt(name)
+                            .selected_text(format!("{name}: {}", *side + 1))
+                            .width(50.0)
+                            .show_ui(ui, |ui| {
+                                for i in 0..slots {
+                                    ui.selectable_value(side, i, format!("{}", i + 1));
+                                }
+                            });
+                    }
+                }
+                ui.separator();
                 if ui
                     .checkbox(&mut self.software_decode, "Software decoding")
-                    .on_hover_text("Turn off hardware decoding (R-13). Reopens the file.")
+                    .on_hover_text("Turn off hardware decoding (R-13). Reopens every file.")
                     .changed()
                 {
-                    self.reopen(ui.ctx());
+                    self.reopen_all(ui.ctx());
                 }
             });
         });
     }
 
-    fn info_panel(&mut self, ui: &mut egui::Ui) {
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::right("info").resizable(true).default_size(380.0).min_size(320.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if let Some(viewer) = &self.viewer {
-                    if let Some(info) = &viewer.info {
-                        egui::CollapsingHeader::new("Media")
-                            .default_open(true)
+                egui::CollapsingHeader::new("Sources").default_open(true).show(ui, |ui| self.slots_ui(ui));
+                egui::CollapsingHeader::new("Inspector")
+                    .default_open(true)
+                    .show(ui, |ui| inspector::show(ui, &self.session, self.hover));
+                if let Some(slot) = self.session.slots.get(self.session.active) {
+                    let n = self.session.active + 1;
+                    if let Some(info) = &slot.info {
+                        egui::CollapsingHeader::new(format!("Media · {n}"))
+                            .id_salt("media")
                             .show(ui, |ui| info_panel::media(ui, info));
                     }
-                    if let Some(shown) = &viewer.shown {
-                        egui::CollapsingHeader::new("Frame")
-                            .default_open(true)
+                    if let Some(shown) = &slot.shown {
+                        egui::CollapsingHeader::new(format!("Frame · {n}"))
+                            .id_salt("frame")
                             .show(ui, |ui| info_panel::frame(ui, shown));
                     }
                 }
-                egui::CollapsingHeader::new("System").default_open(self.viewer.is_none()).show(ui, |ui| {
+                egui::CollapsingHeader::new("System").show(ui, |ui| {
                     ui.label(format!("GPU: {}", self.adapter));
                     ui.label(format!("FFmpeg: {}", self.ffmpeg));
                 });
@@ -172,141 +238,189 @@ impl NitPixApp {
         });
     }
 
+    /// One row per source: select, reference, frame offset (R-12), alignment (R-40), close.
+    fn slots_ui(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.session;
+        if s.slots.is_empty() {
+            ui.weak("No sources yet. Drop up to four files onto the views.");
+            return;
+        }
+        let mut close = None;
+        let mut reseek = false;
+        for i in 0..s.slots.len() {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(s.active == i, format!("{}", i + 1))
+                    .on_hover_text("Active source (keys 1–4)")
+                    .clicked()
+                {
+                    s.active = i;
+                }
+                if ui
+                    .radio(s.reference == i, "ref")
+                    .on_hover_text("Reference: drives the timeline and the shared view coordinates")
+                    .clicked()
+                {
+                    s.reference = i;
+                    reseek = true;
+                }
+                let slot = &s.slots[i];
+                let detail = slot.info.as_ref().map_or(String::new(), |info| {
+                    let v = &info.video;
+                    format!("{}×{}, {:.3} fps", v.width, v.height, v.avg_frame_rate.map_or(0.0, |r| r.as_f64()))
+                });
+                ui.label(slot.name()).on_hover_text(detail);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").on_hover_text("Close").clicked() {
+                        close = Some(i);
+                    }
+                });
+            });
+            let slot = &mut s.slots[i];
+            ui.indent(("slot", i), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(timing) = slot.timing.as_mut() {
+                        let mut offset = timing.offset_frames();
+                        ui.label("Offset");
+                        let edit = ui.add(egui::DragValue::new(&mut offset).suffix(" fr"));
+                        if edit.on_hover_text("Frame offset against the timeline (R-12)").changed() {
+                            timing.set_offset_frames(offset);
+                            reseek = true;
+                        }
+                    }
+                    ui.label("Scale");
+                    ui.add(egui::DragValue::new(&mut slot.align.scale).speed(0.005).range(0.01..=100.0))
+                        .on_hover_text("Extra scale on top of the size ratio (R-40)");
+                    ui.label("Shift");
+                    ui.add(egui::DragValue::new(&mut slot.align.offset[0]).speed(0.25).prefix("x "));
+                    ui.add(egui::DragValue::new(&mut slot.align.offset[1]).speed(0.25).prefix("y "));
+                    if ui.small_button("Reset").clicked() {
+                        slot.align = Default::default();
+                    }
+                });
+            });
+        }
+        if let Some(i) = close {
+            s.close(i);
+        }
+        if reseek {
+            s.seek(s.time);
+        }
+    }
+
     fn transport(&mut self, ui: &mut egui::Ui) {
-        let Some(viewer) = self.viewer.as_mut() else { return };
-        let count = viewer.frame_count();
+        let s = &mut self.session;
+        let count = s.reference_frame_count();
         if count == 0 {
             return;
         }
         egui::Panel::bottom("transport").show(ui, |ui| {
             ui.add_space(4.0);
-            let mut target = viewer.current().filter(|_| viewer.playing).unwrap_or(viewer.target);
+            let current = s.reference_frame().unwrap_or(0);
+            let mut target = current;
             ui.spacing_mut().slider_width = ui.available_width() - 16.0;
-            let slider = ui.add(egui::Slider::new(&mut target, 0..=count - 1).show_value(false));
-            if slider.changed() {
-                viewer.show(target);
+            if ui.add(egui::Slider::new(&mut target, 0..=count - 1).show_value(false)).changed() {
+                s.seek_frame(target);
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("|<").on_hover_text("First frame (Home)").clicked() {
-                    viewer.show(viewer.range().0);
+                if ui.button("|<").on_hover_text("Start (Home)").clicked() {
+                    s.seek(s.range().0);
                 }
                 if ui.button("<").on_hover_text("Previous frame (Left)").clicked() {
-                    viewer.step(-1);
+                    s.step(-1);
                 }
-                let play = if viewer.playing { "Pause" } else { "Play" };
-                if ui.button(play).on_hover_text("Play / pause (Space)").clicked() {
-                    viewer.toggle_play();
+                if ui.button(if s.playing { "Pause" } else { "Play" }).on_hover_text("Play / pause (Space)").clicked() {
+                    s.toggle_play();
                 }
                 if ui.button(">").on_hover_text("Next frame (Right)").clicked() {
-                    viewer.step(1);
+                    s.step(1);
                 }
-                if ui.button(">|").on_hover_text("Last frame (End)").clicked() {
-                    viewer.show(viewer.range().1);
-                }
-                ui.separator();
-                let shown = viewer.current().map_or("–".into(), |n| n.to_string());
-                ui.monospace(format!("frame {shown} / {}", count - 1));
-                if let Some(s) = &viewer.shown {
-                    ui.monospace(format!("{:.3} s", s.frame.meta.pts.as_secs_f64()));
+                if ui.button(">|").on_hover_text("End (End)").clicked() {
+                    s.seek(s.range().1);
                 }
                 ui.separator();
-                let here = viewer.current().unwrap_or(viewer.target);
+                ui.monospace(format!("ref frame {current} / {}  {:.3} s", count - 1, s.time));
+                ui.separator();
                 if ui.button("Set A").clicked() {
-                    viewer.loop_a = Some(here);
+                    s.loop_a = Some(s.time);
                 }
                 if ui.button("Set B").clicked() {
-                    viewer.loop_b = Some(here);
+                    s.loop_b = Some(s.time);
                 }
                 let label = format!(
                     "Loop A–B ({}–{})",
-                    viewer.loop_a.map_or("start".into(), |a| a.to_string()),
-                    viewer.loop_b.map_or("end".into(), |b| b.to_string())
+                    s.loop_a.map_or("start".into(), |a| format!("{a:.2}s")),
+                    s.loop_b.map_or("end".into(), |b| format!("{b:.2}s"))
                 );
-                if ui.checkbox(&mut viewer.looping, label).changed() && viewer.playing {
-                    viewer.play();
+                if ui.checkbox(&mut s.looping, label).changed() && s.playing {
+                    s.play();
                 }
                 if ui.button("Clear").clicked() {
-                    viewer.loop_a = None;
-                    viewer.loop_b = None;
+                    s.loop_a = None;
+                    s.loop_b = None;
                 }
                 ui.separator();
-                if ui.button("Fit").on_hover_text("Fit to window (double-click the image)").clicked() {
-                    self.view.set_zoom(None);
+                if ui.button("Fit").on_hover_text("Fit to the views (double-click an image)").clicked() {
+                    s.view = Default::default();
                 }
-                if ui.button("1:1").on_hover_text("One image pixel per screen pixel").clicked() {
-                    self.view.set_zoom(Some(1.0 / ui.ctx().pixels_per_point()));
+                if ui.button("1:1").on_hover_text("One reference pixel per screen pixel").clicked() {
+                    s.view.zoom = Some(1.0);
                 }
+                ui.monospace(s.view.zoom.map_or("fit".to_owned(), |z| format!("{:.0}%", z * 100.0)));
             });
             ui.add_space(2.0);
         });
     }
 
-    fn central(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            let message = match &self.viewer {
-                None => Some("Drop a video file here, or enter its path above.".to_owned()),
-                Some(v) if v.error.is_some() => v.error.clone().map(|e| format!("Error: {e}")),
-                Some(v) if v.shown.is_none() => Some(format!("Opening {} …", v.path.display())),
-                _ => None,
-            };
-            let message = self.error.clone().map(|e| format!("Error: {e}")).or(message);
-            if let Some(message) = message {
-                ui.centered_and_justified(|ui| ui.label(message));
-                return;
-            }
-            let Some(shown) = self.viewer.as_ref().and_then(|v| v.shown.as_ref()) else { return };
-            let size = egui::vec2(shown.frame.frame.width as f32, shown.frame.frame.height as f32);
-            let texture = shown.texture_id;
-            let (zoom, hover) = self.view.show(ui, texture, size);
-            let pixel = hover.map_or(String::new(), |h| format!("  ·  pixel {}, {}", h.pixel.0, h.pixel.1));
-            let text = format!("{:.0}%{pixel}", zoom * 100.0);
-            let rect = ui.max_rect();
-            ui.painter().text(
-                rect.left_bottom() + egui::vec2(8.0, -8.0),
-                egui::Align2::LEFT_BOTTOM,
-                text,
-                egui::FontId::monospace(12.0),
-                egui::Color32::from_gray(200),
-            );
-        });
+    /// Scripted checks: start playback once everything shows, and cycle layouts.
+    fn scripted(&mut self) {
+        let s = &mut self.session;
+        if self.settings.play && !s.playing && !s.slots.is_empty() && s.slots.iter().all(|slot| slot.shown.is_some()) {
+            self.settings.play = false;
+            s.looping = true;
+            s.play();
+        }
+        if self.settings.cycle_layouts && self.frames % 40 == 20 {
+            let step = (self.frames / 40) as usize;
+            s.layout = Layout::ALL[step % Layout::ALL.len()];
+            s.split.kind = SplitKind::ALL[(step / Layout::ALL.len()) % SplitKind::ALL.len()];
+            s.active = step % s.slots.len().max(1);
+            tracing::info!(layout = ?s.layout, split = ?s.split.kind, active = s.active, "layout");
+        }
     }
 }
 
 impl eframe::App for NitPixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if let Some(path) = self.pending_open.take() {
-            self.open(path, &ctx);
-        }
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
-        if let Some(path) = dropped {
-            self.open(path, &ctx);
+        if self.frames == 0 {
+            for (i, path) in std::mem::take(&mut self.settings.open).into_iter().take(MAX_SLOTS).enumerate() {
+                self.open(i, path, &ctx);
+            }
         }
         self.keyboard(&ctx);
-
-        let next_due = self.viewer.as_mut().and_then(Viewer::update);
-        if self.play_on_open
-            && let Some(viewer) = self.viewer.as_mut()
-            && viewer.shown.is_some()
-        {
-            self.play_on_open = false;
-            viewer.looping = true;
-            viewer.play();
-        }
-        if let Some(wait) = next_due {
-            ctx.request_repaint_after(wait.min(Duration::from_millis(100)));
+        self.scripted();
+        if let Some(wait) = self.session.update() {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
         }
 
         self.top_bar(ui);
-        self.info_panel(ui);
+        self.side_panel(ui);
         self.transport(ui);
-        self.central(ui);
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let output = views::show(ui, &mut self.session, &mut self.views);
+            self.hover = output.hover;
+            if let Some((target, path)) = output.dropped {
+                self.open(target, path, &ctx);
+            }
+        });
 
-        if let Some(dialog) = self.raw_dialog.as_mut() {
+        if let Some((dialog, target)) = self.raw_dialog.as_mut() {
+            let target = *target;
             match dialog.ui(&ctx) {
                 Some(DialogResult::Open(path, options)) => {
                     self.raw_dialog = None;
-                    self.open_with(path, Some(options), &ctx);
+                    self.open_with(target, path, Some(options), &ctx);
                 }
                 Some(DialogResult::Cancel) => self.raw_dialog = None,
                 None => {}
@@ -317,12 +431,13 @@ impl eframe::App for NitPixApp {
         if self.frames == 1 {
             tracing::info!("first frame drawn");
         }
-        match self.exit_after_frames {
+        match self.settings.exit_after_frames {
             Some(n) if self.frames == n => {
-                tracing::info!(frames = self.frames, "closing after requested frame count");
-                if let Some(viewer) = &self.viewer {
-                    viewer.log_stats();
+                let seconds = self.started.elapsed().as_secs_f64();
+                for (i, slot) in self.session.slots.iter().enumerate() {
+                    slot.log_stats(i, seconds);
                 }
+                tracing::info!(frames = self.frames, "closing after requested frame count");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Some(n) if self.frames < n => ctx.request_repaint(),

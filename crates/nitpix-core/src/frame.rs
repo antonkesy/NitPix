@@ -140,6 +140,73 @@ impl Frame {
             _ => None,
         }
     }
+
+    /// The stored samples behind pixel (x, y), one entry per plane, at native bit depth (R-10).
+    /// Subsampled planes report the co-sited chroma sample `(x >> shift_x, y >> shift_y)` they
+    /// use. `None` outside the frame or for frames without CPU planes.
+    pub fn samples_at(&self, x: u32, y: u32) -> Option<Vec<PlaneSample>> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let planes = self.cpu_planes()?;
+        let format = self.format;
+        let bytes = format.sample_bytes();
+        let samples = planes
+            .iter()
+            .zip(format.planes())
+            .enumerate()
+            .map(|(i, (plane, layout))| {
+                let (px, py) = (x >> layout.shift_x, y >> layout.shift_y);
+                let base = py as usize * plane.stride() + px as usize * usize::from(layout.components) * bytes;
+                let values = (0..usize::from(layout.components))
+                    .map(|c| read_sample(format, &plane.data()[base + c * bytes..base + (c + 1) * bytes]))
+                    .collect();
+                PlaneSample { plane: i, x: px, y: py, values }
+            })
+            .collect();
+        Some(samples)
+    }
+}
+
+/// One plane's samples behind a pixel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneSample {
+    pub plane: usize,
+    /// Position of the sample in its plane (the chroma sample used, for subsampled planes).
+    pub x: u32,
+    pub y: u32,
+    /// One value per interleaved component (e.g. U and V for NV12's second plane).
+    pub values: Vec<Sample>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sample {
+    /// An integer code value at the format's native bit depth (P010 is shifted down to 10 bit).
+    Int(u32),
+    Float(f32),
+}
+
+fn read_sample(format: PixelFormat, bytes: &[u8]) -> Sample {
+    match (format, bytes.len()) {
+        (PixelFormat::Rgba32F, _) => Sample::Float(f32::from_le_bytes(bytes.try_into().expect("4 bytes"))),
+        (PixelFormat::Rgba16F, _) => Sample::Float(f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))),
+        (PixelFormat::P010, _) => Sample::Int(u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) >> 6),
+        (_, 2) => Sample::Int(u32::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
+        _ => Sample::Int(u32::from(bytes[0])),
+    }
+}
+
+/// IEEE 754 half to single precision.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let mant = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => mant * 2f32.powi(-24),
+        31 if mant == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + mant / 1024.0) * 2f32.powi(e - 15),
+    }
 }
 
 fn validate_planes(info: &FrameInfo, planes: &[Plane]) -> Result<()> {
@@ -230,6 +297,42 @@ mod tests {
         assert_eq!(plane.row(1).map(<[u8]>::len), Some(16));
         assert_eq!(plane.row(2).map(<[u8]>::len), Some(10));
         assert_eq!(plane.row(3), None);
+    }
+
+    #[test]
+    fn r_10_samples_report_native_values_and_the_chroma_sample_used() {
+        // 4x2 yuv420p10: Y = x + 10y, U = 500 + x, V = 600 + x on the 2x1 chroma plane.
+        let i = info(PixelFormat::Yuv420P10, 4, 2);
+        let y: Vec<u8> =
+            (0..2u16).flat_map(|r| (0..4u16).map(move |c| c + 10 * r)).flat_map(u16::to_le_bytes).collect();
+        let u: Vec<u8> = [500u16, 501].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let v: Vec<u8> = [600u16, 601].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let planes = vec![Plane::new(y, 8), Plane::new(u, 4), Plane::new(v, 4)];
+        let frame = Frame::new(pts0(), i, FrameStorage::Cpu(planes)).unwrap();
+        let s = frame.samples_at(3, 1).unwrap();
+        assert_eq!(s[0], PlaneSample { plane: 0, x: 3, y: 1, values: vec![Sample::Int(13)] });
+        assert_eq!(s[1], PlaneSample { plane: 1, x: 1, y: 0, values: vec![Sample::Int(501)] });
+        assert_eq!(s[2].values, vec![Sample::Int(601)]);
+        assert!(frame.samples_at(4, 0).is_none());
+    }
+
+    #[test]
+    fn p010_samples_are_shifted_to_10_bit_and_uv_interleaved() {
+        let i = info(PixelFormat::P010, 2, 2);
+        let y: Vec<u8> = [1023u16 << 6; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let uv: Vec<u8> = [100u16 << 6, 200 << 6].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let frame = Frame::new(pts0(), i, FrameStorage::Cpu(vec![Plane::new(y, 4), Plane::new(uv, 4)])).unwrap();
+        let s = frame.samples_at(1, 1).unwrap();
+        assert_eq!(s[0].values, vec![Sample::Int(1023)]);
+        assert_eq!(s[1].values, vec![Sample::Int(100), Sample::Int(200)]);
+    }
+
+    #[test]
+    fn f16_decoding() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
     }
 
     #[test]

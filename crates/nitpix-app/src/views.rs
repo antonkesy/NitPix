@@ -1,0 +1,474 @@
+//! The comparison views: layout cells, synced zoom and pan, split views, and drawing through
+//! `nitpix_gpu::view` (R-05 to R-09, R-40).
+//!
+//! All views share one zoom and center in reference pixels. Each source is mapped onto the
+//! reference grid by the width ratio of the two sizes, times the slot's manual scale, plus its
+//! manual offset; it is drawn straight from its own pixels, never pre-scaled (R-40, D-07).
+
+use std::sync::Mutex;
+
+use eframe::{egui, egui_wgpu};
+use nitpix_gpu::view::{GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer};
+
+use crate::session::{Layout, Session, SharedView, SplitKind};
+use crate::slot::Align;
+
+pub const MIN_ZOOM: f32 = 1.0 / 16.0;
+pub const MAX_ZOOM: f32 = 64.0;
+
+/// Below this zoom the hovered pixel isn't outlined.
+const OUTLINE_ZOOM: f32 = 4.0;
+
+/// One view on screen, in physical pixels, with the shared zoom and center resolved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewGeom {
+    pub rect: egui::Rect,
+    /// Physical pixels per reference pixel.
+    pub zoom: f32,
+    /// Reference pixel at the view center.
+    pub center: egui::Vec2,
+}
+
+impl ViewGeom {
+    pub fn new(rect: egui::Rect, view: &SharedView, reference: [u32; 2]) -> Self {
+        let size = egui::vec2(reference[0] as f32, reference[1] as f32);
+        let fit = (rect.width() / size.x).min(rect.height() / size.y).clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = view.zoom.unwrap_or(fit);
+        let center = view.center.map_or(size / 2.0, |c| egui::vec2(c[0], c[1]));
+        Self { rect, zoom, center }
+    }
+
+    /// The reference position under physical pixel `p`.
+    pub fn reference_at(&self, p: egui::Pos2) -> egui::Vec2 {
+        self.center + (p - self.rect.center()) / self.zoom
+    }
+
+    /// The physical pixel showing reference position `r`.
+    pub fn screen_of(&self, r: egui::Vec2) -> egui::Pos2 {
+        self.rect.center() + (r - self.center) * self.zoom
+    }
+}
+
+/// Reference pixels per source pixel for a slot (R-40).
+pub fn ratio(reference: [u32; 2], source: [u32; 2], align: &Align) -> f32 {
+    reference[0] as f32 / source[0] as f32 * align.scale
+}
+
+/// The source position shown at reference position `r`.
+pub fn source_at(r: egui::Vec2, reference: [u32; 2], source: [u32; 2], align: &Align) -> egui::Vec2 {
+    (r - egui::vec2(align.offset[0], align.offset[1])) / ratio(reference, source, align)
+}
+
+/// The reference position of source position `s`.
+pub fn reference_of(s: egui::Vec2, reference: [u32; 2], source: [u32; 2], align: &Align) -> egui::Vec2 {
+    s * ratio(reference, source, align) + egui::vec2(align.offset[0], align.offset[1])
+}
+
+/// How the view shader draws `source` in `geom`.
+pub fn layer(
+    geom: &ViewGeom,
+    reference: [u32; 2],
+    source: [u32; 2],
+    align: &Align,
+    clip: Option<HalfPlane>,
+) -> ViewLayer {
+    let k = ratio(reference, source, align);
+    // source = ((p - rect_center) / zoom + center - align_offset) / k
+    let offset =
+        (geom.center - geom.rect.center().to_vec2() / geom.zoom - egui::vec2(align.offset[0], align.offset[1])) / k;
+    ViewLayer {
+        scale: 1.0 / (geom.zoom * k),
+        offset: [offset.x, offset.y],
+        src_size: source,
+        clip,
+        grid: geom.zoom * k >= GRID_ZOOM,
+    }
+}
+
+/// The two half-planes of a split view: (side A, side B).
+pub fn split_planes(rect: egui::Rect, kind: SplitKind, position: f32) -> (HalfPlane, HalfPlane) {
+    let (normal, point) = match kind {
+        SplitKind::Vertical => (egui::vec2(1.0, 0.0), rect.lerp_inside(egui::vec2(position, 0.5))),
+        SplitKind::Horizontal => (egui::vec2(0.0, 1.0), rect.lerp_inside(egui::vec2(0.5, position))),
+        SplitKind::Diagonal => (egui::vec2(1.0, 1.0).normalized(), rect.lerp_inside(egui::vec2(position, position))),
+    };
+    let d = normal.dot(point.to_vec2());
+    let b = HalfPlane { normal: [normal.x, normal.y], d };
+    let a = HalfPlane { normal: [-normal.x, -normal.y], d: -d };
+    (a, b)
+}
+
+/// What one cell of the layout shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Slot(usize),
+    Split {
+        a: usize,
+        b: usize,
+    },
+    /// No source yet; dropping a file here opens it into slot `index`.
+    Empty(usize),
+}
+
+/// The cells of the current layout and their rectangles (in points).
+pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
+    let n = session.slots.len();
+    let cell = |i: usize| if i < n { Cell::Slot(i) } else { Cell::Empty(i.min(n)) };
+    let gap = 2.0;
+    match session.layout {
+        Layout::Single => vec![(rect, if n == 0 { Cell::Empty(0) } else { Cell::Slot(session.active) })],
+        Layout::Split if n >= 2 => vec![(rect, Cell::Split { a: session.split.a, b: session.split.b })],
+        Layout::Split => vec![(rect, cell(0))],
+        Layout::SideBySide => {
+            let w = (rect.width() - gap) / 2.0;
+            (0..2)
+                .map(|i| {
+                    (
+                        egui::Rect::from_min_size(
+                            rect.min + egui::vec2(i as f32 * (w + gap), 0.0),
+                            egui::vec2(w, rect.height()),
+                        ),
+                        cell(i),
+                    )
+                })
+                .collect()
+        }
+        Layout::Grid => {
+            let size = egui::vec2((rect.width() - gap) / 2.0, (rect.height() - gap) / 2.0);
+            (0..4)
+                .map(|i| {
+                    let offset = egui::vec2((i % 2) as f32 * (size.x + gap), (i / 2) as f32 * (size.y + gap));
+                    (egui::Rect::from_min_size(rect.min + offset, size), cell(i))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Paint callback drawing a cell's layers with NitPix's own view shader.
+struct ViewCallback {
+    layers: Vec<(wgpu::TextureView, ViewLayer)>,
+    prepared: Mutex<Vec<PreparedLayer>>,
+}
+
+impl egui_wgpu::CallbackTrait for ViewCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _screen: &egui_wgpu::ScreenDescriptor,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(renderer) = resources.get::<ViewRenderer>() {
+            let prepared = self.layers.iter().map(|(view, layer)| renderer.prepare(device, view, layer)).collect();
+            *self.prepared.lock().expect("not poisoned") = prepared;
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(renderer) = resources.get::<ViewRenderer>() {
+            for layer in self.prepared.lock().expect("not poisoned").iter() {
+                renderer.draw(pass, layer);
+            }
+        }
+    }
+}
+
+/// The view interaction state that lives between frames.
+#[derive(Default)]
+pub struct ViewsState {
+    dragging_divider: bool,
+}
+
+/// Where the pointer is: a reference position, for the inspector (R-10).
+#[derive(Clone, Copy, Debug)]
+pub struct Hover {
+    pub reference: egui::Vec2,
+}
+
+/// Results of drawing the views this frame.
+pub struct ViewsOutput {
+    pub hover: Option<Hover>,
+    /// A file dropped on a cell: (slot index to open into, path).
+    pub dropped: Option<(usize, std::path::PathBuf)>,
+}
+
+pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) -> ViewsOutput {
+    let rect = ui.available_rect_before_wrap();
+    let ppp = ui.ctx().pixels_per_point();
+    let cells = cells(session, rect);
+    let reference = session.reference_size();
+    let mut hover = None;
+    let mut dropped = None;
+
+    let drop = ui.ctx().input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
+    let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+
+    for (index, &(cell_rect, cell)) in cells.iter().enumerate() {
+        let response = ui.interact(cell_rect, ui.make_persistent_id(("view", index)), egui::Sense::click_and_drag());
+        let px_rect = egui::Rect::from_min_max(
+            (cell_rect.min.to_vec2() * ppp).to_pos2(),
+            (cell_rect.max.to_vec2() * ppp).to_pos2(),
+        );
+
+        if let (Some(path), Some(p)) = (&drop, pointer)
+            && cell_rect.contains(p)
+        {
+            let target = match cell {
+                Cell::Slot(i) | Cell::Empty(i) => i,
+                Cell::Split { a, b } => {
+                    let (plane_a, _) = split_planes(px_rect, session.split.kind, session.split.position);
+                    if plane_a.contains([p.x * ppp, p.y * ppp]) { a } else { b }
+                }
+            };
+            dropped = Some((target, path.clone()));
+        }
+
+        let Some(reference) = reference else {
+            empty_cell(ui, cell_rect, "Drop a video file here, or enter its path above.");
+            continue;
+        };
+        let geom = ViewGeom::new(px_rect, &session.view, reference);
+
+        // Zoom around the cursor and pan, shared by all views (R-08).
+        if response.hovered() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = pinch * (scroll * 0.002).exp();
+            if factor != 1.0
+                && let Some(p) = response.hover_pos()
+            {
+                let p = egui::pos2(p.x * ppp, p.y * ppp);
+                let under = geom.reference_at(p);
+                let zoom = (geom.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                let center = under - (p - px_rect.center()) / zoom;
+                session.view = SharedView { zoom: Some(zoom), center: Some([center.x, center.y]) };
+            }
+        }
+        let divider = matches!(cell, Cell::Split { .. })
+            .then(|| split_planes(px_rect, session.split.kind, session.split.position));
+        if response.drag_started()
+            && let (Some((_, plane_b)), Some(p)) = (divider, response.interact_pointer_pos())
+        {
+            let distance = plane_b.normal[0] * p.x * ppp + plane_b.normal[1] * p.y * ppp - plane_b.d;
+            state.dragging_divider = distance.abs() < 8.0 * ppp;
+        }
+        if response.dragged() {
+            if state.dragging_divider {
+                if let Some(p) = response.interact_pointer_pos() {
+                    session.split.position = split_position(cell_rect, session.split.kind, p);
+                }
+            } else {
+                let center = geom.center - response.drag_delta() * ppp / geom.zoom;
+                session.view = SharedView { zoom: Some(geom.zoom), center: Some([center.x, center.y]) };
+            }
+        }
+        if response.drag_stopped() {
+            state.dragging_divider = false;
+        }
+        if response.double_clicked() {
+            session.view = SharedView::default();
+        }
+        // Re-resolve after interaction so this frame draws the new view.
+        let geom = ViewGeom::new(px_rect, &session.view, reference);
+
+        if let Some(p) = response.hover_pos() {
+            let r = geom.reference_at(egui::pos2(p.x * ppp, p.y * ppp));
+            hover = Some(Hover { reference: r });
+        }
+
+        let layers: Vec<(usize, Option<HalfPlane>)> = match cell {
+            Cell::Slot(i) => vec![(i, None)],
+            Cell::Split { a, b } => {
+                let (plane_a, plane_b) = divider.expect("split cell");
+                vec![(a, Some(plane_a)), (b, Some(plane_b))]
+            }
+            Cell::Empty(_) => {
+                empty_cell(ui, cell_rect, "Drop a file here");
+                continue;
+            }
+        };
+        let mut drawn = Vec::new();
+        for (i, clip) in &layers {
+            let Some(slot) = session.slots.get(*i) else { continue };
+            let (Some(shown), Some(size)) = (&slot.shown, slot.size()) else { continue };
+            drawn.push((shown.display.view.clone(), layer(&geom, reference, size, &slot.align, *clip)));
+        }
+        if !drawn.is_empty() {
+            let callback = ViewCallback { layers: drawn, prepared: Mutex::new(Vec::new()) };
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(cell_rect, callback));
+        }
+
+        let painter = ui.painter().with_clip_rect(cell_rect);
+        // Outline the hovered pixel of each source (R-10).
+        if let Some(h) = hover.filter(|_| pointer.is_some_and(|p| rect.contains(p))) {
+            for (i, _) in &layers {
+                let Some(slot) = session.slots.get(*i) else { continue };
+                let Some(size) = slot.size() else { continue };
+                if geom.zoom * ratio(reference, size, &slot.align) < OUTLINE_ZOOM {
+                    continue;
+                }
+                let s = source_at(h.reference, reference, size, &slot.align).floor();
+                let min = geom.screen_of(reference_of(s, reference, size, &slot.align));
+                let max = geom.screen_of(reference_of(s + egui::vec2(1.0, 1.0), reference, size, &slot.align));
+                let r = egui::Rect::from_min_max((min.to_vec2() / ppp).to_pos2(), (max.to_vec2() / ppp).to_pos2());
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::YELLOW), egui::StrokeKind::Outside);
+            }
+        }
+        if let Some((_, plane_b)) = divider {
+            draw_divider(&painter, cell_rect, session.split.kind, session.split.position, plane_b);
+        }
+        for (k, (i, _)) in layers.iter().enumerate() {
+            let Some(slot) = session.slots.get(*i) else { continue };
+            let label = format!("{} {}", i + 1, slot.name());
+            let anchor = if k == 0 {
+                (cell_rect.left_top() + egui::vec2(6.0, 6.0), egui::Align2::LEFT_TOP)
+            } else {
+                (cell_rect.right_top() + egui::vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP)
+            };
+            badge(&painter, anchor.0, anchor.1, &label, slot.error.as_deref());
+        }
+    }
+    ViewsOutput { hover, dropped }
+}
+
+fn split_position(rect: egui::Rect, kind: SplitKind, p: egui::Pos2) -> f32 {
+    let rel = (p - rect.min) / rect.size();
+    match kind {
+        SplitKind::Vertical => rel.x,
+        SplitKind::Horizontal => rel.y,
+        SplitKind::Diagonal => (rel.x + rel.y) / 2.0,
+    }
+    .clamp(0.0, 1.0)
+}
+
+fn draw_divider(painter: &egui::Painter, rect: egui::Rect, kind: SplitKind, position: f32, _plane: HalfPlane) {
+    let stroke = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(200));
+    let points = match kind {
+        SplitKind::Vertical => {
+            let x = rect.lerp_inside(egui::vec2(position, 0.0)).x;
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())]
+        }
+        SplitKind::Horizontal => {
+            let y = rect.lerp_inside(egui::vec2(0.0, position)).y;
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)]
+        }
+        SplitKind::Diagonal => {
+            // The line x + y = c through the point at `position` along the main diagonal.
+            let c = rect.lerp_inside(egui::vec2(position, position));
+            let s = c.x + c.y;
+            let far = rect.width() + rect.height();
+            [
+                egui::pos2(s - rect.top() + far, rect.top() - far),
+                egui::pos2(s - rect.bottom() - far, rect.bottom() + far),
+            ]
+        }
+    };
+    painter.line_segment(points, stroke);
+}
+
+fn badge(painter: &egui::Painter, pos: egui::Pos2, align: egui::Align2, text: &str, error: Option<&str>) {
+    let text = match error {
+        Some(e) => format!("{text}: {e}"),
+        None => text.to_owned(),
+    };
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+    let rect = align.anchor_size(pos, galley.size()).expand(3.0);
+    painter.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(160));
+    painter.galley(rect.min + egui::vec2(3.0, 3.0), galley, egui::Color32::WHITE);
+}
+
+fn empty_cell(ui: &egui::Ui, rect: egui::Rect, text: &str) {
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_stroke(
+        rect.shrink(1.0),
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(70)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        egui::Color32::from_gray(150),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geom(zoom: f32, center: [f32; 2]) -> ViewGeom {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(800.0, 450.0));
+        ViewGeom::new(rect, &SharedView { zoom: Some(zoom), center: Some(center) }, [1920, 1080])
+    }
+
+    #[test]
+    fn r_40_sources_of_different_size_show_the_same_content() {
+        // 1080p reference, 4K source: the same screen point maps to twice the coordinates.
+        let g = geom(64.0, [960.3, 540.7]);
+        let align = Align::default();
+        let p = egui::pos2(437.0, 311.0);
+        let r = g.reference_at(p);
+        let hd = source_at(r, [1920, 1080], [1920, 1080], &align);
+        let uhd = source_at(r, [1920, 1080], [3840, 2160], &align);
+        assert!((uhd - hd * 2.0).length() < 1e-3, "{hd:?} vs {uhd:?}");
+        // The view shader's layers agree with that mapping.
+        for (size, expected) in [([1920u32, 1080u32], hd), ([3840, 2160], uhd)] {
+            let l = layer(&g, [1920, 1080], size, &align, None);
+            let s = egui::vec2(p.x * l.scale + l.offset[0], p.y * l.scale + l.offset[1]);
+            assert!((s - expected).length() < 1e-3, "{s:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn r_08_zoom_is_nearest_with_grid_at_64x_and_per_source() {
+        let g = geom(64.0, [960.0, 540.0]);
+        let hd = layer(&g, [1920, 1080], [1920, 1080], &Align::default(), None);
+        let uhd = layer(&g, [1920, 1080], [3840, 2160], &Align::default(), None);
+        assert!((hd.scale - 1.0 / 64.0).abs() < 1e-9 && (uhd.scale - 2.0 / 64.0).abs() < 1e-9);
+        assert!(hd.grid && uhd.grid, "both are at >= 8x of their own pixels");
+        // At 4x reference zoom the 4K source is only at 2x: no grid.
+        let g = geom(4.0, [960.0, 540.0]);
+        assert!(!layer(&g, [1920, 1080], [3840, 2160], &Align::default(), None).grid);
+    }
+
+    #[test]
+    fn r_40_manual_alignment_shifts_and_scales() {
+        let align = Align { scale: 2.0, offset: [10.0, -4.0] };
+        let r = egui::vec2(110.0, 96.0);
+        let s = source_at(r, [1920, 1080], [1920, 1080], &align);
+        assert_eq!(s, egui::vec2(50.0, 50.0));
+        assert_eq!(reference_of(s, [1920, 1080], [1920, 1080], &align), r);
+    }
+
+    #[test]
+    fn fit_shows_the_whole_reference() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 1000.0));
+        let g = ViewGeom::new(rect, &SharedView::default(), [1920, 1080]);
+        assert_eq!(g.zoom, 0.5);
+        assert_eq!(g.reference_at(rect.center()), egui::vec2(960.0, 540.0));
+    }
+
+    #[test]
+    fn r_06_split_planes_divide_the_view() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        for kind in SplitKind::ALL {
+            let (a, b) = split_planes(rect, kind, 0.3);
+            for p in [[5.0, 5.0], [95.0, 95.0], [50.0, 20.0]] {
+                assert!(
+                    a.contains(p) != b.contains(p) || (a.normal[0] * p[0] + a.normal[1] * p[1] + a.d).abs() < 1e-3,
+                    "{kind:?} {p:?}"
+                );
+            }
+            assert!(a.contains([1.0, 1.0]) && b.contains([99.0, 99.0]), "{kind:?}");
+        }
+    }
+}

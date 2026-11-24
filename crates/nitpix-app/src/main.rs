@@ -4,9 +4,11 @@
 
 mod app;
 mod info_panel;
+mod inspector;
 mod raw_dialog;
-mod view;
-mod viewer;
+mod session;
+mod slot;
+mod views;
 
 use std::path::PathBuf;
 
@@ -15,11 +17,21 @@ use eframe::{egui, egui_wgpu};
 use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: nitpix [--software-decode] [--play] [--exit-after-frames <n>] [FILE]";
+const USAGE: &str =
+    "usage: nitpix [--software-decode] [--layout single|side|grid|split] [--zoom <f>] [--play] [--cycle-layouts]
+              [--exit-after-frames <n>] [FILE...]   (up to four files)";
 
 fn parse_args() -> Result<app::Settings> {
     let mut args = std::env::args_os().skip(1);
-    let mut settings = app::Settings { exit_after_frames: None, software_decode: false, open: None, play: false };
+    let mut settings = app::Settings {
+        exit_after_frames: None,
+        software_decode: false,
+        open: Vec::new(),
+        layout: None,
+        play: false,
+        cycle_layouts: false,
+        zoom: None,
+    };
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--exit-after-frames") => {
@@ -29,13 +41,29 @@ fn parse_args() -> Result<app::Settings> {
             }
             Some("--software-decode") => settings.software_decode = true,
             Some("--play") => settings.play = true,
+            Some("--cycle-layouts") => settings.cycle_layouts = true,
+            Some("--zoom") => {
+                let z = args.next().context("--zoom needs a factor")?;
+                let z = z.to_string_lossy();
+                settings.zoom = Some(z.parse().with_context(|| format!("invalid zoom `{z}`"))?);
+            }
+            Some("--layout") => {
+                let name = args.next().context("--layout needs a name")?;
+                settings.layout = Some(match name.to_string_lossy().as_ref() {
+                    "single" => session::Layout::Single,
+                    "side" => session::Layout::SideBySide,
+                    "grid" => session::Layout::Grid,
+                    "split" => session::Layout::Split,
+                    other => bail!("unknown layout `{other}`\n{USAGE}"),
+                });
+            }
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option `{flag}`\n{USAGE}"),
-            _ if settings.open.is_none() => settings.open = Some(PathBuf::from(arg)),
-            _ => bail!("only one file can be opened\n{USAGE}"),
+            _ if settings.open.len() < session::MAX_SLOTS => settings.open.push(PathBuf::from(arg)),
+            _ => bail!("at most {} files can be opened\n{USAGE}", session::MAX_SLOTS),
         }
     }
     Ok(settings)

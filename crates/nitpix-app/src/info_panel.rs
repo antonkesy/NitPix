@@ -4,7 +4,7 @@ use eframe::egui;
 use nitpix_core::{ChromaLocation, ColorInfo, ColorRange, Matrix, Primaries, Rational, Transfer};
 use nitpix_media::{FrameMeta, MediaInfo};
 
-use crate::viewer::Shown;
+use crate::slot::Shown;
 
 pub fn media(ui: &mut egui::Ui, info: &MediaInfo) {
     let v = &info.video;

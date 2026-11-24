@@ -38,8 +38,9 @@ fn frames(worker: &SourceWorker, generation: u64, count: usize) -> Vec<usize> {
 #[test]
 fn r_11_show_play_and_loop() {
     let mut worker = spawn("h264_420p8_bframes.mp4");
-    let Event::Opened(info) = next_event(&worker) else { panic!("expected Opened") };
+    let Event::Opened { info, index } = next_event(&worker) else { panic!("expected Opened") };
     assert_eq!(info.video.frame_count, 60);
+    assert_eq!(index.len(), 60);
 
     let g = worker.send(Command::Show { number: 37 });
     assert_eq!(frames(&worker, g, 1), [37]);

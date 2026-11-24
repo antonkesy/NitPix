@@ -1,7 +1,7 @@
 //! The frame index (D-19): every frame's timestamp in presentation order, built once per source,
 //! so frame numbers, frame count and seeking are exact.
 
-use nitpix_core::{Rational, Timestamp};
+use nitpix_core::{Rational, SourceTiming, Timestamp};
 
 use crate::ffmpeg::demux::PacketInfo;
 
@@ -71,6 +71,14 @@ impl FrameIndex {
     /// The frame shown at `pts`: the last frame starting at or before it.
     pub fn number_at(&self, pts: i64) -> Option<usize> {
         self.frames.partition_point(|f| f.pts <= pts).checked_sub(1)
+    }
+
+    /// Frame times on the shared timeline (R-12): seconds from the first frame. `frame_duration`
+    /// converts frame offsets to time.
+    pub fn timing(&self, frame_duration: f64) -> SourceTiming {
+        let first = self.frames.first().map_or(0, |f| f.pts);
+        let tb = self.time_base.as_f64();
+        SourceTiming::new(self.frames.iter().map(|f| (f.pts - first) as f64 * tb).collect(), frame_duration)
     }
 
     /// The last keyframe at or before frame `number`, in presentation order. Decoding from it

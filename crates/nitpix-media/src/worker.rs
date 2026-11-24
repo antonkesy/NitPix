@@ -6,11 +6,12 @@
 //! produced them, so the UI can drop frames that a newer command made stale.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use nitpix_core::GpuHandle;
 
-use crate::{DecodedFrame, MediaInfo, OpenOptions, Source};
+use crate::{DecodedFrame, FrameIndex, MediaInfo, OpenOptions, Source};
 
 /// Frames buffered between the decode thread and the UI.
 pub const QUEUE_LEN: usize = 8;
@@ -27,7 +28,10 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
-    Opened(Box<MediaInfo>),
+    Opened {
+        info: Box<MediaInfo>,
+        index: Arc<FrameIndex>,
+    },
     OpenFailed(String),
     Frame {
         generation: u64,
@@ -121,7 +125,7 @@ fn run(
             return;
         }
     };
-    if !send(Event::Opened(Box::new(source.info().clone()))) {
+    if !send(Event::Opened { info: Box::new(source.info().clone()), index: Arc::new(source.index().clone()) }) {
         return;
     }
 

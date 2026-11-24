@@ -13,11 +13,13 @@ pub mod frame;
 pub mod graph;
 pub mod node;
 pub mod time;
+pub mod timeline;
 
 pub use color::{ChromaLocation, ColorInfo, ColorRange, Matrix, Primaries, Transfer};
 pub use error::{Error, Result};
 pub use format::PixelFormat;
-pub use frame::{Frame, FrameInfo, FrameStorage, GpuHandle, HwHandle, Plane};
+pub use frame::{Frame, FrameInfo, FrameStorage, GpuHandle, HwHandle, Plane, PlaneSample, Sample, f16_to_f32};
 pub use graph::{CacheKey, Pipeline, SourceId};
 pub use node::{FormatRequirement, Node, NodeCtx, NodeKind, ParamKind, ParamSpec, ParamValue};
 pub use time::{Rational, Timestamp};
+pub use timeline::SourceTiming;

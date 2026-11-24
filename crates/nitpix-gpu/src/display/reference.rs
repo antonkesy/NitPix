@@ -1,15 +1,27 @@
 //! CPU reference for `shaders/to_display_uint.wgsl` and `shaders/to_display_float.wgsl` (rule 9).
 //! Same math, same order of operations, in f32.
 
-use nitpix_core::{Frame, PixelFormat};
+use nitpix_core::{Frame, PixelFormat, f16_to_f32};
 
 use super::DisplayConversion;
 
 /// Converts a CPU frame to tightly packed RGBA8, as the display shaders do.
 pub fn to_rgba8(frame: &Frame, conversion: &DisplayConversion) -> Vec<u8> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            out.extend(pixel(frame, conversion, x, y));
+        }
+    }
+    out
+}
+
+/// The display RGBA8 of one pixel, as the display shaders compute it (the inspector's "display
+/// RGB", R-10).
+pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) -> [u8; 4] {
     let planes = frame.cpu_planes().expect("CPU frame");
     let format = frame.format;
-    let (w, h) = (frame.width as usize, frame.height as usize);
     // Chroma subsampling, from the first chroma plane.
     let (sx, sy) = format.planes().get(1).map_or((0, 0), |c| (c.shift_x, c.shift_y));
     let msb_shift = if format == PixelFormat::P010 { 6 } else { 0 };
@@ -34,39 +46,33 @@ pub fn to_rgba8(frame: &Frame, conversion: &DisplayConversion) -> Vec<u8> {
         [r, g, b]
     };
 
-    let mut out = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let (cx, cy) = (x >> sx, y >> sy);
-            let (rgb, a) = match format {
-                PixelFormat::Rgba16F | PixelFormat::Rgba32F => {
-                    let c = float_rgba(frame, x, y);
-                    ([c[0], c[1], c[2]], c[3])
-                }
-                PixelFormat::Rgb8 | PixelFormat::Rgba8 | PixelFormat::Rgb16 | PixelFormat::Rgba16 => {
-                    let max = ((1u32 << format.bit_depth()) - 1) as f32;
-                    let c = |i| sample(0, x, y, i) as f32 / max;
-                    let a = if format.has_alpha() { c(3) } else { 1.0 };
-                    ([c(0), c(1), c(2)], a)
-                }
-                f if !f.is_yuv() => {
-                    let g = (sample(0, x, y, 0) as f32 - y_off) / y_range;
-                    ([g; 3], 1.0)
-                }
-                _ if planes.len() == 2 => {
-                    let yv = sample(0, x, y, 0) as f32;
-                    (yuv_to_rgb(yv, sample(1, cx, cy, 0) as f32, sample(1, cx, cy, 1) as f32), 1.0)
-                }
-                _ => {
-                    let yv = sample(0, x, y, 0) as f32;
-                    (yuv_to_rgb(yv, sample(1, cx, cy, 0) as f32, sample(2, cx, cy, 0) as f32), 1.0)
-                }
-            };
-            out.extend(rgb.map(unorm8));
-            out.push(unorm8(a));
+    let (cx, cy) = (x >> sx, y >> sy);
+    let (rgb, a) = match format {
+        PixelFormat::Rgba16F | PixelFormat::Rgba32F => {
+            let c = float_rgba(frame, x, y);
+            ([c[0], c[1], c[2]], c[3])
         }
-    }
-    out
+        PixelFormat::Rgb8 | PixelFormat::Rgba8 | PixelFormat::Rgb16 | PixelFormat::Rgba16 => {
+            let max = ((1u32 << format.bit_depth()) - 1) as f32;
+            let c = |i| sample(0, x, y, i) as f32 / max;
+            let a = if format.has_alpha() { c(3) } else { 1.0 };
+            ([c(0), c(1), c(2)], a)
+        }
+        f if !f.is_yuv() => {
+            let g = (sample(0, x, y, 0) as f32 - y_off) / y_range;
+            ([g; 3], 1.0)
+        }
+        _ if planes.len() == 2 => {
+            let yv = sample(0, x, y, 0) as f32;
+            (yuv_to_rgb(yv, sample(1, cx, cy, 0) as f32, sample(1, cx, cy, 1) as f32), 1.0)
+        }
+        _ => {
+            let yv = sample(0, x, y, 0) as f32;
+            (yuv_to_rgb(yv, sample(1, cx, cy, 0) as f32, sample(2, cx, cy, 0) as f32), 1.0)
+        }
+    };
+    let [r, g, b] = rgb.map(unorm8);
+    [r, g, b, unorm8(a)]
 }
 
 fn unorm8(v: f32) -> u8 {
@@ -86,37 +92,5 @@ fn float_rgba(frame: &Frame, x: usize, y: usize) -> [f32; 4] {
             let o = base + (x * 4 + i) * 4;
             f32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
         }),
-    }
-}
-
-/// IEEE 754 half to single precision.
-pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((h >> 10) & 0x1f);
-    let mant = f32::from(h & 0x3ff);
-    sign * match exp {
-        0 => mant * 2f32.powi(-24),
-        31 => {
-            if mant == 0.0 {
-                f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        e => (1.0 + mant / 1024.0) * 2f32.powi(e - 15),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn f16_decoding() {
-        assert_eq!(f16_to_f32(0x0000), 0.0);
-        assert_eq!(f16_to_f32(0x3c00), 1.0);
-        assert_eq!(f16_to_f32(0x3800), 0.5);
-        assert_eq!(f16_to_f32(0xc000), -2.0);
-        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
     }
 }

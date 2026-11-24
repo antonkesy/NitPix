@@ -8,6 +8,7 @@
 mod context;
 pub mod display;
 mod readback;
+pub mod view;
 
 pub use context::{AdapterPreference, AdapterSummary, Error, GpuContext, list_adapters, primary_backends};
 pub use readback::{clear_and_read_back, read_rgba8};

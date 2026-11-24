@@ -302,3 +302,36 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - QSV isn't tried, because D3D11VA/D3D12VA cover Intel on Windows.
   - Vulkan Video isn't used for decoding yet (zero-copy work, M3a).
   - If a hardware decoder produces a pixel format NitPix has no layout for (e.g. Y210 for 4:2:2 10-bit), the source reopens in software and logs it.
+
+## M1b
+
+### D-54 · Images are drawn with NitPix's own view shader · Default
+- **Context:** egui's image shader dithers its output (up to half a code value of noise), which breaks pixel-exact display (N-04). The area filter below 1× (D-07), the pixel grid and split clipping need a shader anyway.
+- **Decision:** Every view draws its sources through `shaders/view.wgsl` from an egui paint callback.
+  - Nearest neighbour when magnified; below 1×, the exact area-weighted average of the covered source pixels; 1-pixel grid lines from 8× of each source's own pixels; half-plane clipping for split views.
+  - Values are written unchanged to egui's non-sRGB framebuffer, and linearized only if the framebuffer is sRGB.
+  - Its CPU reference matches within 1 code value on Intel and lavapipe.
+
+### D-55 · Shared view and different sizes (R-40) · Default
+- **Decision:**
+  - Zoom and pan live in the reference slot's pixel coordinates and are shared by all views.
+  - Each source maps onto the reference by the **width** ratio of the two sizes, which keeps its pixel aspect, times a manual scale, plus a manual shift in reference pixels.
+  - "Fit" fits the reference into one view; zoom is clamped to 1/16×–64× of the reference.
+  - The grid appears per source when that source is at ≥ 8× of its own pixels, so a 4K source next to a 1080p reference shows its grid at 16× reference zoom.
+
+### D-56 · One timeline, driven by the reference · Default
+- **Decision:**
+  - Time is seconds from each source's first frame (D-14); the reference slot's frames drive stepping, the slider and the end of the timeline.
+  - The per-source frame offset converts to time with the source's nominal frame duration. A source shows its first frame before it starts and holds its last frame after it ends.
+  - Playback runs every slot's decode thread from its frame at the start time and presents each frame when the shared clock reaches its time.
+  - At an A–B loop wrap all slots restart together, which can cause a short hitch at the loop point; a gapless loop needs read-ahead across the wrap and can come later.
+
+### D-57 · Opening into slots (R-04) · Default
+- **Decision:**
+  - Dropping a file on a view opens it into that view's slot. In a split view, each side is its own drop target; an empty cell adds a new slot. With four slots, a drop replaces the active one.
+  - The path field opens into a chosen slot or a new one; the command line takes up to four files.
+  - The layout grows with the sources (1: single, 2: side by side, 3–4: grid) unless the user picked split or `--layout` was given.
+  - Keys 1–4 select the active source, which is what the single layout shows (flip, R-07).
+
+### D-58 · Scripted UI checks · Default
+- **Decision:** `--layout`, `--zoom`, `--play` and `--cycle-layouts` (switches layout, split kind and active slot every 40 frames) let the UI acceptance checks run without a pointer. With `--exit-after-frames`, each slot logs its decoder and the frames presented.
