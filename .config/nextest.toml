@@ -1,0 +1,8 @@
+# Profile used by `cargo xtask win-test` on the Windows machine.
+[profile.win-test]
+fail-fast = false
+
+[profile.win-test.junit]
+path = "junit.xml"
+# Keep the adapter list printed by nitpix-gpu's tests in the report (D-31).
+store-success-output = true

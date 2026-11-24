@@ -1,2 +1,26 @@
 # NitPix
-# NitPix
+
+Compare up to four images or videos at pixel level, with objective quality metrics. Linux and Windows.
+
+**Status:** early development. M0 (skeleton) is done; nothing usable yet. The first release, v0.1, follows M4. See [docs/spec.md](docs/spec.md) for the plan, [docs/decisions.md](docs/decisions.md) for the choices made along the way and [docs/milestones/](docs/milestones/) for progress.
+
+## Build
+
+Needs Rust stable and a Vulkan (Linux) or DX12 (Windows) GPU driver.
+
+```sh
+cargo run -p nitpix-app --release
+cargo test --workspace
+```
+
+### Nix
+
+`nix develop` gives a shell with the pinned toolchain, cargo-xwin, cargo-nextest, cargo-deny and lavapipe. On non-NixOS hosts, binaries built in that shell can't load the host's GPU drivers, so GPU code runs on lavapipe there. Run the app from a plain setup to use the real GPU.
+
+### Testing on Windows from Linux
+
+`cargo xtask win-test` cross-compiles the tests with cargo-xwin, runs them on a Windows machine over SSH (it needs an OpenSSH server and `cargo-nextest`, but no Rust) and copies the JUnit results back. `cargo xtask win-deploy` builds and unpacks a release there. Configure the machine in `.cargo/xtask.toml`; `.cargo/xtask.toml.example` shows the format.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

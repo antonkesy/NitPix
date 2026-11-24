@@ -1,0 +1,36 @@
+# cargo deny check: licenses, advisories, bans, sources.
+
+[graph]
+all-features = false
+
+[licenses]
+# Allowed licenses (spec "License", D-18). Add to this list only with a decision in docs/decisions.md.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSD-2-Clause-Patent",
+    # egui's bundled default fonts
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+confidence-threshold = 0.9
+# The list mirrors the spec, so some entries are unused until their dependency arrives.
+unused-allowed-license = "allow"
+
+[advisories]
+ignore = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,13 @@
+# Copy to .cargo/xtask.toml (not committed) and fill in your Windows test machine.
+# The machine needs an OpenSSH server and cargo-nextest; no Rust toolchain.
+
+[windows]
+# Host name or ~/.ssh/config alias.
+host = "winbox"
+# SSH user; remove to use the default from ~/.ssh/config.
+user = "nitpix"
+# Directories relative to the remote user's home.
+test_dir = "nitpix-test"
+deploy_dir = "nitpix"
+# cargo-nextest executable on the remote machine (full path if it isn't on PATH).
+nextest = "cargo-nextest"

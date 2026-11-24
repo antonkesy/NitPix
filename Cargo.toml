@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/antonkesy/NitPix"
+authors = ["Anton Kesy"]
+publish = false
+
+[workspace.dependencies]
+nitpix-core = { path = "crates/nitpix-core" }
+nitpix-nodes = { path = "crates/nitpix-nodes" }
+
+anyhow = "1.0.105"
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.2.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wgpu = "30.0.2"
+
+[workspace.lints.rust]
+# Only nitpix-ffi, nitpix-gpu::interop and nitpix-media::ffmpeg may opt in (D-15).
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+debug = "line-tables-only"

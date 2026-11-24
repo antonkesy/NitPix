@@ -196,3 +196,42 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - **M1a:** decode, index, seek, single-source playback, info panels (R-02, R-03, R-11, R-13, R-36, R-37).
   - **M1b:** slots, layouts, sync, inspector (R-04 to R-12, R-40).
   - v0.1 still ships after M4, so the split doesn't affect versioning.
+
+## M0
+
+### D-35 · `tracing-subscriber` for log output · Accepted
+- **Context:** `tracing` needs a subscriber to print anything, and the stack didn't list one.
+- **Decision:** Use `tracing-subscriber` (with `env-filter`, so `RUST_LOG` works) in `nitpix-app` and future binaries only. Libraries emit through `tracing` and never install a subscriber.
+
+### D-36 · The pipeline owns parameter values · Default
+- **Context:** The Node trait sets parameters but has no getter, yet cache keys (hash of every parameter up to a node) and sessions (R-23) need the current values.
+- **Decision:** `Pipeline` validates each value against the node's `ParamSpec`, passes it to `Node::set_param`, and stores it only if the node accepts it. The stored values are hashed into the cache key and will be what sessions save. Nodes don't expose a getter.
+
+### D-37 · `NodeCtx` carries services as `dyn Any` · Default
+- **Context:** GPU nodes need the wgpu device, but `nitpix-core` has no GPU types (D-05).
+- **Decision:** `NodeCtx` holds an optional `&(dyn Any + Send + Sync)`. `nitpix-gpu` will pass its context there, and GPU nodes downcast it with `ctx.services::<T>()`.
+
+### D-38 · CPU plane layout · Default
+- **Context:** `FrameStorage::Cpu` needs one fixed memory layout per pixel format.
+- **Decision:** Match FFmpeg's little-endian formats, so decoded planes need no repacking:
+  - samples wider than 8 bits are little-endian `u16`;
+  - planar 10/12-bit YUV and gray are LSB-aligned (`yuv420p10le`);
+  - `P010` is MSB-aligned;
+  - subsampled plane sizes round up for odd frame sizes.
+- A frame's buffer may omit the padding after its last row. `Frame::new` checks plane count, strides and buffer lengths.
+
+### D-39 · Software adapter in tests · Default
+- **Decision:** GPU tests ask for the software adapter (lavapipe / WARP).
+  - `NITPIX_REQUIRE_SOFTWARE_ADAPTER=1` (set in CI) makes a missing software adapter a failure.
+  - Without it, tests fall back to the default adapter so they still run on machines without lavapipe.
+  - `NITPIX_EXPECT_HW_ADAPTER=1` (set by `win-test`) asserts that a hardware adapter is visible (D-31).
+
+### D-40 · Nix devShell on non-NixOS hosts · Default
+- **Context:** Binaries built in the devShell use Nix's glibc and Vulkan loader, which can't load the host's GPU drivers (checked on Arch: no adapters found).
+- **Decision:** The devShell always adds Nix's lavapipe, so GPU tests run (on the same software adapter as CI). On non-NixOS hosts it prints a note: to run the app on the real GPU, use the plain distro setup or nixGL. The devShell pins the latest stable Rust; `rust-toolchain.toml` asks rustup for `stable` with clippy and rustfmt.
+
+### D-41 · Formatting · Default
+- **Decision:** `rustfmt.toml` sets `max_width = 120` with `use_small_heuristics = "Max"`. CI runs `cargo fmt --check` on Linux.
+
+### D-42 · Scripted window check · Default
+- **Decision:** `nitpix --exit-after-frames <n>` draws `n` frames, closes the window and exits with status 0. The [HW] window checks use it, so "the window opens" has a pass/fail result.

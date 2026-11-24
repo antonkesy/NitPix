@@ -1,0 +1,13 @@
+//! wgpu device setup, texture upload, WGSL kernels and hardware frame interop.
+//!
+//! Shaders live in `shaders/`, each with a CPU reference implementation used in tests (rule 9).
+//! Only the `interop` module (from M3a) may use `unsafe` (D-15).
+
+#![deny(unsafe_code)]
+
+mod context;
+mod readback;
+
+pub use context::{AdapterPreference, AdapterSummary, Error, GpuContext, list_adapters, primary_backends};
+pub use readback::clear_and_read_back;
+pub use wgpu;

@@ -1,6 +1,6 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-34)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-42)
 
 ## Overview
 
@@ -74,7 +74,7 @@ Rust stable (2024 edition), one cargo workspace. Versions are pinned in `Cargo.l
 | FFmpeg upscaling (M7) | libavfilter via rsmpeg | scale/zscale, libplacebo, scale_vaapi, vpp_qsv, dnn_processing (OpenVINO), Intel SR (disabled for now) |
 | Plotting | egui_plot | Per-frame metric graphs |
 | Serialization | serde + serde_json | Session files and metric export; JSON only, no RON (D-28) |
-| Errors / logs | thiserror, anyhow (bin only), tracing | |
+| Errors / logs | thiserror, anyhow (bin only), tracing, tracing-subscriber (bin only, D-35) | |
 | Concurrency | crossbeam-channel, rayon | No async runtime needed |
 | CI | GitHub Actions: windows-latest, ubuntu-22.04 / ubuntu-latest | Pinned FFmpeg build fetched and bundled per platform |
 | ONNX models (M7) | ort (ONNX Runtime), `load-dynamic` | User-supplied `.onnx` only, no models shipped. Releases bundle the ONNX Runtime CPU build. OpenVINO, CUDA/TensorRT and DirectML backends come from an ONNX Runtime the user supplies (`ORT_DYLIB_PATH`); NitPix never ships them (D-18) |
