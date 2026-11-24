@@ -1,0 +1,198 @@
+# Decisions
+
+Each entry records a choice made where [spec.md](spec.md) was ambiguous, contradictory or incomplete (working rule 8). IDs are stable; later entries may supersede earlier ones but never reuse their number.
+
+**Status:**
+- **Accepted:** came out of the Nov 24, 2026 spec review and was applied by the maintainer.
+- **Default:** the simplest reading, chosen while applying the review. Change it here if you disagree.
+
+## Toolchain and dependencies
+
+### D-01 · Pin FFmpeg 8.x, one build everywhere · Accepted
+- **Context:** The spec named FFmpeg 7.x. rsmpeg's latest release (`0.18.0+ffmpeg.8.0`) targets 8.0, and the dev machine's distro ships 9.0.2. rsmpeg binds one FFmpeg major at build time, and each major has its own library names and ABI.
+- **Decision:** Use FFmpeg 8.x through rsmpeg's `ffmpeg8` feature. Use one pinned BtbN LGPL shared build (Linux and Windows) for CI, releases and `win-test`. `cargo xtask fetch-ffmpeg` puts the same build in `.ffmpeg/` for development, so a distro FFmpeg of another major (like Arch's 9.x) doesn't block a plain setup.
+- **Verify in M1:** the pinned build includes libvmaf, libplacebo, zimg, libvpl, SVT-AV1, VAAPI, nvcodec headers and AMF.
+
+### D-02 · How "bring your own FFmpeg" works · Accepted
+- **Context:** FFmpeg is linked when the binary loads, so a setting read later can't change which libraries are used.
+- **Decision:**
+  - A user-supplied FFmpeg must be the same major version as the build.
+  - **Linux:** bundled libs live in `lib/` (runpath `$ORIGIN/lib`). If `NITPIX_FFMPEG_DIR` or the settings-file equivalent is set, NitPix re-executes itself once with `LD_LIBRARY_PATH` set to that directory.
+  - **Windows:** FFmpeg DLLs are delay-loaded and kept in an `ffmpeg\` subfolder, never next to the exe. `SetDllDirectoryW` selects the override directory or the bundled one before the first FFmpeg call.
+  - **Both:** at startup NitPix logs the loaded version, configuration and library path, refuses a major mismatch with a clear error, and warns when an override was set but the bundled libs were loaded anyway (e.g. different library names).
+- **Risk:** delay-load supports only function imports. Check in M1 that rsmpeg pulls in no FFmpeg data symbols.
+
+### D-15 · Where `unsafe` is allowed · Accepted
+- **Context:** HW frame mapping, `AVD3D12VADeviceContext` setup, AVFrame lifetimes and plane access go through raw `rsmpeg::ffi` calls. Those live in `nitpix-media`, which the old rule didn't cover. `nitpix-ffi` is the plugin ABI crate, not a home for FFmpeg code.
+- **Decision:** `unsafe` is allowed in `nitpix-ffi`, `nitpix-gpu::interop` and `nitpix-media::ffmpeg`. Each exposes a safe API. All other crates use `#![forbid(unsafe_code)]`.
+
+### D-16 · VMAF through FFmpeg's `libvmaf` filter · Accepted
+- **Context:** The spec planned a separate libvmaf FFI binding in `nitpix-metrics`. The pinned FFmpeg build already contains libvmaf, and M7 builds libavfilter graph support anyway.
+- **Decision:** Run VMAF (and the `float_ms_ssim` reference in tests) through libavfilter, using `nitpix-media`'s filter wrapper. There's no libvmaf FFI. If the loaded FFmpeg lacks `libvmaf`, the metric is hidden with a log line (same mechanism as M7).
+
+### D-17 · Pre-approved dependencies · Accepted
+- **Context:** The architecture already relies on crates the stack table didn't list, so rule 7 would have stopped work for an approval each time.
+- **Decision:** Pre-approved: `ash`, `windows`, `bytemuck`, `criterion` (dev), `toml` (xtask), `libloading` (M9), and the tools `cargo-deny` and `cargo-about`. Anything else still needs asking.
+
+### D-18 · ONNX Runtime packaging and the license allowlist · Accepted
+- **Context:**
+  - ort's CUDA and TensorRT backends rely on NVIDIA libraries under proprietary licenses, and the DirectML redistributable is under a Microsoft license.
+  - ort's default build downloads ONNX Runtime binaries during the build, which the Nix sandbox blocks.
+  - egui's bundled fonts are `OFL-1.1 AND Ubuntu-font-1.0`, and "Unicode" in the spec really means `Unicode-3.0`.
+- **Decision:**
+  - Use ort with `load-dynamic`. Releases bundle only the ONNX Runtime CPU build (MIT). Other backends load from an ONNX Runtime the user supplies (`ORT_DYLIB_PATH`).
+  - The `cargo deny` allowlist adds `OFL-1.1`, `Ubuntu-font-1.0` and `Unicode-3.0`, and spells out `BSD-2-Clause` and `BSD-3-Clause`.
+
+### D-26 · Raw YUV and Y4M through FFmpeg · Default
+- **Context:** The spec planned an own raw YUV reader. FFmpeg's `rawvideo` demuxer takes `video_size`, `pixel_format` and `framerate` as options, and `yuv4mpegpipe` reads Y4M.
+- **Decision:** Use those demuxers, with no own reader. This means less code, every FFmpeg pixel format supported, and one decode path for everything.
+
+### D-28 · JSON only for sessions and export · Default
+- **Context:** The stack listed both serde_json and ron.
+- **Decision:** Use serde_json for sessions and metric export. RON is dropped, one crate fewer.
+
+### D-29 · Linux glibc baseline · Default
+- **Context:** A binary built on `ubuntu-latest` needs that runner's glibc version or newer.
+- **Decision:** Build Linux releases on the oldest supported Ubuntu runner (currently ubuntu-22.04, glibc 2.35) and state the baseline in the release notes.
+
+## Frame model and graph
+
+### D-03 · Native format through the graph; explicit convert nodes · Accepted
+- **Context:**
+  - The spec made linear-light Rgba16Float in BT.2020 the working format and had metrics read graph outputs.
+  - FFmpeg's psnr, ssim and libvmaf measure the coded YUV integer values. Converting 10/12-bit YUV (especially PQ) to f16 linear and back is not lossless.
+  - So the N-05 tolerances couldn't be met, and a pass-through node would have changed pixels.
+- **Decision:**
+  - Frames keep their native format through the graph.
+  - Nodes declare an input requirement. When it differs from what they receive, the graph inserts an explicit `convert` node, which is visible in the pipeline list and in R-39 info.
+  - Metrics read the native format.
+
+### D-04 · Which representation each metric uses · Default
+- **Decision:**
+  - PSNR-Y, SSIM, MS-SSIM and VMAF run on the YUV planes at native bit depth.
+  - PSNR-RGB and FLIP run on RGB, after an explicit YUV→RGB step for YUV sources.
+  - For HDR, PSNR and SSIM run on code values, as FFmpeg does. FLIP uses LDR-FLIP for SDR transfers and HDR-FLIP for PQ and HLG.
+- **Why:** this matches what the reference tools in N-05 measure.
+
+### D-05 · Opaque GPU and HW storage in `nitpix-core` · Default
+- **Context:** `nitpix-core` is meant to have no GPU and no FFmpeg dependency, yet `Frame` holds `Gpu(texture)` and `HwSurface(handle)`.
+- **Decision:** `GpuHandle` and `HwHandle` wrap `Arc<dyn Any + Send + Sync>`. `nitpix-gpu` and `nitpix-media` downcast them to their own types, so core stays free of wgpu and FFmpeg.
+- **Why this over making core depend on wgpu:** core can be tested on its own, and the M9 plugin ABI doesn't inherit wgpu types.
+
+### D-06 · Sequential nodes, plus Node trait changes · Accepted (semantics: Default)
+- **Context:** `process(&Frame) -> Frame` gives one output per input, immediately. Encoders hold frames back (B-frames, lookahead), and each encoded frame depends on all earlier ones. Some FFmpeg filters and video models also keep state across frames.
+- **Decision:**
+  - Add `NodeKind::{Stateless, Sequential}`. Sequential nodes use `send(Option<&Frame>)`, `receive()` and `reset()`.
+  - Sequential nodes run front to back over the active range (loop A–B, else the whole clip) on a worker, starting at the range start. Seeking doesn't restart them, and finished frames are cached.
+  - A frame not produced yet shows the newest finished frame with the "processing" badge. Its metrics are pending, never computed from unprocessed input.
+  - A parameter change resets the node and restarts it from the range start.
+  - Other trait changes:
+    - `set_param` returns `Result`, so R-30 can validate a filtergraph;
+    - `output_info` returns `Result`;
+    - `id()` returns `&str`, not `&'static str` (plugins can be unloaded);
+    - nodes declare `input_requirement()` (D-03).
+
+### D-19 · Background frame index per source · Accepted
+- **Context:** Several requirements need to know every packet in the file up front: exact frame stepping, VFR handling, the R-36 frame count (mkv often has no `nb_frames`) and R-37 packet size and keyframe flag.
+- **Decision:** One full demux pass per source on a background thread records PTS, DTS, keyframe flag and packet size. Picture type comes from decoded frames.
+
+### D-20 · Backward frame cache · Default
+- **Context:** Stepping back in a long-GOP HEVC clip means decoding from the previous keyframe every time. The 8-frame forward queue doesn't help.
+- **Decision:** Keep a per-source cache of recently decoded frames, bounded by a memory budget (default: one GOP), separate from the forward queue.
+
+### D-21 · Texture upload off the UI thread · Accepted
+- **Context:** With the copy path, 4× 4K 10-bit at 30 fps uploads about 3 GB/s. That breaks the 2 ms rule if done on the UI thread.
+- **Decision:** Upload from a worker using wgpu's `Queue`, which can be used from any thread. The UI thread only draws.
+
+## View and display
+
+### D-07 · R-40 reading, and the filter below 1× · Accepted (R-40) / Default (filter)
+- **Context:** "Never resampled for display" contradicted a split slider between a 1080p and a 4K clip. That only works if both show the same field of view, which means one gets scaled.
+- **Decision:**
+  - **R-40:** sources are never pre-scaled to a common size. Each view samples its own source's pixel grid directly in one pass, with the size ratio built into the sampling transform, so every view shows the same field of view. The per-source scale override can show a source at its own 1:1.
+  - **R-08:** below 1× zoom, use an area filter (exact average of the source pixels each display pixel covers), with no mipmap blending.
+
+### D-27 · No HDR display output for now · Default
+- **Decision:** HDR sources are always tone-mapped to an SDR display (R-15). HDR swapchain output is a non-goal for now. Revisit when egui/wgpu HDR surfaces are usable on both platforms.
+
+### D-33 · R-14 channel names · Default
+- **Context:** "Y" and "luma-only" looked like duplicates.
+- **Decision:** Y, U and V are the source's own planes. "Computed luma" is luma calculated from display RGB, so it also works for RGB sources.
+
+### D-34 · Display RGB before M3 · Default
+- **Context:** R-10 (M1b) shows display RGB, but color tags and overrides only arrive in M3.
+- **Decision:** In M1 and M2, display RGB uses the file's tags when present, else BT.709 limited range. The inspector shows which was used. This conversion is an explicit, named step (rule 6).
+
+### D-14 · Frame pairing when frame rates differ · Default
+- **Context:** R-12 says sources are aligned by timestamp, but not which frames the metrics compare when frame rates differ.
+- **Decision:** At time *t*, each source shows its frame with the largest PTS ≤ *t* after offset. Metrics compare the frames shown at each reference frame's time.
+
+## Hardware interop
+
+### D-08 · NVIDIA on Linux: NitPix creates the VkDevice · Accepted
+- **Context:** FFmpeg's Vulkan decoder needs device extensions, features and a video-decode queue family that wgpu doesn't enable by default. FFmpeg also submits work to the same queues.
+- **Decision:**
+  - NitPix creates the device through ash with those extensions, features and the decode queue family, then hands it to wgpu via `Adapter::create_device_from_hal`.
+  - The same device goes to FFmpeg as an `AVVulkanDeviceContext`. Shared queues are synchronized through FFmpeg's `lock_queue` / `unlock_queue` callbacks.
+- **Prototype first in M3a.**
+
+### D-09 · Two-plane formats (NV12 / P010) · Default
+- **Decision:** If wgpu supports NV12 / P010 textures on the backend, use them. Otherwise import each plane as its own R8/RG8 (R16/RG16) image. Check wgpu 30's P010 support on Vulkan and DX12 at the start of M3a.
+
+### D-10 · DRM modifiers · Default
+- **Context:** Intel drivers may hand out compressed surfaces whose modifier adds an extra aux plane.
+- **Decision:** Request modifiers without an aux/CCS plane. If only compressed ones are offered, use the copy path and log it.
+
+### D-11 · Vulkan Video on Intel and AMD: spike in M3a · Default
+- **Context:** Mesa's Intel and AMD drivers (ANV, RADV) also support Vulkan Video. One Vulkan path for all vendors would replace VAAPI + DMA-BUF.
+- **Decision:** M3a starts with a short spike comparing the two paths on Intel. Record the result here as a new entry. VAAPI stays the plan unless the spike shows Vulkan Video is good enough.
+
+### D-13 · Waiting on FFmpeg's D3D12 fence · Accepted
+- **Context:** wgpu has no public API to wait on an external fence.
+- **Decision:** Call `ID3D12CommandQueue::Wait` on FFmpeg's decode fence through `as_hal`, before the wgpu submit that reads the frame.
+
+## Metrics
+
+### D-22 · SSIM variant · Accepted
+- **Decision:** Implement FFmpeg's SSIM: x264-style 8×8 blocks with a 4-pixel step, not the 11×11 Gaussian window. That is what N-05 compares against.
+
+### D-23 · References for MS-SSIM and FLIP · Accepted
+- **Context:** FFmpeg has no MS-SSIM or FLIP filter to compare against.
+- **Decision:**
+  - MS-SSIM: compare with libvmaf's `float_ms_ssim`, tolerance ±0.001.
+  - FLIP: compare with NVIDIA's reference implementation (BSD-3-Clause, tests only), tolerance ±0.001 on the mean. Both are added to N-05.
+
+### D-24 · Average PSNR · Accepted
+- **Decision:** Average PSNR over frames comes from the mean MSE, as FFmpeg's psnr filter computes it. Min and max are per frame.
+
+### D-25 · PSNR of identical frames · Default
+- **Decision:** MSE 0 gives +∞. The UI shows "∞", CSV writes `inf`, JSON writes the string `"inf"`, since JSON has no infinity.
+
+## Testing and process
+
+### D-12 · [CI] / [HW] criteria and sign-off · Accepted
+- **Context:** Some acceptance criteria need real hardware or the Windows machine. Under the strict "every criterion passes" rule, an agent could never finish M1.
+- **Decision:**
+  - Criteria are tagged [CI] or [HW].
+  - When every [CI] criterion passes, the agent writes a [HW] checklist with exact commands into `docs/milestones/Mn.md` and stops.
+  - The next milestone starts after the maintainer signs those items off in that file.
+
+### D-30 · N-04 tolerance · Accepted
+- **Context:** Vulkan and DX12 drivers, including lavapipe and WARP, don't promise identical results for `pow`/`exp` in the PQ and tone-mapping math.
+- **Decision:**
+  - Bit-identical for nearest-neighbour and integer-only paths.
+  - ≤ 1 LSB of the 8-bit display output for paths with transfer-function or tone-mapping math.
+  - Golden tests compare the image texture, not the egui frame.
+
+### D-31 · GPU visibility in the `win-test` SSH session · Accepted
+- **Context:** OpenSSH on Windows runs commands in a non-interactive service session, where a hardware D3D12 adapter may not be visible.
+- **Decision:** In M0, `win-test` logs the D3D12 adapters it can see.
+  - Hardware adapter visible: SSH runs stay the plan.
+  - Only WARP visible: record it here, and run [HW] Windows tests through a scheduled task in the logged-in session instead.
+
+### D-32 · Split M1 into M1a and M1b · Accepted
+- **Context:** M1 bundled 14 requirements.
+- **Decision:**
+  - **M1a:** decode, index, seek, single-source playback, info panels (R-02, R-03, R-11, R-13, R-36, R-37).
+  - **M1b:** slots, layouts, sync, inspector (R-04 to R-12, R-40).
+  - v0.1 still ships after M4, so the split doesn't affect versioning.
