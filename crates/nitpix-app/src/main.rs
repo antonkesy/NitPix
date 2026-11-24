@@ -5,6 +5,7 @@
 mod app;
 mod info_panel;
 mod inspector;
+mod metrics;
 mod raw_dialog;
 mod session;
 mod slot;

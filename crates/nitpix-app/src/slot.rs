@@ -69,6 +69,10 @@ impl ColorOverride {
 
 pub struct Slot {
     pub path: PathBuf,
+    /// How the file was opened, so the metrics job can open it again.
+    pub options: OpenOptions,
+    /// Unique per opened file: tells the metrics job when a slot was reopened.
+    pub id: u64,
     pub info: Option<MediaInfo>,
     pub timing: Option<SourceTiming>,
     pub error: Option<String>,
@@ -101,9 +105,12 @@ impl Slot {
             converter.convert(&frame.frame, &color).map(GpuHandle::new)
         });
         let repaint = ctx.clone();
-        let worker = SourceWorker::spawn(path.clone(), options, Some(hook), move || repaint.request_repaint());
+        let worker = SourceWorker::spawn(path.clone(), options.clone(), Some(hook), move || repaint.request_repaint());
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             path,
+            options,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             info: None,
             timing: None,
             error: None,

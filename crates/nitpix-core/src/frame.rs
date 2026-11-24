@@ -141,6 +141,41 @@ impl Frame {
         }
     }
 
+    /// The CPU frame's `w × h` region at `(x, y)`, as a new frame (R-21). The region must lie on
+    /// the chroma subsampling grid (e.g. even for 4:2:0) unless it reaches the frame's right or
+    /// bottom edge, so every chroma sample in it belongs to the same pixels as before.
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Result<Frame> {
+        let planes = self.cpu_planes().ok_or_else(|| Error::InvalidFrame("cropping needs CPU planes".into()))?;
+        if w == 0 || h == 0 || x + w > self.width || y + h > self.height {
+            return Err(Error::InvalidFrame(format!(
+                "region {w}×{h} at {x},{y} outside {}×{}",
+                self.width, self.height
+            )));
+        }
+        let mut out = Vec::with_capacity(planes.len());
+        for (i, layout) in self.format.planes().iter().enumerate() {
+            let (sx, sy) = (1u32 << layout.shift_x, 1u32 << layout.shift_y);
+            let aligned = |start: u32, len: u32, full: u32, step: u32| {
+                start.is_multiple_of(step) && (len.is_multiple_of(step) || start + len == full)
+            };
+            if !aligned(x, w, self.width, sx) || !aligned(y, h, self.height, sy) {
+                return Err(Error::InvalidFrame(format!(
+                    "region {w}×{h} at {x},{y} is not on the {sx}×{sy} chroma grid"
+                )));
+            }
+            let bytes = usize::from(layout.components) * self.format.sample_bytes();
+            let (px, py) = ((x / sx) as usize, (y / sy) as usize);
+            let (pw, ph) = (w.div_ceil(sx) as usize, h.div_ceil(sy) as usize);
+            let mut data = Vec::with_capacity(pw * ph * bytes);
+            for row in py..py + ph {
+                let src = planes[i].row(row).expect("validated plane");
+                data.extend_from_slice(&src[px * bytes..(px + pw) * bytes]);
+            }
+            out.push(Plane::new(data, pw * bytes));
+        }
+        Frame::new(self.pts, FrameInfo { width: w, height: h, ..self.info() }, FrameStorage::Cpu(out))
+    }
+
     /// The stored samples behind pixel (x, y), one entry per plane, at native bit depth (R-10).
     /// Subsampled planes report the co-sited chroma sample `(x >> shift_x, y >> shift_y)` they
     /// use. `None` outside the frame or for frames without CPU planes.
@@ -255,6 +290,20 @@ mod tests {
                 Plane::new(vec![0u8; stride * rows as usize], stride)
             })
             .collect()
+    }
+
+    #[test]
+    fn r_21_crop_keeps_samples_and_chroma_alignment() {
+        let i = info(PixelFormat::Yuv420P8, 4, 4);
+        let y: Vec<u8> = (0..16).collect();
+        let (u, v) = (vec![100, 101, 102, 103], vec![200, 201, 202, 203]);
+        let f = Frame::new(pts0(), i, FrameStorage::Cpu(vec![Plane::new(y, 4), Plane::new(u, 2), Plane::new(v, 2)]))
+            .unwrap();
+        let c = f.crop(2, 2, 2, 2).unwrap();
+        let p = c.cpu_planes().unwrap();
+        assert_eq!((p[0].data(), p[1].data(), p[2].data()), (&[10u8, 11, 14, 15][..], &[103u8][..], &[203u8][..]));
+        assert!(f.crop(1, 0, 2, 2).is_err(), "odd x splits a chroma sample");
+        assert!(f.crop(2, 0, 3, 2).is_err(), "outside the frame");
     }
 
     #[test]

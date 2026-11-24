@@ -21,6 +21,7 @@ nitpix-metrics = { path = "crates/nitpix-metrics" }
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui_plot = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "tiff", "exr"] }
 rsmpeg = { version = "0.18.0", default-features = false, features = ["ffmpeg8"] }
 serde = { version = "1.0.229", features = ["derive"] }

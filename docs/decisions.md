@@ -442,3 +442,15 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 - **Inputs:** every metric reads a frame's color components at native bit depth. NV12/P010 compare with planar 4:2:0 of the same depth, and alpha is ignored. Metrics refuse float formats and different sample layouts, with the reason shown (R-41).
 - **MS-SSIM** runs on luma only, as libvmaf does, so it isn't available for RGB sources; PSNR and SSIM handle RGB per component as FFmpeg does.
 - **Precision:** the CPU references follow FFmpeg and libvmaf (integer sums for SSIM; libvmaf's float/double mix for MS-SSIM). They match to about 1e-6, 1000× inside N-05.
+
+### D-74 · Region of interest on even pixels · Default
+- **Decision:** the metrics region (R-21) is in reference pixels, snapped to even coordinates and sizes, except where it reaches the frame's right or bottom edge. Every chroma sample of 4:2:0 and 4:2:2 sources then belongs entirely inside or outside the region. `Frame::crop` refuses regions off the chroma grid.
+
+### D-75 · How metrics are computed in the app · Default
+- **Decision:**
+  - A background job opens every source again, on the copy path (metrics need CPU samples, and zero-copy frames have none). For each reference frame it takes the frame every other source shows at the same timeline time (D-14), so offsets and frame rates are honoured.
+  - PSNR, SSIM and MS-SSIM run on the GPU kernels; the CPU versions are the test references.
+  - VMAF is opt-in, because it runs on the CPU and is slow. Its per-frame scores arrive when the clip is done, since the libvmaf filter only writes them at the end.
+  - Changing the reference, a source, an offset, the region or the VMAF switch restarts the job. Results stream into the panel and the graph as they come.
+  - **PSNR shown:** the first component (Y, or R for RGB) and the sample-weighted average over all components, as FFmpeg's `psnr_y` / `psnr_avg`.
+  - **Pending:** PSNR-RGB of YUV sources and FLIP need an explicit YUV→RGB step; they come with FLIP.

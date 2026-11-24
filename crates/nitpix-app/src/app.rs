@@ -1,15 +1,18 @@
 //! The NitPix window: up to four sources compared in sync (M1b).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use nitpix_core::{ColorRange, Matrix, Primaries, Transfer};
+use nitpix_gpu::metrics::MetricKernels;
 use nitpix_gpu::view::{Channel, ViewRenderer};
 use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
 use crate::info_panel;
 use crate::inspector::{self, InspectorState};
+use crate::metrics::{self, Metrics};
 use crate::raw_dialog::{self, DialogResult, RawDialog};
 use crate::session::{Layout, MAX_SLOTS, Session, SplitKind};
 use crate::slot::{ColorOverride, Gpu};
@@ -55,6 +58,8 @@ pub struct NitPixApp {
     frames: u64,
     settings: Settings,
     started: Instant,
+    metrics: Metrics,
+    graph_kind: metrics::Kind,
 }
 
 impl NitPixApp {
@@ -85,7 +90,10 @@ impl NitPixApp {
         }
         session.view.zoom = settings.zoom;
         session.pin = settings.pin;
+        let kernels = gpu.as_ref().map(|g| Arc::new(MetricKernels::new(&g.device, &g.queue)));
         Self {
+            metrics: Metrics::new(kernels),
+            graph_kind: metrics::Kind::PsnrY,
             gpu,
             adapter,
             ffmpeg,
@@ -234,6 +242,9 @@ impl NitPixApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::CollapsingHeader::new("Sources").default_open(true).show(ui, |ui| self.slots_ui(ui));
                 egui::CollapsingHeader::new("Display").default_open(true).show(ui, |ui| self.display_ui(ui));
+                egui::CollapsingHeader::new("Metrics")
+                    .default_open(true)
+                    .show(ui, |ui| metrics::panel_ui(ui, &mut self.metrics, &self.session));
                 egui::CollapsingHeader::new("Inspector")
                     .default_open(true)
                     .show(ui, |ui| inspector::show(ui, &mut self.session, self.hover, &mut self.inspector));
@@ -458,9 +469,16 @@ impl eframe::App for NitPixApp {
             ctx.request_repaint_after(Duration::from_secs_f64(wait));
         }
 
+        self.metrics.update(&self.session, &ctx);
+
         self.top_bar(ui);
         self.side_panel(ui);
         self.transport(ui);
+        if self.metrics.enabled && self.session.slots.len() >= 2 {
+            egui::Panel::bottom("metric graph").resizable(true).default_size(170.0).show(ui, |ui| {
+                metrics::graph_ui(ui, &self.metrics, &mut self.session, &mut self.graph_kind);
+            });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let output = views::show(ui, &mut self.session, &mut self.views);
             self.hover = output.hover;
@@ -492,6 +510,7 @@ impl eframe::App for NitPixApp {
                     slot.log_stats(i, seconds);
                 }
                 tracing::info!(bytes = nitpix_media::downloaded_bytes(), "downloaded from hardware frames");
+                metrics::log_summary(&self.metrics, &self.session);
                 tracing::info!(frames = self.frames, "closing after requested frame count");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
