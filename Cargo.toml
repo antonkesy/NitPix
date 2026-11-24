@@ -16,6 +16,7 @@ publish = false
 nitpix-core = { path = "crates/nitpix-core" }
 nitpix-gpu = { path = "crates/nitpix-gpu" }
 nitpix-media = { path = "crates/nitpix-media" }
+nitpix-metrics = { path = "crates/nitpix-metrics" }
 
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"

@@ -10,6 +10,7 @@ pub mod display;
 pub mod inspect;
 #[allow(unsafe_code)]
 pub mod interop;
+pub mod metrics;
 mod readback;
 pub mod view;
 

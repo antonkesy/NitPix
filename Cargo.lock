@@ -1511,6 +1511,7 @@ name = "nitpix-gpu"
 version = "0.0.0"
 dependencies = [
  "nitpix-core",
+ "nitpix-metrics",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
@@ -1524,6 +1525,7 @@ dependencies = [
  "image",
  "nitpix-core",
  "nitpix-gpu",
+ "nitpix-metrics",
  "rsmpeg",
  "serde_json",
  "thiserror 2.0.21",

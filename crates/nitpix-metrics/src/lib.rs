@@ -36,7 +36,7 @@ pub enum MetricError {
 }
 
 /// Checks that two component lists can be compared: same count, sizes and bit depths.
-fn check_pair(reference: &[Component], distorted: &[Component]) -> Result<(), MetricError> {
+pub fn check_pair(reference: &[Component], distorted: &[Component]) -> Result<(), MetricError> {
     let (r, d) = (&reference[0], &distorted[0]);
     if (r.width, r.height) != (d.width, d.height) {
         return Err(MetricError::Size(r.width, r.height, d.width, d.height));
@@ -51,7 +51,8 @@ fn check_pair(reference: &[Component], distorted: &[Component]) -> Result<(), Me
 
 /// The share of all samples that each component holds; FFmpeg weights its "average" and "All"
 /// values this way.
-fn weights(components: &[Component]) -> Vec<f64> {
-    let total: f64 = components.iter().map(|c| c.len() as f64).sum();
-    components.iter().map(|c| c.len() as f64 / total).collect()
+pub fn weights(components: &[Component]) -> Vec<f64> {
+    let size = |c: &Component| f64::from(c.width) * f64::from(c.height);
+    let total: f64 = components.iter().map(size).sum();
+    components.iter().map(|c| size(c) / total).collect()
 }

@@ -7,7 +7,7 @@
 
 use crate::{Component, MetricError, check_pair};
 
-const SCALES: usize = 5;
+pub const SCALES: usize = 5;
 const ALPHAS: [f32; SCALES] = [0.0, 0.0, 0.0, 0.0, 0.1333];
 const BETAS: [f32; SCALES] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
 const GAMMAS: [f32; SCALES] = BETAS;
@@ -41,12 +41,7 @@ struct Image {
 impl Image {
     /// Luma in libvmaf's float range: high bit depths are divided down to 8-bit scale.
     fn from_component(c: &Component) -> Self {
-        let scale = match c.max {
-            1023 => 4.0,
-            4095 => 16.0,
-            65535 => 256.0,
-            _ => 1.0,
-        };
+        let scale = scale_divisor(c.max);
         let px = c.samples.iter().map(|&v| f32::from(v) / scale).collect();
         Self { w: c.width as usize, h: c.height as usize, px }
     }
@@ -155,26 +150,50 @@ fn lcs(r: &Image, d: &Image) -> [f32; 3] {
 /// MS-SSIM of the luma components. `reference` and `distorted` are full component lists; YUV
 /// and gray only (libvmaf has no RGB input).
 pub fn ms_ssim(reference: &[Component], distorted: &[Component]) -> Result<f64, MetricError> {
-    check_pair(reference, distorted)?;
+    check(reference, distorted)?;
     let (r, d) = (&reference[0], &distorted[0]);
+    let (mut r, mut d) = (Image::from_component(r), Image::from_component(d));
+    let mut scales = [[0.0; 3]; SCALES];
+    for (i, scale) in scales.iter_mut().enumerate() {
+        if i > 0 {
+            (r, d) = (r.decimate(), d.decimate());
+        }
+        *scale = lcs(&r, &d);
+    }
+    Ok(combine(&scales))
+}
+
+/// Checks that MS-SSIM can run on these components: luma, large enough for every scale.
+pub fn check(reference: &[Component], distorted: &[Component]) -> Result<(), MetricError> {
+    check_pair(reference, distorted)?;
+    let r = &reference[0];
     if r.name != "Y" {
         return Err(MetricError::Unsupported(r.format));
     }
     if r.width.min(r.height) < MIN_SIZE {
         return Err(MetricError::TooSmall(MIN_SIZE, MIN_SIZE));
     }
-    let (mut r, mut d) = (Image::from_component(r), Image::from_component(d));
-    let mut score = 1.0f64;
-    for i in 0..SCALES {
-        if i > 0 {
-            (r, d) = (r.decimate(), d.decimate());
-        }
-        let [l, c, s] = lcs(&r, &d);
-        score *= f64::from(l).powf(f64::from(ALPHAS[i]))
-            * f64::from(c).powf(f64::from(BETAS[i]))
-            * f64::from(s).powf(f64::from(GAMMAS[i]));
+    Ok(())
+}
+
+/// libvmaf's divisor that brings a bit depth's code values to 8-bit scale.
+pub fn scale_divisor(max: u32) -> f32 {
+    match max {
+        1023 => 4.0,
+        4095 => 16.0,
+        65535 => 256.0,
+        _ => 1.0,
     }
-    Ok(score)
+}
+
+/// The MS-SSIM score from each scale's mean luminance, contrast and structure terms.
+pub fn combine(scales: &[[f32; 3]; SCALES]) -> f64 {
+    scales.iter().enumerate().fold(1.0, |score, (i, [l, c, s])| {
+        score
+            * f64::from(*l).powf(f64::from(ALPHAS[i]))
+            * f64::from(*c).powf(f64::from(BETAS[i]))
+            * f64::from(*s).powf(f64::from(GAMMAS[i]))
+    })
 }
 
 #[cfg(test)]
