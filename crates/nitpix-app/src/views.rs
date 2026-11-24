@@ -1,5 +1,6 @@
-//! The comparison views: layout cells, synced zoom and pan, split views, and drawing through
-//! `nitpix_gpu::view` (R-05 to R-09, R-40).
+//! The comparison views: layout cells, synced zoom and pan, split and difference views, and
+//! drawing through `nitpix_gpu::view` (R-05 to R-09, R-17, R-40). The metrics region (R-21) is
+//! outlined on every view and drawn with Ctrl+drag.
 //!
 //! All views share one zoom and center in reference pixels. Each source is mapped onto the
 //! reference grid by the width ratio of the two sizes, times the slot's manual scale, plus its
@@ -8,8 +9,9 @@
 use std::sync::Mutex;
 
 use eframe::{egui, egui_wgpu};
-use nitpix_gpu::view::{DisplaySettings, GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer};
+use nitpix_gpu::view::{Difference, DisplaySettings, GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer};
 
+use crate::metrics::Roi;
 use crate::session::{Layout, Session, SharedView, SplitKind};
 use crate::slot::Align;
 
@@ -84,6 +86,7 @@ pub fn layer(
         clip,
         grid: geom.zoom * k >= GRID_ZOOM,
         display,
+        difference: None,
     }
 }
 
@@ -108,6 +111,11 @@ pub enum Cell {
         a: usize,
         b: usize,
     },
+    /// |a − b|, a being the reference (R-17).
+    Difference {
+        a: usize,
+        b: usize,
+    },
     /// No source yet; dropping a file here opens it into slot `index`.
     Empty(usize),
 }
@@ -121,6 +129,10 @@ pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
         Layout::Single => vec![(rect, if n == 0 { Cell::Empty(0) } else { Cell::Slot(session.active) })],
         Layout::Split if n >= 2 => vec![(rect, Cell::Split { a: session.split.a, b: session.split.b })],
         Layout::Split => vec![(rect, cell(0))],
+        Layout::Difference => match session.diff_other() {
+            Some(b) => vec![(rect, Cell::Difference { a: session.reference, b })],
+            None => vec![(rect, cell(0))],
+        },
         Layout::SideBySide => {
             let w = (rect.width() - gap) / 2.0;
             (0..2)
@@ -147,10 +159,13 @@ pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
     }
 }
 
+/// A frame's two textures from `nitpix_gpu::display::DisplayTexture`.
+type FrameViews = (wgpu::TextureView, wgpu::TextureView);
+
 /// Paint callback drawing a cell's layers with NitPix's own view shader.
 struct ViewCallback {
-    /// Per layer: the frame's working and code textures, and how to draw them.
-    layers: Vec<(wgpu::TextureView, wgpu::TextureView, ViewLayer)>,
+    /// Per layer: the frame's textures, the second frame's for a difference, and how to draw.
+    layers: Vec<(FrameViews, Option<FrameViews>, ViewLayer)>,
     prepared: Mutex<Vec<PreparedLayer>>,
 }
 
@@ -167,7 +182,9 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
             let prepared = self
                 .layers
                 .iter()
-                .map(|(working, codes, layer)| renderer.prepare(device, working, codes, layer))
+                .map(|((working, codes), other, layer)| {
+                    renderer.prepare(device, working, codes, other.as_ref().map(|(w, c)| (w, c)), layer)
+                })
                 .collect();
             *self.prepared.lock().expect("not poisoned") = prepared;
         }
@@ -192,6 +209,8 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
 #[derive(Default)]
 pub struct ViewsState {
     dragging_divider: bool,
+    /// Where a Ctrl+drag for the metrics region started, in reference pixels.
+    roi_start: Option<egui::Vec2>,
 }
 
 /// Where the pointer is: a reference position, for the inspector (R-10).
@@ -207,7 +226,7 @@ pub struct ViewsOutput {
     pub dropped: Option<(usize, std::path::PathBuf)>,
 }
 
-pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) -> ViewsOutput {
+pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, roi: &mut Option<Roi>) -> ViewsOutput {
     let rect = ui.available_rect_before_wrap();
     let ppp = ui.ctx().pixels_per_point();
     let cells = cells(session, rect);
@@ -230,6 +249,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         {
             let target = match cell {
                 Cell::Slot(i) | Cell::Empty(i) => i,
+                Cell::Difference { b, .. } => b,
                 Cell::Split { a, b } => {
                     let (plane_a, _) = split_planes(px_rect, session.split.kind, session.split.position);
                     if plane_a.contains([p.x * ppp, p.y * ppp]) { a } else { b }
@@ -260,13 +280,33 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         }
         let divider = matches!(cell, Cell::Split { .. })
             .then(|| split_planes(px_rect, session.split.kind, session.split.position));
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
         if response.drag_started()
+            && ctrl
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            state.roi_start = Some(geom.reference_at(egui::pos2(p.x * ppp, p.y * ppp)));
+        }
+        if let Some(start) = state.roi_start {
+            // R-21: Ctrl+drag draws the metrics region, in reference pixels.
+            if let Some(p) = response.interact_pointer_pos().filter(|_| response.dragged()) {
+                let end = geom.reference_at(egui::pos2(p.x * ppp, p.y * ppp));
+                let (min, max) = (start.min(end).max(egui::Vec2::ZERO), start.max(end));
+                let r = Roi { x: min.x as u32, y: min.y as u32, w: (max.x - min.x) as u32, h: (max.y - min.y) as u32 };
+                if let Some(r) = r.snapped(reference[0], reference[1]) {
+                    *roi = Some(r);
+                }
+            }
+            if response.drag_stopped() {
+                state.roi_start = None;
+            }
+        } else if response.drag_started()
             && let (Some((_, plane_b)), Some(p)) = (divider, response.interact_pointer_pos())
         {
             let distance = plane_b.normal[0] * p.x * ppp + plane_b.normal[1] * p.y * ppp - plane_b.d;
             state.dragging_divider = distance.abs() < 8.0 * ppp;
         }
-        if response.dragged() {
+        if response.dragged() && state.roi_start.is_none() {
             if state.dragging_divider {
                 if let Some(p) = response.interact_pointer_pos() {
                     session.split.position = split_position(cell_rect, session.split.kind, p);
@@ -297,7 +337,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         }
 
         let layers: Vec<(usize, Option<HalfPlane>)> = match cell {
-            Cell::Slot(i) => vec![(i, None)],
+            Cell::Slot(i) | Cell::Difference { a: i, .. } => vec![(i, None)],
             Cell::Split { a, b } => {
                 let (plane_a, plane_b) = divider.expect("split cell");
                 vec![(a, Some(plane_a)), (b, Some(plane_b))]
@@ -307,16 +347,39 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
                 continue;
             }
         };
+        // The difference view's second source: same size required (R-41).
+        let mut other = None;
+        if let Cell::Difference { a, b } = cell {
+            let size = |i: usize| session.slots.get(i).and_then(|s| s.size());
+            if let (Some(sa), Some(sb)) = (size(a), size(b))
+                && sa != sb
+            {
+                empty_cell(
+                    ui,
+                    cell_rect,
+                    &format!("The difference needs equal sizes: {}×{} vs. {}×{}", sa[0], sa[1], sb[0], sb[1]),
+                );
+                continue;
+            }
+            other = session
+                .slots
+                .get(b)
+                .and_then(|s| s.shown.as_ref())
+                .map(|shown| (shown.display.working_view.clone(), shown.display.codes_view.clone()));
+            if other.is_none() {
+                continue;
+            }
+        }
         let mut drawn = Vec::new();
         for (i, clip) in &layers {
             let Some(slot) = session.slots.get(*i) else { continue };
             let (Some(shown), Some(size)) = (&slot.shown, slot.size()) else { continue };
             let display = session.display_settings(*i);
-            drawn.push((
-                shown.display.working_view.clone(),
-                shown.display.codes_view.clone(),
-                layer(&geom, reference, size, &slot.align, *clip, display),
-            ));
+            let mut l = layer(&geom, reference, size, &slot.align, *clip, display);
+            if other.is_some() {
+                l.difference = Some(Difference { mode: session.diff.mode, amplify: session.diff.amplify });
+            }
+            drawn.push(((shown.display.working_view.clone(), shown.display.codes_view.clone()), other.clone(), l));
         }
         if !drawn.is_empty() {
             let callback = ViewCallback { layers: drawn, prepared: Mutex::new(Vec::new()) };
@@ -345,9 +408,24 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState) ->
         if let Some((_, plane_b)) = divider {
             draw_divider(&painter, cell_rect, session.split.kind, session.split.position, plane_b);
         }
+        if let Some(r) = roi {
+            let min = geom.screen_of(egui::vec2(r.x as f32, r.y as f32));
+            let max = geom.screen_of(egui::vec2((r.x + r.w) as f32, (r.y + r.h) as f32));
+            let rect = egui::Rect::from_min_max((min.to_vec2() / ppp).to_pos2(), (max.to_vec2() / ppp).to_pos2());
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 150, 40)),
+                egui::StrokeKind::Outside,
+            );
+        }
         for (k, (i, _)) in layers.iter().enumerate() {
             let Some(slot) = session.slots.get(*i) else { continue };
-            let label = format!("{} {}", i + 1, slot.name());
+            let mut label = format!("{} {}", i + 1, slot.name());
+            if let Cell::Difference { b, .. } = cell {
+                let name = session.slots.get(b).map_or(String::new(), |s| s.name());
+                label = format!("|{label} − {} {name}| ×{}", b + 1, session.diff.amplify);
+            }
             let anchor = if k == 0 {
                 (cell_rect.left_top() + egui::vec2(6.0, 6.0), egui::Align2::LEFT_TOP)
             } else {

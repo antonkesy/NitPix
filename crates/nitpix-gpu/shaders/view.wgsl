@@ -6,6 +6,8 @@
 // - Display step (R-15): exposure, tone mapping (if peak > 0), BT.2020 -> display primaries,
 //   clamp, sRGB encoding. Channel views (R-14) show one component as gray.
 // - Transparent pixels over a checkerboard (R-01), pixel grid (R-09), split clipping (R-06).
+// - Difference layers (R-17): both sources through the same display step, |A − B| per texel
+//   (area-averaged below 1×), amplified, as a color or a heat map.
 
 struct Params {
     offset: vec2<f32>,
@@ -22,14 +24,76 @@ struct Params {
     exposure: f32,
     // Relative peak that tone mapping maps to white; 0 turns it off.
     peak: f32,
-    _pad0: u32,
-    _pad1: u32,
+    // 0 image, 1 difference as color, 2 difference as heat map.
+    diff_mode: u32,
+    amplify: f32,
     to_display: mat3x3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var working: texture_2d<f32>;
 @group(0) @binding(2) var codes: texture_2d<f32>;
+@group(0) @binding(3) var working_b: texture_2d<f32>;
+@group(0) @binding(4) var codes_b: texture_2d<f32>;
+
+// The display value of one pixel's working and code values: encoded RGB and the alpha to
+// composite with (CPU reference: `display`).
+fn display_value(w: vec4<f32>, c: vec4<f32>) -> vec4<f32> {
+    switch p.channel {
+        case 4u: {
+            return vec4<f32>(vec3<f32>(w.a), 1.0);
+        }
+        case 5u: {
+            return vec4<f32>(vec3<f32>(c.r), 1.0);
+        }
+        case 6u: {
+            return vec4<f32>(vec3<f32>(c.g), 1.0);
+        }
+        case 7u: {
+            return vec4<f32>(vec3<f32>(c.b), 1.0);
+        }
+        default: {
+            var rgb = w.rgb * p.exposure;
+            if (p.peak > 0.0) {
+                rgb = tone_map(rgb, p.peak);
+            }
+            let disp = clamp(p.to_display * rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+            var lin = disp;
+            var alpha = 1.0;
+            switch p.channel {
+                case 1u: {
+                    lin = vec3<f32>(disp.r);
+                }
+                case 2u: {
+                    lin = vec3<f32>(disp.g);
+                }
+                case 3u: {
+                    lin = vec3<f32>(disp.b);
+                }
+                case 8u: {
+                    lin = vec3<f32>(dot(vec3<f32>(0.2126, 0.7152, 0.0722), disp));
+                }
+                default: {
+                    alpha = w.a;
+                }
+            }
+            return vec4<f32>(srgb_oetf(lin.r), srgb_oetf(lin.g), srgb_oetf(lin.b), alpha);
+        }
+    }
+}
+
+// |display(A) − display(B)| at one texel.
+fn texel_difference(t: vec2<i32>) -> vec3<f32> {
+    let a = display_value(textureLoad(working, t, 0), textureLoad(codes, t, 0));
+    let b = display_value(textureLoad(working_b, t, 0), textureLoad(codes_b, t, 0));
+    return abs(a.rgb - b.rgb);
+}
+
+// Black, red, yellow, white for 0..1.
+fn heat(v: f32) -> vec3<f32> {
+    let t = clamp(v, 0.0, 1.0) * 3.0;
+    return clamp(vec3<f32>(t, t - 1.0, t - 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -48,81 +112,69 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (src.x < 0.0 || src.y < 0.0 || src.x >= p.src_size.x || src.y >= p.src_size.y) {
         discard;
     }
-    // Code values are only shown by the Y, U and V channel views; minified views read every
-    // covered texel each frame, so skip the second texture otherwise.
-    let use_codes = p.channel >= 5u && p.channel <= 7u;
-    var w: vec4<f32>;
-    var c = vec4<f32>(0.0);
-    if (p.scale <= 1.0) {
-        let t = vec2<i32>(floor(src));
-        w = textureLoad(working, t, 0);
-        if (use_codes) {
-            c = textureLoad(codes, t, 0);
+    var color: vec4<f32>;
+    if (p.diff_mode != 0u) {
+        var d: vec3<f32>;
+        if (p.scale <= 1.0) {
+            d = texel_difference(vec2<i32>(floor(src)));
+        } else {
+            let half = 0.5 * p.scale;
+            let lo = max(src - vec2<f32>(half), vec2<f32>(0.0));
+            let hi = min(src + vec2<f32>(half), p.src_size);
+            var sum = vec3<f32>(0.0);
+            var area = 0.0;
+            for (var y = i32(floor(lo.y)); f32(y) < hi.y; y = y + 1) {
+                let wy = min(hi.y, f32(y + 1)) - max(lo.y, f32(y));
+                for (var x = i32(floor(lo.x)); f32(x) < hi.x; x = x + 1) {
+                    let wx = min(hi.x, f32(x + 1)) - max(lo.x, f32(x));
+                    sum = sum + texel_difference(vec2<i32>(x, y)) * (wx * wy);
+                    area = area + wx * wy;
+                }
+            }
+            d = sum / area;
+        }
+        d = d * p.amplify;
+        if (p.diff_mode == 2u) {
+            color = vec4<f32>(heat(max(d.r, max(d.g, d.b))), 1.0);
+        } else {
+            color = vec4<f32>(clamp(d, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
         }
     } else {
-        let half = 0.5 * p.scale;
-        let lo = max(src - vec2<f32>(half), vec2<f32>(0.0));
-        let hi = min(src + vec2<f32>(half), p.src_size);
-        var sw = vec4<f32>(0.0);
-        var sc = vec4<f32>(0.0);
-        var area = 0.0;
-        for (var y = i32(floor(lo.y)); f32(y) < hi.y; y = y + 1) {
-            let wy = min(hi.y, f32(y + 1)) - max(lo.y, f32(y));
-            for (var x = i32(floor(lo.x)); f32(x) < hi.x; x = x + 1) {
-                let wx = min(hi.x, f32(x + 1)) - max(lo.x, f32(x));
-                sw = sw + textureLoad(working, vec2<i32>(x, y), 0) * (wx * wy);
-                if (use_codes) {
-                    sc = sc + textureLoad(codes, vec2<i32>(x, y), 0) * (wx * wy);
-                }
-                area = area + wx * wy;
+        // Code values are only shown by the Y, U and V channel views; minified views read every
+        // covered texel each frame, so skip the second texture otherwise.
+        let use_codes = p.channel >= 5u && p.channel <= 7u;
+        var w: vec4<f32>;
+        var c = vec4<f32>(0.0);
+        if (p.scale <= 1.0) {
+            let t = vec2<i32>(floor(src));
+            w = textureLoad(working, t, 0);
+            if (use_codes) {
+                c = textureLoad(codes, t, 0);
             }
+        } else {
+            let half = 0.5 * p.scale;
+            let lo = max(src - vec2<f32>(half), vec2<f32>(0.0));
+            let hi = min(src + vec2<f32>(half), p.src_size);
+            var sw = vec4<f32>(0.0);
+            var sc = vec4<f32>(0.0);
+            var area = 0.0;
+            for (var y = i32(floor(lo.y)); f32(y) < hi.y; y = y + 1) {
+                let wy = min(hi.y, f32(y + 1)) - max(lo.y, f32(y));
+                for (var x = i32(floor(lo.x)); f32(x) < hi.x; x = x + 1) {
+                    let wx = min(hi.x, f32(x + 1)) - max(lo.x, f32(x));
+                    sw = sw + textureLoad(working, vec2<i32>(x, y), 0) * (wx * wy);
+                    if (use_codes) {
+                        sc = sc + textureLoad(codes, vec2<i32>(x, y), 0) * (wx * wy);
+                    }
+                    area = area + wx * wy;
+                }
+            }
+            w = sw / area;
+            c = sc / area;
         }
-        w = sw / area;
-        c = sc / area;
+        let v = display_value(w, c);
+        color = vec4<f32>(clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), v.a);
     }
-    var out: vec3<f32>;
-    var alpha = 1.0;
-    switch p.channel {
-        case 4u: {
-            out = vec3<f32>(w.a);
-        }
-        case 5u: {
-            out = vec3<f32>(c.r);
-        }
-        case 6u: {
-            out = vec3<f32>(c.g);
-        }
-        case 7u: {
-            out = vec3<f32>(c.b);
-        }
-        default: {
-            var rgb = w.rgb * p.exposure;
-            if (p.peak > 0.0) {
-                rgb = tone_map(rgb, p.peak);
-            }
-            let disp = clamp(p.to_display * rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-            var lin = disp;
-            switch p.channel {
-                case 1u: {
-                    lin = vec3<f32>(disp.r);
-                }
-                case 2u: {
-                    lin = vec3<f32>(disp.g);
-                }
-                case 3u: {
-                    lin = vec3<f32>(disp.b);
-                }
-                case 8u: {
-                    lin = vec3<f32>(dot(vec3<f32>(0.2126, 0.7152, 0.0722), disp));
-                }
-                default: {
-                    alpha = w.a;
-                }
-            }
-            out = vec3<f32>(srgb_oetf(lin.r), srgb_oetf(lin.g), srgb_oetf(lin.b));
-        }
-    }
-    var color = vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     if (color.a < 1.0) {
         let cell = vec2<i32>(floor(pos / 8.0));
         let checker = select(vec3<f32>(0.4), vec3<f32>(0.6), ((cell.x + cell.y) & 1) == 0);

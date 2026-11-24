@@ -19,7 +19,7 @@ use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
-    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
+    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split|diff] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
               [--exit-after-frames <n>] [FILE...]   (up to four files)";
 
 fn parse_args() -> Result<app::Settings> {
@@ -64,6 +64,7 @@ fn parse_args() -> Result<app::Settings> {
                     "side" => session::Layout::SideBySide,
                     "grid" => session::Layout::Grid,
                     "split" => session::Layout::Split,
+                    "diff" => session::Layout::Difference,
                     other => bail!("unknown layout `{other}`\n{USAGE}"),
                 });
             }

@@ -454,3 +454,12 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - Changing the reference, a source, an offset, the region or the VMAF switch restarts the job. Results stream into the panel and the graph as they come.
   - **PSNR shown:** the first component (Y, or R for RGB) and the sample-weighted average over all components, as FFmpeg's `psnr_y` / `psnr_avg`.
   - **Pending:** PSNR-RGB of YUV sources and FLIP need an explicit YUV→RGB step; they come with FLIP.
+
+### D-76 · What the difference view shows · Default
+- **Decision:** the Difference layout (R-17) shows |reference − one chosen source|, pixel for pixel; the source's manual alignment is ignored, and sizes must be equal (R-41).
+  - Both sources go through the same display step (channel, exposure, and the reference's tone-mapping peak), and the difference is taken per texel of the display values. So the Y, U and V channel views show code-value differences, and the color views show what changes on screen.
+  - Below 1× the per-texel differences are area-averaged, so differences don't cancel out as they would when averaging the images first.
+  - **Amplification:** 1× to 256×.
+  - **Color mode:** |ΔR|, |ΔG|, |ΔB|.
+  - **Heat-map mode:** the largest channel difference through black–red–yellow–white, whose brightness rises steadily.
+  - The metrics region (R-21) is outlined on every view and can be drawn with Ctrl+drag.

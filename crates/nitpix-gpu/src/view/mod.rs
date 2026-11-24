@@ -82,6 +82,25 @@ pub fn working_to_display() -> nitpix_core::colorimetry::Mat3 {
     convert_primaries(Primaries::Bt2020, Primaries::Bt709)
 }
 
+/// How a difference view shows |A − B| (R-17).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffMode {
+    /// Per display channel: |ΔR|, |ΔG|, |ΔB| as a color.
+    #[default]
+    Color,
+    /// The largest channel difference through a black–red–yellow–white heat map.
+    Heatmap,
+}
+
+/// A layer drawn as the difference to a second source of the same size (R-17): both are shown
+/// through the same display settings, and the absolute difference is multiplied by `amplify`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Difference {
+    pub mode: DiffMode,
+    /// 1 to 256.
+    pub amplify: f32,
+}
+
 /// A half-plane in framebuffer pixels: points with `dot(normal, p) >= d` are drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HalfPlane {
@@ -107,6 +126,8 @@ pub struct ViewLayer {
     /// Draw the pixel grid (R-09); the caller turns it on at >= 8x zoom.
     pub grid: bool,
     pub display: DisplaySettings,
+    /// Draw the difference to the second texture pair instead of the image.
+    pub difference: Option<Difference>,
 }
 
 /// Zoom (screen pixels per source pixel) at which the pixel grid appears (R-09).
@@ -137,8 +158,12 @@ impl ViewLayer {
             self.display.channel.code(),
             2f32.powf(self.display.exposure_ev).to_bits(),
             self.display.tone_map_peak.unwrap_or(0.0).to_bits(),
-            0,
-            0,
+            match self.difference.map(|d| d.mode) {
+                None => 0,
+                Some(DiffMode::Color) => 1,
+                Some(DiffMode::Heatmap) => 2,
+            },
+            self.difference.map_or(1.0, |d| d.amplify).to_bits(),
         ]);
         let m = working_to_display().0;
         words.extend((0..3).flat_map(|c| [m[0][c], m[1][c], m[2][c], 0.0]).map(f32::to_bits));
@@ -186,6 +211,8 @@ impl ViewRenderer {
                 },
                 texture_entry(1),
                 texture_entry(2),
+                texture_entry(3),
+                texture_entry(4),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -221,14 +248,17 @@ impl ViewRenderer {
         Self { pipeline, layout, srgb_target: target.is_srgb() }
     }
 
-    /// `working` and `codes` are a frame's textures from `crate::display::DisplayTexture`.
+    /// `working` and `codes` are a frame's textures from `crate::display::DisplayTexture`;
+    /// `other` is the second frame of a difference layer.
     pub fn prepare(
         &self,
         device: &wgpu::Device,
         working: &wgpu::TextureView,
         codes: &wgpu::TextureView,
+        other: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
         layer: &ViewLayer,
     ) -> PreparedLayer {
+        let (working_b, codes_b) = other.unwrap_or((working, codes));
         use wgpu::util::DeviceExt;
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("view params"),
@@ -242,6 +272,8 @@ impl ViewRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(working) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(codes) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(working_b) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(codes_b) },
             ],
         });
         PreparedLayer { bind_group }

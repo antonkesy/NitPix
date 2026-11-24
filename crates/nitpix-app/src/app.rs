@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use nitpix_core::{ColorRange, Matrix, Primaries, Transfer};
 use nitpix_gpu::metrics::MetricKernels;
-use nitpix_gpu::view::{Channel, ViewRenderer};
+use nitpix_gpu::view::{Channel, DiffMode, ViewRenderer};
 use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
 use crate::info_panel;
@@ -294,6 +294,34 @@ impl NitPixApp {
         ui.checkbox(&mut d.tone_map, "Tone map HDR to SDR").on_hover_text(
             "PQ and HLG sources: the mastering peak (else MaxCLL, else 1000 cd/m²) maps to display white",
         );
+        if self.session.layout == Layout::Difference {
+            self.difference_ui(ui);
+        }
+    }
+
+    /// R-17: which source the difference view compares, how it shows it, and the amplification.
+    fn difference_ui(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.session;
+        let Some(other) = s.diff_other() else {
+            ui.weak("The difference view needs a second source.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("Difference: {} −", s.reference + 1));
+            egui::ComboBox::from_id_salt("diff other").selected_text(format!("{}", other + 1)).show_ui(ui, |ui| {
+                for i in (0..s.slots.len()).filter(|&i| i != s.reference) {
+                    ui.selectable_value(&mut s.diff.other, i, format!("{} {}", i + 1, s.slots[i].name()));
+                }
+            });
+            ui.selectable_value(&mut s.diff.mode, DiffMode::Heatmap, "Heat map");
+            ui.selectable_value(&mut s.diff.mode, DiffMode::Color, "Color");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Amplify");
+            ui.add(egui::Slider::new(&mut s.diff.amplify, 1.0..=256.0).logarithmic(true).prefix("×"));
+        })
+        .response
+        .on_hover_text("|A − B| of the display values (or of the code values for the Y, U and V channels), multiplied");
     }
 
     /// One row per source: select, reference, frame offset (R-12), alignment (R-40), close.
@@ -480,7 +508,7 @@ impl eframe::App for NitPixApp {
             });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            let output = views::show(ui, &mut self.session, &mut self.views);
+            let output = views::show(ui, &mut self.session, &mut self.views, &mut self.metrics.roi);
             self.hover = output.hover;
             if let Some((target, path)) = output.dropped {
                 self.open(target, path, &ctx);

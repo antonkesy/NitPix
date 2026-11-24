@@ -50,8 +50,9 @@ fn render(clip: &str, scale: f32, size: [u32; 2], tone_map_peak: Option<f32>) ->
         clip: None,
         grid: false,
         display: DisplaySettings { tone_map_peak, ..Default::default() },
+        difference: None,
     };
-    let prepared = renderer.prepare(&ctx.device, &display.working_view, &display.codes_view, &layer);
+    let prepared = renderer.prepare(&ctx.device, &display.working_view, &display.codes_view, None, &layer);
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("golden"),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },

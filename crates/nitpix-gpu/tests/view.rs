@@ -1,6 +1,6 @@
 //! The view shader against its CPU reference (rule 9): nearest above 1×, area filter below 1×,
-//! pixel grid, split clipping, alpha, channels, exposure and tone mapping (R-01, R-06, R-08,
-//! R-09, R-14, R-15, D-07).
+//! pixel grid, split clipping, alpha, channels, exposure and tone mapping, difference views
+//! (R-01, R-06, R-08, R-09, R-14, R-15, R-17, D-07).
 
 mod common;
 
@@ -8,7 +8,7 @@ use common::{Rng, context, f32_to_f16_bits};
 use nitpix_core::f16_to_f32;
 use nitpix_gpu::read_rgba8;
 use nitpix_gpu::view::reference::{Textures, shade};
-use nitpix_gpu::view::{Channel, DisplaySettings, HalfPlane, ViewLayer, ViewRenderer};
+use nitpix_gpu::view::{Channel, DiffMode, Difference, DisplaySettings, HalfPlane, ViewLayer, ViewRenderer};
 
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const CLEAR: [u8; 4] = [7, 11, 13, 255];
@@ -56,7 +56,7 @@ fn source(max: f32, random_alpha: bool) -> Source {
 }
 
 /// Renders `layers` into a `width` × `height` target cleared to `CLEAR`.
-fn render(source: &Source, layers: &[ViewLayer], width: u32, height: u32) -> Vec<u8> {
+fn render(source: &Source, other: Option<&Source>, layers: &[ViewLayer], width: u32, height: u32) -> Vec<u8> {
     let ctx = context();
     let renderer = ViewRenderer::new(&ctx.device, TARGET);
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -72,7 +72,11 @@ fn render(source: &Source, layers: &[ViewLayer], width: u32, height: u32) -> Vec
     let view = target.create_view(&Default::default());
     let (working, codes) =
         (source.working.create_view(&Default::default()), source.codes.create_view(&Default::default()));
-    let prepared: Vec<_> = layers.iter().map(|l| renderer.prepare(&ctx.device, &working, &codes, l)).collect();
+    let other = other.map(|o| (o.working.create_view(&Default::default()), o.codes.create_view(&Default::default())));
+    let prepared: Vec<_> = layers
+        .iter()
+        .map(|l| renderer.prepare(&ctx.device, &working, &codes, other.as_ref().map(|(w, c)| (w, c)), l))
+        .collect();
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     {
         let clear = wgpu::Color {
@@ -100,15 +104,20 @@ fn render(source: &Source, layers: &[ViewLayer], width: u32, height: u32) -> Vec
 }
 
 fn check(name: &str, layers: &[ViewLayer], source: &Source) {
+    check_pair(name, layers, source, None);
+}
+
+fn check_pair(name: &str, layers: &[ViewLayer], source: &Source, other: Option<&Source>) {
     let (w, h) = (64, 48);
-    let actual = render(source, layers, w, h);
+    let actual = render(source, other, layers, w, h);
     let textures = Textures { working: &source.working_values, codes: &source.code_values };
+    let other_textures = other.map(|o| Textures { working: &o.working_values, codes: &o.code_values });
     let mut expected = Vec::new();
     for y in 0..h {
         for x in 0..w {
             let pos = [x as f32 + 0.5, y as f32 + 0.5];
             // Later layers draw over earlier ones, as in the render pass.
-            match layers.iter().rev().find_map(|l| shade(&textures, l, pos, false)) {
+            match layers.iter().rev().find_map(|l| shade(&textures, other_textures.as_ref(), l, pos, false)) {
                 Some(c) => expected.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)),
                 None => expected.extend(CLEAR),
             }
@@ -119,7 +128,15 @@ fn check(name: &str, layers: &[ViewLayer], source: &Source) {
 }
 
 fn layer(scale: f32, offset: [f32; 2]) -> ViewLayer {
-    ViewLayer { scale, offset, src_size: SIZE, clip: None, grid: false, display: DisplaySettings::default() }
+    ViewLayer {
+        scale,
+        offset,
+        src_size: SIZE,
+        clip: None,
+        grid: false,
+        display: DisplaySettings::default(),
+        difference: None,
+    }
 }
 
 #[test]
@@ -177,5 +194,18 @@ fn r_15_exposure_and_tone_mapping_of_hdr_values() {
         let mut l = layer(0.5, [0.37, 0.41]);
         l.display = DisplaySettings { exposure_ev: ev, tone_map_peak: peak, ..Default::default() };
         check(&format!("ev {ev} peak {peak:?}"), &[l], &s);
+    }
+}
+
+#[test]
+fn r_17_difference_views() {
+    // The same random values, 2 % brighter: small differences that amplification makes visible.
+    let (a, b) = (source(1.0, false), source(1.02, false));
+    for (mode, amplify) in [(DiffMode::Color, 1.0), (DiffMode::Color, 16.0), (DiffMode::Heatmap, 64.0)] {
+        for scale in [0.25, 1.0, 2.7] {
+            let mut l = layer(scale, [0.37, 0.41]);
+            l.difference = Some(Difference { mode, amplify });
+            check_pair(&format!("{mode:?} ×{amplify} scale {scale}"), &[l], &a, Some(&b));
+        }
     }
 }

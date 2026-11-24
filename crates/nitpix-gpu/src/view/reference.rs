@@ -2,7 +2,7 @@
 
 use nitpix_core::colorimetry::{srgb_eotf, srgb_oetf, tone_map};
 
-use super::{Channel, DisplaySettings, ViewLayer, working_to_display};
+use super::{Channel, DiffMode, DisplaySettings, ViewLayer, working_to_display};
 
 /// A source's two textures as the view shader sees them, one `[f32; 4]` per pixel.
 pub struct Textures<'a> {
@@ -39,9 +39,21 @@ pub fn display(working: [f32; 4], codes: [f32; 4], settings: &DisplaySettings) -
     }
 }
 
+/// Black, red, yellow, white for 0..1.
+pub fn heat(v: f32) -> [f32; 3] {
+    let t = v.clamp(0.0, 1.0) * 3.0;
+    [t.clamp(0.0, 1.0), (t - 1.0).clamp(0.0, 1.0), (t - 2.0).clamp(0.0, 1.0)]
+}
+
 /// The color the view shader writes at framebuffer pixel center `pos`, or `None` where it
-/// discards.
-pub fn shade(textures: &Textures, layer: &ViewLayer, pos: [f32; 2], srgb_target: bool) -> Option<[f32; 4]> {
+/// discards. `other` is the second source of a difference layer.
+pub fn shade(
+    textures: &Textures,
+    other: Option<&Textures>,
+    layer: &ViewLayer,
+    pos: [f32; 2],
+    srgb_target: bool,
+) -> Option<[f32; 4]> {
     if layer.clip.is_some_and(|clip| !clip.contains(pos)) {
         return None;
     }
@@ -51,34 +63,63 @@ pub fn shade(textures: &Textures, layer: &ViewLayer, pos: [f32; 2], srgb_target:
         return None;
     }
     let at = |x: i32, y: i32| (y as usize) * layer.src_size[0] as usize + x as usize;
-    let (working, codes) = if layer.scale <= 1.0 {
-        let i = at(src[0].floor() as i32, src[1].floor() as i32);
-        (textures.working[i], textures.codes[i])
-    } else {
+    // Area weights of the covered texels: one texel at or above 1×.
+    let texels = || -> Vec<(usize, f32)> {
+        if layer.scale <= 1.0 {
+            return vec![(at(src[0].floor() as i32, src[1].floor() as i32), 1.0)];
+        }
         let half = 0.5 * layer.scale;
         let lo = [(src[0] - half).max(0.0), (src[1] - half).max(0.0)];
         let hi = [(src[0] + half).min(w), (src[1] + half).min(h)];
-        let (mut sw, mut sc, mut area) = ([0.0f32; 4], [0.0f32; 4], 0.0f32);
+        let mut out = Vec::new();
         let mut y = lo[1].floor() as i32;
         while (y as f32) < hi[1] {
             let wy = hi[1].min((y + 1) as f32) - lo[1].max(y as f32);
             let mut x = lo[0].floor() as i32;
             while (x as f32) < hi[0] {
-                let wx = hi[0].min((x + 1) as f32) - lo[0].max(x as f32);
-                let i = at(x, y);
-                for c in 0..4 {
-                    sw[c] += textures.working[i][c] * wx * wy;
-                    sc[c] += textures.codes[i][c] * wx * wy;
-                }
-                area += wx * wy;
+                out.push((at(x, y), (hi[0].min((x + 1) as f32) - lo[0].max(x as f32)) * wy));
                 x += 1;
             }
             y += 1;
         }
-        (sw.map(|v| v / area), sc.map(|v| v / area))
+        out
     };
+    if let (Some(diff), Some(other)) = (layer.difference, other) {
+        let (mut sum, mut area) = ([0.0f32; 3], 0.0f32);
+        for (i, weight) in texels() {
+            let (a, _) = display(textures.working[i], textures.codes[i], &layer.display);
+            let (b, _) = display(other.working[i], other.codes[i], &layer.display);
+            for c in 0..3 {
+                sum[c] += (a[c] - b[c]).abs() * weight;
+            }
+            area += weight;
+        }
+        let d = sum.map(|v| v / area * diff.amplify);
+        let rgb = match diff.mode {
+            DiffMode::Heatmap => heat(d[0].max(d[1]).max(d[2])),
+            DiffMode::Color => d.map(|v| v.clamp(0.0, 1.0)),
+        };
+        let mut color = [rgb[0], rgb[1], rgb[2], 1.0];
+        finish(&mut color, layer, pos, src, srgb_target);
+        return Some(color);
+    }
+    let (mut sw, mut sc, mut area) = ([0.0f32; 4], [0.0f32; 4], 0.0f32);
+    for (i, weight) in texels() {
+        for c in 0..4 {
+            sw[c] += textures.working[i][c] * weight;
+            sc[c] += textures.codes[i][c] * weight;
+        }
+        area += weight;
+    }
+    let (working, codes) = (sw.map(|v| v / area), sc.map(|v| v / area));
     let (rgb, alpha) = display(working, codes, &layer.display);
     let mut color = [rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0), alpha];
+    finish(&mut color, layer, pos, src, srgb_target);
+    Some(color)
+}
+
+/// Checkerboard under transparent pixels, the pixel grid and the framebuffer encoding.
+fn finish(color: &mut [f32; 4], layer: &ViewLayer, pos: [f32; 2], src: [f32; 2], srgb_target: bool) {
     if color[3] < 1.0 {
         let cell = [(pos[0] / 8.0).floor() as i32, (pos[1] / 8.0).floor() as i32];
         let checker = if (cell[0] + cell[1]) & 1 == 0 { 0.6 } else { 0.4 };
@@ -101,7 +142,6 @@ pub fn shade(textures: &Textures, layer: &ViewLayer, pos: [f32; 2], srgb_target:
             *c = srgb_eotf(*c);
         }
     }
-    Some(color)
 }
 
 #[cfg(test)]
@@ -117,6 +157,7 @@ mod tests {
             clip: None,
             grid: false,
             display: DisplaySettings::default(),
+            difference: None,
         }
     }
 
@@ -136,15 +177,15 @@ mod tests {
     #[test]
     fn r_08_nearest_when_magnified() {
         let l = layer(0.25);
-        assert!(close(shade(&textures(), &l, [0.5, 0.5], false).unwrap(), BLACK));
-        assert!(close(shade(&textures(), &l, [4.5, 0.5], false).unwrap(), WHITE));
-        assert_eq!(shade(&textures(), &l, [8.5, 0.5], false), None);
+        assert!(close(shade(&textures(), None, &l, [0.5, 0.5], false).unwrap(), BLACK));
+        assert!(close(shade(&textures(), None, &l, [4.5, 0.5], false).unwrap(), WHITE));
+        assert_eq!(shade(&textures(), None, &l, [8.5, 0.5], false), None);
     }
 
     #[test]
     fn d_07_area_average_is_in_linear_light() {
         // Half black, half white averages to linear 0.5, which sRGB encodes to ~0.735.
-        let c = shade(&textures(), &layer(2.0), [0.5, 0.5], false).unwrap();
+        let c = shade(&textures(), None, &layer(2.0), [0.5, 0.5], false).unwrap();
         assert!((c[0] - srgb_oetf(0.5)).abs() < 1e-5, "{c:?}");
     }
 
@@ -152,13 +193,13 @@ mod tests {
     fn r_15_exposure_and_tone_mapping() {
         let mut l = layer(0.25);
         l.display.exposure_ev = -1.0;
-        let c = shade(&textures(), &l, [4.5, 0.5], false).unwrap();
+        let c = shade(&textures(), None, &l, [4.5, 0.5], false).unwrap();
         assert!((c[0] - srgb_oetf(0.5)).abs() < 1e-5);
         // A highlight at 4× reference white maps to white with tone mapping at peak 4.
         let bright = [[4.0, 4.0, 4.0, 1.0]; 4];
         let t = Textures { working: &bright, codes: &bright };
         l.display = DisplaySettings { tone_map_peak: Some(4.0), ..Default::default() };
-        assert!(close(shade(&t, &l, [0.5, 0.5], false).unwrap(), WHITE));
+        assert!(close(shade(&t, None, &l, [0.5, 0.5], false).unwrap(), WHITE));
     }
 
     #[test]
@@ -169,7 +210,7 @@ mod tests {
         let mut l = layer(1.0);
         for (channel, expected) in [(Channel::Y, 0.1), (Channel::U, 0.3), (Channel::V, 0.7), (Channel::A, 0.25)] {
             l.display.channel = channel;
-            let c = shade(&t, &l, [0.5, 0.5], false).unwrap();
+            let c = shade(&t, None, &l, [0.5, 0.5], false).unwrap();
             assert!((c[0] - expected).abs() < 1e-6 && c[0] == c[2] && c[3] == 1.0, "{channel:?}: {c:?}");
         }
     }
@@ -179,7 +220,7 @@ mod tests {
         let half = [[1.0, 1.0, 1.0, 0.5]; 1];
         let t = Textures { working: &half, codes: &half };
         let l = ViewLayer { src_size: [1, 1], ..layer(1.0) };
-        let c = shade(&t, &l, [0.5, 0.5], false).unwrap();
+        let c = shade(&t, None, &l, [0.5, 0.5], false).unwrap();
         assert!((c[0] - 0.8).abs() < 1e-6 && c[3] == 1.0, "{c:?}");
     }
 
@@ -187,16 +228,36 @@ mod tests {
     fn r_06_clip_discards_the_other_side() {
         let mut l = layer(0.25);
         l.clip = Some(HalfPlane { normal: [1.0, 0.0], d: 4.0 });
-        assert_eq!(shade(&textures(), &l, [3.5, 0.5], false), None);
-        assert!(shade(&textures(), &l, [4.5, 0.5], false).is_some());
+        assert_eq!(shade(&textures(), None, &l, [3.5, 0.5], false), None);
+        assert!(shade(&textures(), None, &l, [4.5, 0.5], false).is_some());
     }
 
     #[test]
     fn r_09_grid_darkens_pixel_edges() {
         let mut l = layer(1.0 / 16.0);
         l.grid = true;
-        let edge = shade(&textures(), &l, [16.5, 8.5], false).unwrap();
-        let inside = shade(&textures(), &l, [24.5, 8.5], false).unwrap();
+        let edge = shade(&textures(), None, &l, [16.5, 8.5], false).unwrap();
+        let inside = shade(&textures(), None, &l, [24.5, 8.5], false).unwrap();
         assert!(edge[0] < inside[0], "{edge:?} vs {inside:?}");
+    }
+
+    #[test]
+    fn r_17_difference_is_amplified_and_mapped() {
+        let a = [[0.5, 0.5, 0.5, 1.0]; 4];
+        let b = [[0.5, 0.5, 0.48, 1.0]; 4];
+        let (ta, tb) = (Textures { working: &a, codes: &a }, Textures { working: &b, codes: &b });
+        let mut l = layer(1.0);
+        l.difference = Some(crate::view::Difference { mode: DiffMode::Color, amplify: 16.0 });
+        let c = shade(&ta, Some(&tb), &l, [0.5, 0.5], false).unwrap();
+        let encode = |v: [f32; 3]| working_to_display().apply(v).map(|x| srgb_oetf(x.clamp(0.0, 1.0)));
+        let (ea, eb) = (encode([0.5, 0.5, 0.5]), encode([0.5, 0.5, 0.48]));
+        for ch in 0..3 {
+            let expected = (16.0 * (ea[ch] - eb[ch]).abs()).min(1.0);
+            assert!((c[ch] - expected).abs() < 1e-5, "{c:?} channel {ch}: {expected}");
+        }
+        // Identical sources are black in the heat map, whatever the amplification.
+        l.difference = Some(crate::view::Difference { mode: DiffMode::Heatmap, amplify: 256.0 });
+        assert_eq!(shade(&ta, Some(&ta), &l, [0.5, 0.5], false).unwrap(), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(heat(0.5), [1.0, 0.5, 0.0]);
     }
 }

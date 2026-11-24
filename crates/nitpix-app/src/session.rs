@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
-use nitpix_gpu::view::{Channel, DisplaySettings};
+use nitpix_gpu::view::{Channel, DiffMode, DisplaySettings};
 use nitpix_media::OpenOptions;
 
 use crate::slot::{Gpu, Slot};
@@ -22,10 +22,12 @@ pub enum Layout {
     Grid,
     /// Two slots in one view, divided by a draggable line (R-06).
     Split,
+    /// |reference − another source| in one view (R-17).
+    Difference,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 4] = [Layout::Single, Layout::SideBySide, Layout::Grid, Layout::Split];
+    pub const ALL: [Layout; 5] = [Layout::Single, Layout::SideBySide, Layout::Grid, Layout::Split, Layout::Difference];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -33,6 +35,7 @@ impl Layout {
             Layout::SideBySide => "Side by side",
             Layout::Grid => "2×2 grid",
             Layout::Split => "Split",
+            Layout::Difference => "Difference",
         }
     }
 }
@@ -91,6 +94,21 @@ impl Default for DisplayOptions {
     }
 }
 
+/// The difference view's settings (R-17).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffView {
+    /// The source compared with the reference.
+    pub other: usize,
+    pub mode: DiffMode,
+    pub amplify: f32,
+}
+
+impl Default for DiffView {
+    fn default() -> Self {
+        Self { other: 1, mode: DiffMode::Heatmap, amplify: 1.0 }
+    }
+}
+
 pub struct Session {
     pub slots: Vec<Slot>,
     /// The slot whose frames drive the timeline, frame stepping and the slider.
@@ -107,6 +125,7 @@ pub struct Session {
     pub loop_b: Option<f64>,
     pub looping: bool,
     pub display: DisplayOptions,
+    pub diff: DiffView,
     /// A pinned position in reference pixels: the inspector shows it instead of the hovered
     /// pixel, across frames and zoom (R-38).
     pub pin: Option<[f32; 2]>,
@@ -129,6 +148,7 @@ impl Default for Session {
             loop_b: None,
             looping: false,
             display: DisplayOptions::default(),
+            diff: DiffView::default(),
             pin: None,
             clock: None,
         }
@@ -155,6 +175,7 @@ impl Session {
         // Grow the layout with the number of slots, unless the user picked split.
         self.layout = match (self.layout, self.slots.len()) {
             (Layout::Split, _) => Layout::Split,
+            (Layout::Difference, _) => Layout::Difference,
             (_, 1) => Layout::Single,
             (Layout::Single, 2) => Layout::SideBySide,
             (layout, 2) => layout,
@@ -196,6 +217,13 @@ impl Session {
 
     pub fn reference(&self) -> Option<&Slot> {
         self.slots.get(self.reference)
+    }
+
+    /// The source the difference view compares with the reference: the chosen one, else the
+    /// first other source.
+    pub fn diff_other(&self) -> Option<usize> {
+        let valid = |i: usize| i < self.slots.len() && i != self.reference;
+        if valid(self.diff.other) { Some(self.diff.other) } else { (0..self.slots.len()).find(|&i| valid(i)) }
     }
 
     /// The reference's frame size: the coordinate system of the shared view (R-40).
