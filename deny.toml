@@ -23,7 +23,11 @@ confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
 [advisories]
-ignore = []
+ignore = [
+    # paste is unmaintained (not a vulnerability): a compile-time proc macro used by rsmpeg, so
+    # none of it ships. Drop this once rsmpeg moves off it (D-48).
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained proc macro used only at build time by rsmpeg" },
+]
 
 [bans]
 multiple-versions = "allow"

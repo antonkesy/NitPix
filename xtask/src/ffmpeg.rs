@@ -16,6 +16,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::tools::{require, run as run_cmd, workspace_root};
 
+/// Bumped when the unpacked layout changes, so existing `.ffmpeg/` copies are redone.
+const LAYOUT: &str = "3";
+
 /// BtbN's month-end autobuilds are kept long-term; dailies disappear after about two weeks.
 const RELEASE: &str = "autobuild-2026-10-31-12-59";
 const BUILD: &str = "ffmpeg-n8.1.3-27-g8dca1586f4";
@@ -82,7 +85,8 @@ pub fn fetch(platform: Platform, as_host: bool) -> Result<PathBuf> {
     let file = format!("{BUILD}-{}", pin.suffix);
     let dest = install_dir(platform, as_host);
     let stamp = dest.join(".nitpix-ffmpeg");
-    if std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == file) {
+    let stamp_text = format!("{file} layout {LAYOUT}");
+    if std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == stamp_text) {
         return Ok(dest);
     }
 
@@ -122,8 +126,39 @@ pub fn fetch(platform: Platform, as_host: bool) -> Result<PathBuf> {
     let top = unpack.join(file.trim_end_matches(".tar.xz").trim_end_matches(".zip"));
     std::fs::rename(&top, &dest).with_context(|| format!("moving {} to {}", top.display(), dest.display()))?;
     std::fs::remove_dir_all(&unpack)?;
-    std::fs::write(&stamp, &file)?;
+    if platform == Platform::Win64 {
+        short_import_libs(&dest.join("lib"))?;
+    }
+    std::fs::write(&stamp, stamp_text)?;
     Ok(dest)
+}
+
+/// Replaces the build's MinGW-style import libraries with MSVC short import libraries generated
+/// from its `.def` files. The linker can only delay-load DLLs through short import libraries
+/// (D-02, D-47).
+fn short_import_libs(lib: &Path) -> Result<()> {
+    require("llvm-lib", "install LLVM (llvm-lib), or use the Nix devShell")?;
+    for entry in std::fs::read_dir(lib)? {
+        let def = entry?.path();
+        if def.extension().is_none_or(|e| e != "def") {
+            continue;
+        }
+        // avcodec-62.def -> avcodec.lib importing from avcodec-62.dll. BtbN's .def files have no
+        // LIBRARY line, so add one; without it the import library names no DLL.
+        let stem = def.file_stem().and_then(|s| s.to_str()).context("non-UTF-8 .def name")?;
+        let name = stem.split_once('-').map_or(stem, |(name, _)| name);
+        let named_def = lib.join(format!("{stem}.named.def"));
+        std::fs::write(&named_def, format!("LIBRARY {stem}.dll\n{}", std::fs::read_to_string(&def)?))?;
+        let out = lib.join(format!("{name}.lib"));
+        run_cmd(
+            Command::new("llvm-lib")
+                .arg("/machine:x64")
+                .arg(format!("/def:{}", named_def.display()))
+                .arg(format!("/out:{}", out.display())),
+        )?;
+        std::fs::remove_file(&named_def)?;
+    }
+    Ok(())
 }
 
 fn sha256(path: &Path) -> Result<String> {

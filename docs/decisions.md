@@ -247,4 +247,58 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 - **Pin:** BtbN `autobuild-2026-10-31-12-59`, FFmpeg n8.1.3, LGPL shared, Linux x64 and Windows x64, with SHA-256 sums in `xtask/src/ffmpeg.rs`. Month-end autobuilds are kept long-term; dailies disappear after about two weeks. rsmpeg 0.18 targets the 8.0 API, and its bindings are generated from the 8.1 headers at build time; 8.1 keeps the 8.0 ABI (same library majors).
 - **Contents (checked):** libvmaf, libplacebo, zimg, libvpl, SVT-AV1, libaom, dav1d, VAAPI, Vulkan, CUDA/NVDEC/NVENC and AMF are in. `dnn_processing` is not, so M7 hides that preset (as R-30 already requires for missing filters). x264 and x265 are not (LGPL build).
 - **Layout:** `cargo xtask fetch-ffmpeg` puts the host build in `.ffmpeg/host` (`--target windows` puts it in `.ffmpeg/win64` for cross builds). `.cargo/config.toml` sets `FFMPEG_DLL_PATH` and `FFMPEG_INCLUDE_DIR` to it, so a plain `cargo build` works. rusty_ffmpeg is always used in that `FFMPEG_DLL_PATH` mode, because its other modes pick the link method from the build host's OS, which breaks cross builds.
-- **Finding the libraries at runtime:** on Linux, binaries that link FFmpeg get an rpath to the build's lib dir. It must be `DT_RPATH` (`--disable-new-dtags`), because `DT_RUNPATH` doesn't apply to libswresample, which only libavcodec loads. On Windows, tests find the DLLs through `PATH` (`xtask ci` and `win-test` set it).
+- **Finding the libraries at runtime (Linux):**
+  - `DT_RUNPATH` only covers a binary's direct dependencies, and the linker drops FFmpeg libraries a binary doesn't call (e.g. libswresample, which only libavcodec uses).
+  - Test binaries use `DT_RPATH` (`--disable-new-dtags`), which also covers indirect dependencies.
+  - The app uses `DT_RUNPATH` (`$ORIGIN/lib` plus the build's lib dir), because only `DT_RUNPATH` lets `LD_LIBRARY_PATH` win for the D-02 override. It queries every FFmpeg library's version at startup, so all seven are direct dependencies. Checked: the bundled build loads by default, an FFmpeg 9 override is ignored with a warning, and a matching override is used.
+- **Finding the libraries at runtime (Windows):** tests find the DLLs through `PATH` (`xtask ci` and `win-test` set it); the app delay-loads them (D-47).
+
+### D-45 · Stream tags vs. frame tags · Default
+- **Context:** Containers often leave color tags and HDR metadata unset while the bitstream carries them in every frame. In the HEVC PQ test clip, FFmpeg 8.1 reports no primaries or transfer at stream level, and the mastering display and MaxCLL appear only as frame side data.
+- **Decision:**
+  - `VideoInfo.color` holds the stream-level tags exactly as ffprobe `-show_streams` reports them, and is tested against it.
+  - `VideoInfo.frame_color` holds the first frame's tags. HDR metadata falls back to the first frame's side data.
+  - The media panel shows the stream value and, where that is unset, the frame value marked "(from first frame)".
+  - Display conversion always uses each frame's own tags.
+
+### D-46 · One GPU context per test process · Default
+- **Context:** On Arch's Vulkan loader, creating a wgpu instance on one thread while another thread destroys one segfaults inside `vkEnumerateInstanceExtensionProperties` (a null function pointer in libvulkan). Parallel GPU tests hit it reliably on the Intel GPU. It is not a NitPix bug, since `nitpix-gpu` has no `unsafe`, and the app only ever has one instance.
+- **Decision:** GPU test files share one `GpuContext` per process through a `OnceLock`. That avoids the race and is faster.
+
+### D-47 · Windows delay-load needs MSVC short import libraries · Default
+- **Context:** BtbN's `.lib` files are MinGW-style long import libraries (dlltool stub objects). `lld-link` and `link.exe` link those as ordinary objects, so `/DELAYLOAD` silently has no effect and the DLLs stay regular imports. BtbN also ships `.def` files, but without a `LIBRARY` line.
+- **Decision:** `xtask fetch-ffmpeg` regenerates `lib/<name>.lib` for the Windows build from each `.def` with `llvm-lib`, adding `LIBRARY <name>-<major>.dll`. The exports contain no data symbols, so delay-loading is allowed. This needs `llvm-lib` (in the Nix devShell; part of LLVM on Windows). Checked with `llvm-readobj --coff-imports`: all seven FFmpeg DLLs are delay imports.
+
+### D-48 · Ignored advisory: `paste` is unmaintained · Default
+- **Context:** `cargo deny` reports RUSTSEC-2024-0436: `paste` is unmaintained. It is a compile-time proc macro used by rsmpeg, so none of it ships, and the advisory is not a vulnerability.
+- **Decision:** Ignore this one advisory in `deny.toml`, with the reason recorded there. Remove the ignore when rsmpeg drops `paste`.
+
+### D-49 · Display conversion until M3 · Default
+- **Decision:**
+  - Each frame is converted to RGBA8 by a WGSL compute shader on the decode thread (D-21), from integer textures holding the exact code values.
+  - Chroma is taken from the co-sited sample (`x >> shift`), with no chroma filtering, so what is drawn is what the inspector will report.
+  - No transfer function and no tone mapping yet: code values only go through the YUV matrix, so PQ/HLG content looks flat until M3.
+  - Float RGB is clamped to [0, 1]. RGB24/RGB48 are repacked to RGBA at upload, since GPUs have no 3-component formats; that is a layout change, not a color conversion.
+  - The CPU reference (`display/reference.rs`) matches the shaders within 1 code value for every pixel format, on lavapipe and on Intel.
+
+### D-50 · Opening files in M1a · Default
+- **Decision:** Files open from the command line, a path field or drag and drop. Drag and drop (R-04) is already in for the single slot because egui provides it for free. A native file dialog would need a new crate (e.g. `rfd`), so it waits until asked for.
+- Raw video (`.yuv`, `.raw`, …) opens a dialog for size, pixel format and frame rate, pre-filled from the file name (e.g. `clip_1920x1080_yuv420p10le_25.yuv`). It shows how many frames the file holds at those settings; a fractional count means the settings are wrong.
+
+### D-51 · The frame index is built when the file opens · Default
+- **Context:** D-19 asks for a background index pass. Indexing reads every packet, so for a large file it is I/O-bound and can take seconds.
+- **Decision:** In M1a, the index is built on the source's decode thread while the file opens, so the UI never waits (rule 5), but the first frame appears only after indexing. Showing the first frame early and indexing progressively is deferred until large-file opening times matter (N-01 work, M3a).
+
+### D-52 · Playback timing · Default
+- **Decision:**
+  - Frames are shown when their PTS, measured from the first frame of the playback, comes due on the wall clock.
+  - If several frames are due at once, the newest is shown and the others are skipped (counted in `--play` statistics).
+  - When an A–B loop wraps, the clock restarts one frame duration after the last frame was due.
+  - The UI holds at most 3 decoded frames, and the decode thread's queue holds 8 more.
+  - Checked on the 24 fps clip: 24.0 fps, nothing skipped.
+
+### D-53 · Hardware decoding order · Default
+- **Decision:** Linux tries VAAPI, then NVDEC (CUDA). Windows tries D3D12VA, then D3D11VA, then NVDEC.
+  - QSV isn't tried, because D3D11VA/D3D12VA cover Intel on Windows.
+  - Vulkan Video isn't used for decoding yet (zero-copy work, M3a).
+  - If a hardware decoder produces a pixel format NitPix has no layout for (e.g. Y210 for 4:2:2 10-bit), the source reopens in software and logs it.

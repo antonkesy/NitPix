@@ -6,8 +6,9 @@
 #![deny(unsafe_code)]
 
 mod context;
+pub mod display;
 mod readback;
 
 pub use context::{AdapterPreference, AdapterSummary, Error, GpuContext, list_adapters, primary_backends};
-pub use readback::clear_and_read_back;
+pub use readback::{clear_and_read_back, read_rgba8};
 pub use wgpu;

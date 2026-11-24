@@ -1463,9 +1463,11 @@ dependencies = [
  "anyhow",
  "eframe",
  "nitpix-core",
- "nitpix-nodes",
+ "nitpix-gpu",
+ "nitpix-media",
  "tracing",
  "tracing-subscriber",
+ "wgpu",
 ]
 
 [[package]]
@@ -1483,6 +1485,7 @@ version = "0.0.0"
 name = "nitpix-gpu"
 version = "0.0.0"
 dependencies = [
+ "nitpix-core",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
@@ -1498,6 +1501,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "windows",
 ]
 
 [[package]]

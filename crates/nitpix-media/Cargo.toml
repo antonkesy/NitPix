@@ -16,6 +16,9 @@ rsmpeg.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
 [dev-dependencies]
 serde_json.workspace = true
 

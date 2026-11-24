@@ -15,6 +15,9 @@ pub struct LoadedFfmpeg {
     pub avcodec: (u32, u32, u32),
     /// `./configure` flags of the loaded build.
     pub configuration: String,
+    /// Every FFmpeg library and its `major.minor.micro`. Querying each one also makes it a
+    /// direct dependency of the binary, so the app's runpath finds all of them (D-02, D-44).
+    pub libraries: Vec<(&'static str, (u32, u32, u32))>,
 }
 
 /// Queries the FFmpeg libraries loaded into this process.
@@ -24,11 +27,29 @@ pub fn loaded() -> LoadedFfmpeg {
     let (version, avcodec, configuration) = unsafe {
         (CStr::from_ptr(ffi::av_version_info()), ffi::avcodec_version(), CStr::from_ptr(ffi::avcodec_configuration()))
     };
+    // SAFETY: the *_version functions take no arguments and return a plain integer.
+    let libraries = unsafe {
+        [
+            ("avutil", ffi::avutil_version()),
+            ("avcodec", avcodec),
+            ("avformat", ffi::avformat_version()),
+            ("avfilter", ffi::avfilter_version()),
+            ("avdevice", ffi::avdevice_version()),
+            ("swscale", ffi::swscale_version()),
+            ("swresample", ffi::swresample_version()),
+        ]
+    };
     LoadedFfmpeg {
         version: version.to_string_lossy().into_owned(),
-        avcodec: (avcodec >> 16, (avcodec >> 8) & 0xff, avcodec & 0xff),
+        avcodec: split(avcodec),
         configuration: configuration.to_string_lossy().into_owned(),
+        libraries: libraries.into_iter().map(|(name, v)| (name, split(v))).collect(),
     }
+}
+
+/// FFmpeg's `AV_VERSION_INT` layout: major << 16 | minor << 8 | micro.
+fn split(v: u32) -> (u32, u32, u32) {
+    (v >> 16, (v >> 8) & 0xff, v & 0xff)
 }
 
 #[cfg(test)]

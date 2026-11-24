@@ -14,8 +14,8 @@ publish = false
 
 [workspace.dependencies]
 nitpix-core = { path = "crates/nitpix-core" }
+nitpix-gpu = { path = "crates/nitpix-gpu" }
 nitpix-media = { path = "crates/nitpix-media" }
-nitpix-nodes = { path = "crates/nitpix-nodes" }
 
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
@@ -28,6 +28,7 @@ toml = "1.2.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "30.0.2"
+windows = "0.62.2"
 
 [workspace.lints.rust]
 # Only nitpix-ffi, nitpix-gpu::interop and nitpix-media::ffmpeg may opt in (D-15).

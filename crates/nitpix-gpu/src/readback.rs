@@ -8,12 +8,10 @@ use crate::context::{Error, GpuContext};
 /// packed RGBA8 rows. This is the M0 smoke test and the basis of the golden-image tests.
 pub fn clear_and_read_back(ctx: &GpuContext, width: u32, height: u32, color: wgpu::Color) -> Result<Vec<u8>, Error> {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-    const BYTES_PER_PIXEL: u32 = 4;
 
-    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("readback target"),
-        size,
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -23,17 +21,8 @@ pub fn clear_and_read_back(ctx: &GpuContext, width: u32, height: u32, color: wgp
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let row_bytes = width * BYTES_PER_PIXEL;
-    let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback buffer"),
-        size: u64::from(padded_row_bytes) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
     let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clear") });
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("clear"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: &view,
@@ -42,10 +31,28 @@ pub fn clear_and_read_back(ctx: &GpuContext, width: u32, height: u32, color: wgp
             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store },
         })],
         ..Default::default()
+    }));
+    ctx.queue.submit([encoder.finish()]);
+    read_rgba8(ctx, &texture)
+}
+
+/// Reads an `Rgba8Unorm` texture back as tightly packed RGBA8 rows.
+pub fn read_rgba8(ctx: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<u8>, Error> {
+    const BYTES_PER_PIXEL: u32 = 4;
+    let size = texture.size();
+    let (width, height) = (size.width, size.height);
+    let row_bytes = width * BYTES_PER_PIXEL;
+    let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback buffer"),
+        size: u64::from(padded_row_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
     });
+    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: &texture,
+            texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,

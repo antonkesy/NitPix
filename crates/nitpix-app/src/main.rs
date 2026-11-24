@@ -2,81 +2,43 @@
 
 #![forbid(unsafe_code)]
 
+mod app;
+mod info_panel;
+mod raw_dialog;
+mod view;
+mod viewer;
+
+use std::path::PathBuf;
+
 use anyhow::{Context as _, Result, bail};
-use eframe::egui;
-use nitpix_core::{Pipeline, SourceId};
-use nitpix_nodes::Passthrough;
+use eframe::{egui, egui_wgpu};
+use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
-/// The window background. Shown wherever no panel paints over it.
-const CLEAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x38);
+const USAGE: &str = "usage: nitpix [--software-decode] [--play] [--exit-after-frames <n>] [FILE]";
 
-struct Args {
-    /// Close the window after this many frames and exit (used by scripted window checks).
-    exit_after_frames: Option<u64>,
-}
-
-fn parse_args() -> Result<Args> {
-    let mut args = std::env::args().skip(1);
-    let mut exit_after_frames = None;
+fn parse_args() -> Result<app::Settings> {
+    let mut args = std::env::args_os().skip(1);
+    let mut settings = app::Settings { exit_after_frames: None, software_decode: false, open: None, play: false };
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--exit-after-frames" => {
+        match arg.to_str() {
+            Some("--exit-after-frames") => {
                 let n = args.next().context("--exit-after-frames needs a number")?;
-                exit_after_frames = Some(n.parse().with_context(|| format!("invalid frame count `{n}`"))?);
+                let n = n.to_string_lossy();
+                settings.exit_after_frames = Some(n.parse().with_context(|| format!("invalid frame count `{n}`"))?);
             }
-            "-h" | "--help" => {
-                println!("usage: nitpix [--exit-after-frames <n>]");
+            Some("--software-decode") => settings.software_decode = true,
+            Some("--play") => settings.play = true,
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
                 std::process::exit(0);
             }
-            other => bail!("unknown argument `{other}` (see --help)"),
+            Some(flag) if flag.starts_with("--") => bail!("unknown option `{flag}`\n{USAGE}"),
+            _ if settings.open.is_none() => settings.open = Some(PathBuf::from(arg)),
+            _ => bail!("only one file can be opened\n{USAGE}"),
         }
     }
-    Ok(Args { exit_after_frames })
-}
-
-struct NitPixApp {
-    adapter: String,
-    pipeline: Pipeline,
-    frames: u64,
-    exit_after_frames: Option<u64>,
-}
-
-impl eframe::App for NitPixApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("NitPix");
-                ui.separator();
-                ui.label(&self.adapter);
-            });
-        });
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() / 2.0 - 20.0);
-                let nodes: Vec<&str> =
-                    (0..self.pipeline.len()).filter_map(|i| self.pipeline.node(i)).map(|n| n.id()).collect();
-                ui.label(format!("Pipeline: source -> {} -> view", nodes.join(" -> ")));
-            });
-        });
-
-        self.frames += 1;
-        if self.frames == 1 {
-            tracing::info!("first frame drawn");
-        }
-        match self.exit_after_frames {
-            Some(n) if self.frames == n => {
-                tracing::info!(frames = self.frames, "closing after requested frame count");
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            Some(n) if self.frames < n => ui.ctx().request_repaint(),
-            _ => {}
-        }
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        CLEAR_COLOR.to_normalized_gamma_f32()
-    }
+    Ok(settings)
 }
 
 fn main() -> Result<()> {
@@ -85,30 +47,30 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn")),
         )
         .init();
-    let args = parse_args()?;
+    // Before any FFmpeg call: may re-execute with NITPIX_FFMPEG_DIR applied (D-02).
+    loader::prepare().context("applying NITPIX_FFMPEG_DIR")?;
+    let settings = parse_args()?;
 
-    let options = eframe::NativeOptions {
+    let report = loader::report();
+    report.log();
+    if !report.major_matches() {
+        bail!(
+            "the loaded FFmpeg (libavcodec {}) doesn't match the version NitPix was built for (libavcodec {})",
+            report.loaded.avcodec.0,
+            nitpix_media::ffmpeg::version::BUILD_AVCODEC_MAJOR
+        );
+    }
+    let ffmpeg = report.loaded.version.clone();
+
+    let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_title("NitPix").with_inner_size([1280.0, 720.0]),
+        viewport: egui::ViewportBuilder::default().with_title("NitPix").with_inner_size([1440.0, 900.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "NitPix",
-        options,
-        Box::new(move |cc| {
-            let adapter = match &cc.wgpu_render_state {
-                Some(rs) => {
-                    let info = rs.adapter.get_info();
-                    format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type)
-                }
-                None => "no wgpu render state".to_owned(),
-            };
-            tracing::info!(%adapter, "wgpu renderer ready");
-
-            let mut pipeline = Pipeline::new(SourceId(0));
-            pipeline.push(Box::new(Passthrough));
-            Ok(Box::new(NitPixApp { adapter, pipeline, frames: 0, exit_after_frames: args.exit_after_frames }))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
+    // Vulkan on Linux, DX12 on Windows: no OpenGL fallback adapter.
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = nitpix_gpu::primary_backends();
+    }
+    eframe::run_native("NitPix", options, Box::new(move |cc| Ok(Box::new(app::NitPixApp::new(cc, settings, ffmpeg)))))
+        .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
 }

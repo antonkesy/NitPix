@@ -1,0 +1,212 @@
+//! [`SourceWorker`]: a [`Source`] on its own thread, so the UI never waits on decoding (rule 5).
+//!
+//! The UI sends [`Command`]s and receives [`Event`]s. Frames go through a bounded channel of 8
+//! (the decode queue from the spec's threading model), so playback decodes ahead at most that
+//! far. Every command bumps a generation number; events carry the generation of the command that
+//! produced them, so the UI can drop frames that a newer command made stale.
+
+use std::path::PathBuf;
+
+use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+use nitpix_core::GpuHandle;
+
+use crate::{DecodedFrame, MediaInfo, OpenOptions, Source};
+
+/// Frames buffered between the decode thread and the UI.
+pub const QUEUE_LEN: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Decode and send exactly this frame.
+    Show { number: usize },
+    /// Send frames `from..=last` in order, then continue at `loop_start` if set, else stop.
+    Play { from: usize, last: usize, loop_start: Option<usize> },
+    /// Stop sending frames.
+    Stop,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Opened(Box<MediaInfo>),
+    OpenFailed(String),
+    Frame {
+        generation: u64,
+        frame: DecodedFrame,
+        /// What the frame hook prepared for display, e.g. a GPU texture.
+        display: Option<GpuHandle>,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+    /// Playback reached `last` with no loop.
+    Ended {
+        generation: u64,
+    },
+}
+
+/// Runs on the decode thread for every frame before it is sent, e.g. to upload and convert it on
+/// the GPU (D-21), so the UI thread only draws.
+pub type FrameHook = Box<dyn FnMut(&DecodedFrame) -> Option<GpuHandle> + Send>;
+
+/// Dropping it ends the thread without waiting: the thread notices the closed channels after
+/// its current step (an open still in progress finishes first), so the UI never blocks.
+pub struct SourceWorker {
+    commands: Sender<(u64, Command)>,
+    events: Receiver<Event>,
+    generation: u64,
+}
+
+impl SourceWorker {
+    /// Opens `path` on a new thread. `wake` is called whenever an event is ready (e.g. to request
+    /// a UI repaint).
+    pub fn spawn(
+        path: PathBuf,
+        options: OpenOptions,
+        hook: Option<FrameHook>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        let (command_tx, command_rx) = unbounded();
+        let (event_tx, event_rx) = bounded(QUEUE_LEN);
+        std::thread::Builder::new()
+            .name(format!("decode {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
+            .spawn(move || run(path, options, hook, command_rx, event_tx, wake))
+            .expect("spawning the decode thread");
+        Self { commands: command_tx, events: event_rx, generation: 0 }
+    }
+
+    /// Sends a command and returns its generation.
+    pub fn send(&mut self, command: Command) -> u64 {
+        self.generation += 1;
+        // The thread only stops when this handle is dropped, so sending can't fail before that.
+        let _ = self.commands.send((self.generation, command));
+        self.generation
+    }
+
+    /// The generation of the last command sent.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn try_recv(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+}
+
+struct Playing {
+    generation: u64,
+    next: usize,
+    last: usize,
+    loop_start: Option<usize>,
+}
+
+fn run(
+    path: PathBuf,
+    options: OpenOptions,
+    mut hook: Option<FrameHook>,
+    commands: Receiver<(u64, Command)>,
+    events: Sender<Event>,
+    wake: impl Fn(),
+) {
+    let send = |event: Event| -> bool {
+        let ok = events.send(event).is_ok();
+        wake();
+        ok
+    };
+    let mut source = match Source::open(&path, options) {
+        Ok(source) => source,
+        Err(e) => {
+            tracing::error!(path = %path.display(), "open failed: {e}");
+            send(Event::OpenFailed(e.to_string()));
+            return;
+        }
+    };
+    if !send(Event::Opened(Box::new(source.info().clone()))) {
+        return;
+    }
+
+    let mut playing: Option<Playing> = None;
+    // A command that arrived while a frame was waiting to be sent.
+    let mut stashed: Option<(u64, Command)> = None;
+    loop {
+        // While idle, wait for a command; while playing, only take one if it is already there.
+        let next_command = match (stashed.take(), &playing) {
+            (Some(c), _) => Some(c),
+            (None, None) => match commands.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            },
+            (None, Some(_)) => match commands.try_recv() {
+                Ok(c) => Some(c),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+            },
+        };
+        if let Some((generation, command)) = next_command {
+            playing = None;
+            match command {
+                Command::Show { number } => {
+                    let event = decode(&mut source, &mut hook, number, generation);
+                    if !send(event) {
+                        return;
+                    }
+                }
+                Command::Play { from, last, loop_start } => {
+                    let last = last.min(source.frame_count().saturating_sub(1));
+                    playing = Some(Playing { generation, next: from.min(last), last, loop_start });
+                }
+                Command::Stop => {}
+            }
+            continue;
+        }
+
+        let Some(play) = playing.as_mut() else { continue };
+        let event = decode(&mut source, &mut hook, play.next, play.generation);
+        let failed = matches!(event, Event::Error { .. });
+        // Block on a full queue, but stay responsive to new commands.
+        select! {
+            send(events, event) -> result => {
+                wake();
+                if result.is_err() {
+                    return;
+                }
+            }
+            recv(commands) -> command => match command {
+                Ok(command) => {
+                    // The frame is dropped: the new command makes it stale.
+                    stashed = Some(command);
+                    continue;
+                }
+                Err(_) => return,
+            }
+        }
+        if failed {
+            playing = None;
+            continue;
+        }
+        if play.next < play.last {
+            play.next += 1;
+        } else if let Some(start) = play.loop_start {
+            play.next = start;
+        } else {
+            let generation = play.generation;
+            playing = None;
+            if !send(Event::Ended { generation }) {
+                return;
+            }
+        }
+    }
+}
+
+fn decode(source: &mut Source, hook: &mut Option<FrameHook>, number: usize, generation: u64) -> Event {
+    match source.frame(number) {
+        Ok(frame) => {
+            let display = hook.as_mut().and_then(|hook| hook(&frame));
+            Event::Frame { generation, frame, display }
+        }
+        Err(e) => {
+            tracing::error!(number, "decoding failed: {e}");
+            Event::Error { generation, message: e.to_string() }
+        }
+    }
+}

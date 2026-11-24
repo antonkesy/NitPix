@@ -2,16 +2,19 @@
 
 Compare up to four images or videos at pixel level, with objective quality metrics. Linux and Windows.
 
-**Status:** early development. M0 (skeleton) is done; nothing usable yet. The first release, v0.1, follows M4. See [docs/spec.md](docs/spec.md) for the plan, [docs/decisions.md](docs/decisions.md) for the choices made along the way and [docs/milestones/](docs/milestones/) for progress.
+**Status:** early development. M1a is done: a single-source video viewer with exact frame stepping, hardware decoding and media/frame info. Multi-source comparison (M1b) is next. The first release, v0.1, follows M4. See [docs/spec.md](docs/spec.md) for the plan, [docs/decisions.md](docs/decisions.md) for the choices made along the way and [docs/milestones/](docs/milestones/) for progress.
 
 ## Build
 
-Needs Rust stable and a Vulkan (Linux) or DX12 (Windows) GPU driver.
+Needs Rust stable, a Vulkan (Linux) or DX12 (Windows) GPU driver, and libclang 21 or older for the FFmpeg bindings (Arch: `pacman -S clang21` and `export LIBCLANG_PATH=/usr/lib/llvm21/lib`; the Nix devShell sets this up).
 
 ```sh
-cargo run -p nitpix-app --release
-cargo xtask ci          # the same checks GitHub CI runs
+cargo xtask fetch-ffmpeg   # the pinned FFmpeg 8.1.3 LGPL build, into .ffmpeg/
+cargo run -p nitpix-app --release -- some-video.mkv
+cargo xtask ci             # the same checks GitHub CI runs
 ```
+
+`NITPIX_FFMPEG_DIR=/path/to/lib` runs NitPix with another FFmpeg 8.x build, e.g. a GPL one with x264/x265.
 
 `cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine.
 

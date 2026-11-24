@@ -7,21 +7,26 @@
 //! `NITPIX_EXPECT_HW_ADAPTER=1` (set by `cargo xtask win-test`) asserts that a hardware adapter
 //! is visible, e.g. from the Windows machine's SSH session (D-31).
 
+use std::sync::OnceLock;
+
 use nitpix_gpu::{AdapterPreference, GpuContext, clear_and_read_back, list_adapters};
 
 fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
-fn context() -> GpuContext {
-    match GpuContext::new_headless(AdapterPreference::Software) {
+/// One context for all tests in this process: creating a Vulkan instance while another thread
+/// destroys one crashes inside the system Vulkan loader (D-46).
+fn context() -> &'static GpuContext {
+    static CONTEXT: OnceLock<GpuContext> = OnceLock::new();
+    CONTEXT.get_or_init(|| match GpuContext::new_headless(AdapterPreference::Software) {
         Ok(ctx) => ctx,
         Err(e) if !env_flag("NITPIX_REQUIRE_SOFTWARE_ADAPTER") => {
             eprintln!("no software adapter ({e}); using the default adapter");
             GpuContext::new_headless(AdapterPreference::HighPerformance).expect("no GPU adapter at all")
         }
         Err(e) => panic!("software adapter required but unavailable: {e}"),
-    }
+    })
 }
 
 #[test]
@@ -42,7 +47,7 @@ fn clears_texture_and_reads_it_back() {
     };
     // 70 px wide: 280 bytes per row, so the readback has to strip the 256-byte row padding.
     let (width, height) = (70, 3);
-    let pixels = clear_and_read_back(&ctx, width, height, color).unwrap();
+    let pixels = clear_and_read_back(ctx, width, height, color).unwrap();
     assert_eq!(pixels.len(), (width * height * 4) as usize);
     for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(*px, rgba, "pixel {i}");

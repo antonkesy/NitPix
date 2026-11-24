@@ -1,0 +1,42 @@
+//! How the app finds the FFmpeg shared libraries at runtime (D-02, D-44).
+//!
+//! - Linux: runpath to `$ORIGIN/lib` (release layout) and to the build-time FFmpeg lib directory
+//!   (development). It must be DT_RUNPATH, not DT_RPATH: only DT_RUNPATH lets `LD_LIBRARY_PATH`
+//!   (set by `loader::prepare` for `NITPIX_FFMPEG_DIR`) take precedence. The app queries every
+//!   FFmpeg library's version at startup, so all of them are direct dependencies and DT_RUNPATH
+//!   reaches them (D-44).
+//! - Windows (MSVC): the FFmpeg DLLs are delay-loaded, so `loader::prepare` can point the DLL
+//!   search at `<exe dir>\ffmpeg` or `NITPIX_FFMPEG_DIR` before the first FFmpeg call.
+
+/// DLL names of the pinned FFmpeg 8 build (libavcodec 62).
+const FFMPEG_DLLS: &[&str] = &[
+    "avcodec-62.dll",
+    "avdevice-62.dll",
+    "avfilter-11.dll",
+    "avformat-62.dll",
+    "avutil-60.dll",
+    "swresample-6.dll",
+    "swscale-9.dll",
+];
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=FFMPEG_DLL_PATH");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    match (os.as_str(), env.as_str()) {
+        ("linux", _) => {
+            let mut rpath = String::from("$ORIGIN/lib");
+            if let Ok(dir) = std::env::var("FFMPEG_DLL_PATH") {
+                rpath = format!("{rpath}:{dir}");
+            }
+            println!("cargo:rustc-link-arg-bins=-Wl,--enable-new-dtags,-rpath,{rpath}");
+        }
+        ("windows", "msvc") => {
+            for dll in FFMPEG_DLLS {
+                println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+            }
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        }
+        _ => {}
+    }
+}
