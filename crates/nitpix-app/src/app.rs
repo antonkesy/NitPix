@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use nitpix_core::{ColorRange, Matrix, Primaries, Transfer};
-use nitpix_gpu::metrics::MetricKernels;
 use nitpix_gpu::view::{Channel, DiffMode, ViewRenderer};
 use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
@@ -90,7 +89,7 @@ impl NitPixApp {
         }
         session.view.zoom = settings.zoom;
         session.pin = settings.pin;
-        let kernels = gpu.as_ref().map(|g| Arc::new(MetricKernels::new(&g.device, &g.queue)));
+        let kernels = gpu.as_ref().map(|g| Arc::new(metrics::Kernels::new(g)));
         Self {
             metrics: Metrics::new(kernels),
             graph_kind: metrics::Kind::PsnrY,

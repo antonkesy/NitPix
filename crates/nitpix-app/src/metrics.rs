@@ -1,7 +1,7 @@
 //! Metrics against the reference (R-18 to R-21, R-41): a background job decodes every source
 //! again on the copy path, pairs each reference frame with the frame every other source shows
-//! at the same time (D-14), and computes PSNR, SSIM and MS-SSIM on the GPU and, if asked, VMAF
-//! through libvmaf. Results stream to the UI frame by frame; VMAF arrives at the end.
+//! at the same time (D-14), and computes PSNR, SSIM, MS-SSIM and FLIP on the GPU and, if asked,
+//! VMAF through libvmaf. Results stream to the UI frame by frame; VMAF arrives at the end.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,11 +10,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui;
 use nitpix_core::{Frame, SourceTiming};
+use nitpix_gpu::display::DisplayConverter;
+use nitpix_gpu::flip::FlipKernels;
 use nitpix_gpu::metrics::MetricKernels;
 use nitpix_media::{OpenOptions, Source, Vmaf, VmafScores};
+use nitpix_metrics::flip::{self, Exposures};
 use nitpix_metrics::{Psnr, Ssim, components};
 
 use crate::session::Session;
+use crate::slot::{ColorOverride, Gpu};
 
 /// A region of interest in reference pixels (R-21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +48,8 @@ pub struct FrameMetrics {
     pub ssim: Ssim,
     /// `None` where MS-SSIM doesn't apply (RGB, too small); the reason is in [`SlotMetrics`].
     pub ms_ssim: Option<f64>,
+    /// Mean FLIP: LDR-FLIP, or HDR-FLIP for PQ and HLG references (D-78).
+    pub flip: Option<f64>,
 }
 
 /// Everything computed for one source against the reference.
@@ -61,8 +67,8 @@ pub struct SlotMetrics {
 #[derive(Clone, Debug, PartialEq)]
 struct JobKey {
     reference: usize,
-    /// Per slot: open id and frame offset.
-    slots: Vec<(u64, i64)>,
+    /// Per slot: open id, frame offset and color override.
+    slots: Vec<(u64, i64, ColorOverride)>,
     roi: Option<Roi>,
     vmaf: bool,
 }
@@ -96,11 +102,28 @@ pub struct Metrics {
     pub total: usize,
     key: Option<JobKey>,
     job: Option<Job>,
-    kernels: Option<Arc<MetricKernels>>,
+    kernels: Option<Arc<Kernels>>,
+}
+
+/// The GPU work a metrics job needs, created once.
+pub struct Kernels {
+    metrics: MetricKernels,
+    flip: FlipKernels,
+    gpu: Gpu,
+}
+
+impl Kernels {
+    pub fn new(gpu: &Gpu) -> Self {
+        Self {
+            metrics: MetricKernels::new(&gpu.device, &gpu.queue),
+            flip: FlipKernels::new(&gpu.device, &gpu.queue),
+            gpu: gpu.clone(),
+        }
+    }
 }
 
 impl Metrics {
-    pub fn new(kernels: Option<Arc<MetricKernels>>) -> Self {
+    pub fn new(kernels: Option<Arc<Kernels>>) -> Self {
         Self {
             enabled: true,
             vmaf: false,
@@ -126,7 +149,7 @@ impl Metrics {
             slots: session
                 .slots
                 .iter()
-                .map(|s| (s.id, s.timing.as_ref().map_or(0, SourceTiming::offset_frames)))
+                .map(|s| (s.id, s.timing.as_ref().map_or(0, SourceTiming::offset_frames), s.color_override()))
                 .collect(),
             roi: self.roi,
             vmaf: self.vmaf,
@@ -167,9 +190,10 @@ struct JobSource {
     path: PathBuf,
     options: OpenOptions,
     timing: SourceTiming,
+    color: ColorOverride,
 }
 
-fn start(session: &Session, key: &JobKey, kernels: Arc<MetricKernels>, ctx: egui::Context) -> Job {
+fn start(session: &Session, key: &JobKey, kernels: Arc<Kernels>, ctx: egui::Context) -> Job {
     let sources: Vec<JobSource> = session
         .slots
         .iter()
@@ -180,6 +204,7 @@ fn start(session: &Session, key: &JobKey, kernels: Arc<MetricKernels>, ctx: egui
             // The copy path: metrics need the decoded samples on the CPU.
             options: OpenOptions { zero_copy: false, ..s.options.clone() },
             timing: s.timing.clone().expect("checked by the caller"),
+            color: s.color_override(),
         })
         .collect();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -215,11 +240,19 @@ fn run(
     reference: usize,
     roi: Option<Roi>,
     vmaf: bool,
-    kernels: &MetricKernels,
+    kernels: &Kernels,
     cancel: &AtomicBool,
     send: &impl Fn(JobEvent),
 ) -> Result<(), String> {
     let open = |s: &JobSource| Source::open(&s.path, s.options.clone()).map_err(|e| e.to_string());
+    let converter = DisplayConverter::new(&kernels.gpu.device, &kernels.gpu.queue);
+    let ppd = flip::default_ppd();
+    // FLIP compares what is shown: the display path's linear light, in BT.709 (D-78).
+    let linear = |frame: &Frame, color: &ColorOverride| {
+        let display = converter.convert(frame, &color.apply(frame.color))?;
+        let rgb = kernels.flip.from_working(&display.working_view, frame.width, frame.height);
+        Some((rgb, display.conversion.is_hdr()))
+    };
     let reference = &sources[reference];
     let mut ref_source = open(reference)?;
     let ref_size = (ref_source.info().video.width, ref_source.info().video.height);
@@ -260,16 +293,29 @@ fn run(
         }
         let ref_frame = crop(ref_source.frame(n).map_err(|e| e.to_string())?.frame)?;
         let ref_components = components(&ref_frame).map_err(|e| e.to_string())?;
-        let ref_gpu = kernels.upload(&ref_components);
+        let ref_gpu = kernels.metrics.upload(&ref_components);
+        let ref_linear = linear(&ref_frame, &reference.color);
+        let exposures = match &ref_linear {
+            Some((rgb, true)) => Some(Exposures::of(&kernels.flip.download(rgb))),
+            _ => None,
+        };
         let t = reference.timing.time_of(n);
         for c in compared.iter_mut().filter(|c| !c.failed) {
+            let color = sources.iter().find(|s| s.slot == c.slot).map_or_else(ColorOverride::default, |s| s.color);
             let result = (|| -> Result<FrameMetrics, String> {
                 let frame = crop(c.source.frame(c.timing.frame_at(t)).map_err(|e| e.to_string())?.frame)?;
-                let gpu = kernels.upload(&components(&frame).map_err(|e| e.to_string())?);
-                let psnr = kernels.psnr(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
-                let ssim = kernels.ssim(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
+                let gpu = kernels.metrics.upload(&components(&frame).map_err(|e| e.to_string())?);
+                let psnr = kernels.metrics.psnr(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
+                let ssim = kernels.metrics.ssim(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
+                let flip = match (&ref_linear, linear(&frame, &color)) {
+                    (Some((r, _)), Some((d, _))) => Some(match exposures {
+                        Some(e) => kernels.flip.hdr(r, &d, ppd, e),
+                        None => kernels.flip.ldr(r, &d, ppd),
+                    }),
+                    _ => None,
+                };
                 let ms_ssim = if c.ms_ssim {
-                    match kernels.ms_ssim(&ref_gpu, &gpu) {
+                    match kernels.metrics.ms_ssim(&ref_gpu, &gpu) {
                         Ok(v) => Some(v),
                         Err(e) => {
                             c.ms_ssim = false;
@@ -292,7 +338,7 @@ fn run(
                     c.vmaf = None;
                     send(JobEvent::Vmaf { slot: c.slot, result: Err(e.to_string()) });
                 }
-                Ok(FrameMetrics { psnr, ssim, ms_ssim })
+                Ok(FrameMetrics { psnr, ssim, ms_ssim, flip })
             })();
             match result {
                 Ok(metrics) => send(JobEvent::Frame { slot: c.slot, frame: n, metrics: Box::new(metrics) }),
@@ -319,11 +365,12 @@ pub enum Kind {
     PsnrAvg,
     Ssim,
     MsSsim,
+    Flip,
     Vmaf,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::PsnrY, Kind::PsnrAvg, Kind::Ssim, Kind::MsSsim, Kind::Vmaf];
+    pub const ALL: [Kind; 6] = [Kind::PsnrY, Kind::PsnrAvg, Kind::Ssim, Kind::MsSsim, Kind::Flip, Kind::Vmaf];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -331,6 +378,7 @@ impl Kind {
             Kind::PsnrAvg => "PSNR (all components)",
             Kind::Ssim => "SSIM (All)",
             Kind::MsSsim => "MS-SSIM",
+            Kind::Flip => "FLIP (mean, lower is better)",
             Kind::Vmaf => "VMAF",
         }
     }
@@ -341,6 +389,7 @@ impl Kind {
             Kind::PsnrAvg => "PSNR avg",
             Kind::Ssim => "SSIM",
             Kind::MsSsim => "MS-SSIM",
+            Kind::Flip => "FLIP",
             Kind::Vmaf => "VMAF",
         }
     }
@@ -356,6 +405,7 @@ impl Kind {
                     Kind::PsnrAvg => Some(f.psnr.psnr_avg()),
                     Kind::Ssim => Some(f.ssim.all()),
                     Kind::MsSsim => f.ms_ssim,
+                    Kind::Flip => f.flip,
                     Kind::Vmaf => unreachable!(),
                 }
             }

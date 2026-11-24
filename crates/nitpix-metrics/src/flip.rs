@@ -27,9 +27,10 @@ pub fn default_ppd() -> f32 {
 }
 
 // Constants of the FLIP paper.
+/// Share of the color error range below `pccmax` (`gpc`) and what it maps to (`gpt`).
+pub const GPC: f32 = 0.4;
+pub const GPT: f32 = 0.95;
 const GQC: f32 = 0.7;
-const GPC: f32 = 0.4;
-const GPT: f32 = 0.95;
 const GW: f32 = 0.082;
 const GQF: f32 = 0.5;
 
@@ -90,7 +91,8 @@ fn hyab(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).abs() + ((a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])).sqrt()
 }
 
-fn max_distance() -> f32 {
+/// The largest color difference FLIP expects (green vs. blue), after the `gqc` power.
+pub fn max_distance() -> f32 {
     let hunted = |lab: [f32; 3]| [lab[0], hunt(lab[0], lab[1]), hunt(lab[0], lab[2])];
     let green = hunted(xyz_to_lab(linear_rgb_to_xyz([0.0, 1.0, 0.0])));
     let blue = hunted(xyz_to_lab(linear_rgb_to_xyz([0.0, 0.0, 1.0])));
@@ -108,7 +110,7 @@ fn gaussian_sqrt(x2: f32, a: f32, b: f32) -> f32 {
 }
 
 /// The CSF filters: (Y, Cx) and the two separated Cz Gaussians, per tap.
-pub(crate) fn spatial_filters(ppd: f32) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+pub fn spatial_filters(ppd: f32) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
     let (a1, b1) = ([1.0f32, 1.0, 34.1], [0.0047f32, 0.0053, 0.04]);
     let (a2, b2) = ([0.0f32, 0.0, 13.5], [1.0e-5f32, 1.0e-5, 0.025]);
     let max_b = b1[0].max(b1[1]).max(b1[2].max(b2[0])).max(b2[1].max(b2[2]));
@@ -135,7 +137,7 @@ pub(crate) fn spatial_filters(ppd: f32) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
 }
 
 /// Gaussian, its first and its second derivative, normalized as FLIP does.
-pub(crate) fn feature_filter(ppd: f32) -> Vec<[f32; 3]> {
+pub fn feature_filter(ppd: f32) -> Vec<[f32; 3]> {
     let sd = 0.5 * GW * ppd;
     let radius = (3.0 * sd).ceil() as i32;
     let gaussian = |x: f32| (-(x * x) / (2.0 * sd * sd)).exp();
@@ -298,6 +300,11 @@ pub struct Exposures {
 impl Exposures {
     /// As FLIP computes them for ACES: from the brightest pixel to the median luminance.
     pub fn of(reference: &RgbImage) -> Self {
+        Self::from_luminance(reference.px.iter().map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).collect())
+    }
+
+    /// The same from the reference's luminance values.
+    pub fn from_luminance(mut luminance: Vec<f32>) -> Self {
         let t = 0.85f32;
         let (a, b, c) = (ACES[0] - t * ACES[3], ACES[1] - t * ACES[4], ACES[2] - t * ACES[5]);
         let x_max = if a == 0.0 {
@@ -306,8 +313,6 @@ impl Exposures {
             let d1 = -0.5 * (b / a);
             d1 + ((d1 * d1) - (c / a)).sqrt()
         };
-        let mut luminance: Vec<f32> =
-            reference.px.iter().map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).collect();
         let y_max = luminance.iter().copied().fold(-1e30f32, f32::max);
         let mid = luminance.len() / 2;
         let median = *luminance.select_nth_unstable_by(mid, f32::total_cmp).1;

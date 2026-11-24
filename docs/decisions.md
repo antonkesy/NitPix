@@ -470,3 +470,11 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - LDR-FLIP uses FLIP's default 67 PPD. HDR-FLIP uses ACES and FLIP's automatic exposure range from the reference.
   - **Reference data:** running NVIDIA's tool isn't needed. Its own test (`src/tests/test.py`) records the expected means for its sample images (LDR 0.159693, HDR 0.283547), and the port reproduces both exactly.
   - The sample images are too big for `testdata/`. `cargo xtask fetch-flip-images` downloads them from the pinned commit into `.flip/`, checksum-verified, and `cargo xtask ci` does it too. Without them the test is skipped.
+
+### D-78 · FLIP and PSNR-RGB inputs · Default
+- **FLIP input:** what the view shows before display encoding. That is the display path's linear light (D-62), converted to BT.709 primaries, with colors outside BT.709 clamped to 0. Each source's color override (R-16) applies.
+  - SDR sources get LDR-FLIP, which clamps to [0, 1].
+  - When the reference is PQ or HLG, HDR-FLIP runs with ACES and FLIP's exposure range from the reference frame; 1.0 = reference white (D-62).
+  - PPD is FLIP's default, 67.
+  - Through this path (f16 working texture) NVIDIA's sample images give LDR 0.159671 and HDR 0.283547, within N-05.
+- **PSNR-RGB (R-18), superseding part of D-04:** for RGB sources, NitPix reports per-component PSNR (R, G, B and their average), as FFmpeg does. For YUV sources it reports PSNR on the coded Y, U and V, and no RGB PSNR. A YUV→RGB step would mix the codec's error with the rounding of a conversion the sources never went through; FLIP covers the visible RGB difference.

@@ -7,6 +7,7 @@
 
 mod context;
 pub mod display;
+pub mod flip;
 pub mod inspect;
 #[allow(unsafe_code)]
 pub mod interop;
