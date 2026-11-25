@@ -113,7 +113,7 @@ pub fn run(args: &[String]) -> Result<()> {
             crate::remote::ps_quote(&stage.display().to_string()),
             crate::remote::ps_quote(&archive.display().to_string())
         );
-        run_cmd(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))?;
+        run_cmd(&mut crate::tools::powershell(&script))?;
     } else {
         run_cmd(Command::new("tar").current_dir(&out).args(["-c", "-z", "-f"]).arg(&archive).arg(&name))?;
     }

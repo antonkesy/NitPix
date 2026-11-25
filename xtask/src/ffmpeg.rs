@@ -167,7 +167,7 @@ pub(crate) fn sha256(path: &Path) -> Result<String> {
             "(Get-FileHash -Algorithm SHA256 -LiteralPath {}).Hash",
             crate::remote::ps_quote(&path.display().to_string())
         );
-        Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output()
+        crate::tools::powershell(&script).output()
     } else {
         Command::new("sha256sum").arg(path).output()
     }

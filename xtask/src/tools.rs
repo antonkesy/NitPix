@@ -12,6 +12,15 @@ pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask has a parent directory").to_path_buf()
 }
 
+/// Windows PowerShell (5.1) for a `-Command` script. Started from PowerShell 7 (as on GitHub's
+/// Windows runners) it would inherit 7's `PSModulePath` and fail to load its own modules
+/// (`Get-FileHash` "not recognized"), so that variable is cleared.
+pub fn powershell(script: &str) -> Command {
+    let mut cmd = Command::new("powershell");
+    cmd.env_remove("PSModulePath").args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd
+}
+
 pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
