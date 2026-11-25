@@ -281,7 +281,8 @@ mod tests {
             nitpix_session: VERSION,
             sources: vec![
                 SourceEntry {
-                    path: "/media/a.mkv".into(),
+                    // Absolute on every platform (`/media/a.mkv` has no drive on Windows).
+                    path: std::env::temp_dir().join("a.mkv"),
                     raw: None,
                     offset_frames: 0,
                     align_scale: 1.0,
