@@ -115,7 +115,9 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn open(codecpar: &AVCodecParameters, hw: HwDecode) -> Result<Self, Error> {
+    /// `codec_data`: export quantizers and motion vectors with each frame (R-49); only software
+    /// decoders do, so the caller passes `HwDecode::Off` with it.
+    pub fn open(codecpar: &AVCodecParameters, hw: HwDecode, codec_data: bool) -> Result<Self, Error> {
         let codec = AVCodec::find_decoder(codecpar.codec_id)
             .ok_or_else(|| Error::Decode(format!("no decoder for codec id {}", codecpar.codec_id)))?;
         let codec_name = codec.name().to_string_lossy().into_owned();
@@ -128,6 +130,10 @@ impl Decoder {
                 let raw = ctx.as_mut_ptr();
                 (*raw).thread_count = 0; // auto
                 (*raw).get_format = Some(get_format);
+                if codec_data {
+                    (*raw).export_side_data |=
+                        (ffi::AV_CODEC_EXPORT_DATA_MVS | ffi::AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS) as i32;
+                }
             }
             Ok(ctx)
         };
@@ -349,6 +355,68 @@ unsafe fn device_api(ctx: *const ffi::AVCodecContext) -> Option<HwApi> {
 pub(crate) fn picture_type(t: ffi::AVPictureType) -> char {
     // SAFETY: av_get_picture_type_char accepts any value and returns a plain char.
     char::from(unsafe { ffi::av_get_picture_type_char(t) } as u8)
+}
+
+/// The quantizers and motion vectors a decoder exported with a frame (R-49), if any.
+pub(crate) fn codec_data(frame: &ffi::AVFrame) -> Option<nitpix_core::CodecData> {
+    use nitpix_core::{CodecData, MotionVector, QpBlock, QpMap, QpScale};
+    let side_data = |kind| {
+        // SAFETY: the frame is valid; the result is NULL or side data owned by the frame.
+        let sd = unsafe { ffi::av_frame_get_side_data(frame, kind) };
+        // SAFETY: non-NULL side data has `size` valid bytes at `data`.
+        (!sd.is_null()).then(|| unsafe { ((*sd).data, (*sd).size) })
+    };
+    let qp = side_data(ffi::AV_FRAME_DATA_VIDEO_ENC_PARAMS).and_then(|(data, size)| {
+        if size < std::mem::size_of::<ffi::AVVideoEncParams>() {
+            return None;
+        }
+        // SAFETY: side data of this type is an AVVideoEncParams (FFmpeg aligns side data).
+        let par = unsafe { &*(data as *const ffi::AVVideoEncParams) };
+        let scale = match par.type_ {
+            ffi::AV_VIDEO_ENC_PARAMS_H264 => QpScale::H264,
+            ffi::AV_VIDEO_ENC_PARAMS_VP9 => QpScale::QIndex,
+            ffi::AV_VIDEO_ENC_PARAMS_MPEG2 => QpScale::Mpeg2,
+            _ => return None,
+        };
+        let blocks = (0..par.nb_blocks as usize)
+            .filter_map(|i| {
+                let offset = par.blocks_offset + i * par.block_size;
+                if offset + std::mem::size_of::<ffi::AVVideoBlockParams>() > size {
+                    return None;
+                }
+                // SAFETY: in bounds (checked above); as av_video_enc_params_block computes it.
+                let b = unsafe { std::ptr::read_unaligned(data.add(offset) as *const ffi::AVVideoBlockParams) };
+                Some(QpBlock {
+                    x: b.src_x.max(0) as u32,
+                    y: b.src_y.max(0) as u32,
+                    w: b.w.max(0) as u32,
+                    h: b.h.max(0) as u32,
+                    qp: par.qp + b.delta_qp,
+                })
+            })
+            .collect();
+        Some(QpMap { scale, frame_qp: par.qp, blocks })
+    });
+    let motion = side_data(ffi::AV_FRAME_DATA_MOTION_VECTORS).map(|(data, size)| {
+        let n = size / std::mem::size_of::<ffi::AVMotionVector>();
+        (0..n)
+            .map(|i| {
+                // SAFETY: the side data is an array of `n` AVMotionVector.
+                let mv = unsafe { std::ptr::read_unaligned((data as *const ffi::AVMotionVector).add(i)) };
+                let scale = f32::from(mv.motion_scale.max(1));
+                let dst = [f32::from(mv.dst_x), f32::from(mv.dst_y)];
+                MotionVector {
+                    direction: mv.source.signum() as i8,
+                    w: mv.w,
+                    h: mv.h,
+                    // FFmpeg: src = dst + motion / motion_scale, with sub-pixel precision.
+                    src: [dst[0] + mv.motion_x as f32 / scale, dst[1] + mv.motion_y as f32 / scale],
+                    dst,
+                }
+            })
+            .collect()
+    });
+    (qp.is_some() || motion.is_some()).then_some(CodecData { qp, motion })
 }
 
 /// Names of the side data attached to a frame (R-37).

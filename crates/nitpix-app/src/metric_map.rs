@@ -128,7 +128,8 @@ fn wanted(session: &Session) -> Option<Key> {
             frame: slot.shown.as_ref()?.frame.meta.number,
         })
     };
-    Some(Key { mode: session.diff.mode, a: side(session.reference)?, b: side(session.diff_other()?)? })
+    let (a, b) = session.diff_pair()?;
+    Some(Key { mode: session.diff.mode, a: side(a)?, b: side(b)? })
 }
 
 fn work(requests: &Receiver<Key>, results: &Sender<Outcome>, kernels: &Kernels, ctx: &egui::Context) {

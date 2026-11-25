@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod bitstream;
+mod codec_overlay;
 mod export;
 mod info_panel;
 mod inspector;
@@ -24,7 +26,7 @@ use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
-    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split|diff] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts] [--scopes histogram|waveform|parade|vectorscope|error]
+    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|stacked|grid|split|diff] [--zoom <f>] [--pin x,y] [--loupe] [--overlay qp,mv] [--play] [--cycle-layouts] [--scopes histogram|waveform|parade|vectorscope|error] [--bitstream framesize|bitrate]
               [--session <file>] [--exit-after-frames <n> [--save-session <file>] [--screenshot[-window] <file.png>]
               [--export-metrics <file.csv|json>]] [FILE...]   (up to four files)";
 
@@ -46,6 +48,9 @@ fn parse_args() -> Result<app::Settings> {
         cycle_layouts: false,
         zoom: None,
         pin: None,
+        loupe: false,
+        bitstream: None,
+        codec_overlay: codec_overlay::CodecOverlay::default(),
     };
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -69,6 +74,12 @@ fn parse_args() -> Result<app::Settings> {
                 let kind = scopes_ui::ScopeKind::ALL.into_iter().find(|k| format!("{k:?}").to_lowercase() == name);
                 settings.scopes = Some(kind.with_context(|| format!("unknown scope `{name}`\n{USAGE}"))?);
             }
+            Some("--bitstream") => {
+                let name = args.next().context("--bitstream needs a kind")?;
+                let name = name.to_string_lossy().to_lowercase();
+                let kind = bitstream::BitstreamKind::ALL.into_iter().find(|k| format!("{k:?}").to_lowercase() == name);
+                settings.bitstream = Some(kind.with_context(|| format!("unknown bitstream graph `{name}`\n{USAGE}"))?);
+            }
             Some("--screenshot-window") => {
                 settings.screenshot_window = Some(args.next().context("--screenshot-window needs a file")?.into());
             }
@@ -77,6 +88,17 @@ fn parse_args() -> Result<app::Settings> {
             }
             Some("--play") => settings.play = true,
             Some("--cycle-layouts") => settings.cycle_layouts = true,
+            Some("--loupe") => settings.loupe = true,
+            Some("--overlay") => {
+                let list = args.next().context("--overlay needs qp, mv or qp,mv")?;
+                for name in list.to_string_lossy().split(',') {
+                    match name.trim() {
+                        "qp" => settings.codec_overlay.qp = true,
+                        "mv" => settings.codec_overlay.motion = true,
+                        other => anyhow::bail!("unknown overlay `{other}`\n{USAGE}"),
+                    }
+                }
+            }
             Some("--pin") => {
                 let p = args.next().context("--pin needs x,y")?;
                 let p = p.to_string_lossy();
@@ -93,6 +115,7 @@ fn parse_args() -> Result<app::Settings> {
                 settings.layout = Some(match name.to_string_lossy().as_ref() {
                     "single" => session::Layout::Single,
                     "side" => session::Layout::SideBySide,
+                    "stacked" => session::Layout::Stacked,
                     "grid" => session::Layout::Grid,
                     "split" => session::Layout::Split,
                     "diff" => session::Layout::Difference,

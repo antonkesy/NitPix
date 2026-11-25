@@ -120,5 +120,7 @@ pub struct FrameMeta {
     pub packet_size: Option<u32>,
     /// Names of the frame's side data, e.g. `Mastering display metadata`.
     pub side_data: Vec<String>,
+    /// Quantizers and motion vectors, when the source was opened to export them (R-49).
+    pub codec_data: Option<std::sync::Arc<nitpix_core::CodecData>>,
     pub color: ColorInfo,
 }

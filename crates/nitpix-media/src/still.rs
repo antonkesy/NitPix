@@ -60,6 +60,7 @@ impl Still {
             key_frame: true,
             packet_size: None,
             side_data: Vec::new(),
+            codec_data: None,
             color,
         };
         let info = media_info(path, &codec, &frame);

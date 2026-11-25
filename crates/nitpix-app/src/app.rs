@@ -9,6 +9,8 @@ use nitpix_core::{ColorRange, Matrix, Primaries, Transfer};
 use nitpix_gpu::view::{Channel, DiffMode, ViewRenderer};
 use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
+use crate::bitstream::{self, BitstreamKind};
+use crate::codec_overlay::{self, CodecOverlay};
 use crate::export;
 use crate::info_panel;
 use crate::inspector::{self, InspectorState};
@@ -16,7 +18,7 @@ use crate::metric_map::MapWorker;
 use crate::metrics::{self, Metrics};
 use crate::raw_dialog::{self, DialogResult, RawDialog};
 use crate::scopes_ui::ScopesPanel;
-use crate::session::{Layout, MAX_SLOTS, Session, SharedView, SplitKind};
+use crate::session::{self, Layout, MAX_SLOTS, Session, SharedView, SplitKind};
 use crate::session_file::SessionFile;
 use crate::shortcuts::{self, Action};
 use crate::slot::{ColorOverride, Gpu};
@@ -42,6 +44,12 @@ pub struct Settings {
     pub zoom: Option<f32>,
     /// Pin the inspector to this reference position (scripted inspector check).
     pub pin: Option<[f32; 2]>,
+    /// Start with the loupe on (R-46).
+    pub loupe: bool,
+    /// Start with these codec overlays (R-49).
+    pub codec_overlay: CodecOverlay,
+    /// Open the Bitstream tab with this graph (R-48).
+    pub bitstream: Option<BitstreamKind>,
     /// Open this session file at start (R-23).
     pub session: Option<PathBuf>,
     /// With `exit_after_frames`: save the session, a screenshot of the views and the metrics
@@ -59,6 +67,7 @@ pub struct Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BottomTab {
     Graph,
+    Bitstream,
     Scopes,
 }
 
@@ -104,6 +113,8 @@ pub struct NitPixApp {
     /// Slot "Open" targets; `slots.len()` means a new slot.
     open_target: usize,
     software_decode: bool,
+    /// QP and motion-vector overlays (R-49).
+    codec_overlay: CodecOverlay,
     /// Import hardware frames without a copy (M3a): the GPU supports it and it isn't turned off.
     zero_copy: bool,
     frames: u64,
@@ -114,6 +125,7 @@ pub struct NitPixApp {
     scopes: ScopesPanel,
     metric_map: MapWorker,
     bottom_tab: BottomTab,
+    bitstream_kind: BitstreamKind,
     help: bool,
     file_dialog: Option<FileDialog>,
     /// The last file operation's outcome, shown in the top bar for a while.
@@ -165,7 +177,12 @@ impl NitPixApp {
                 }
                 panel
             },
-            bottom_tab: if settings.scopes.is_some() { BottomTab::Scopes } else { BottomTab::Graph },
+            bitstream_kind: settings.bitstream.unwrap_or(BitstreamKind::FrameSize),
+            bottom_tab: match (settings.scopes, settings.bitstream) {
+                (Some(_), _) => BottomTab::Scopes,
+                (None, Some(_)) => BottomTab::Bitstream,
+                (None, None) => BottomTab::Graph,
+            },
             help: false,
             file_dialog: None,
             status: None,
@@ -176,13 +193,14 @@ impl NitPixApp {
             adapter,
             ffmpeg,
             session,
-            views: ViewsState::default(),
+            views: ViewsState::new(settings.loupe),
             hover: None,
             inspector: InspectorState::default(),
             raw_dialog: None,
             path_input: String::new(),
             open_target: 0,
             software_decode: settings.software_decode,
+            codec_overlay: settings.codec_overlay,
             zero_copy,
             frames: 0,
             settings,
@@ -191,8 +209,19 @@ impl NitPixApp {
     }
 
     fn options(&self, raw: Option<RawVideoOptions>) -> OpenOptions {
-        let hw = if self.software_decode { HwDecode::Off } else { HwDecode::Auto };
-        OpenOptions { hw, raw, zero_copy: self.zero_copy && !self.software_decode, ..Default::default() }
+        self.options_fn()(raw)
+    }
+
+    /// How files are opened, as a function that doesn't borrow the app.
+    fn options_fn(&self) -> impl Fn(Option<RawVideoOptions>) -> OpenOptions + use<> {
+        // The codec overlays need software decoding (D-89).
+        let codec_data = self.codec_overlay.any();
+        let software = self.software_decode || codec_data;
+        let zero_copy = self.zero_copy && !software;
+        move |raw| {
+            let hw = if software { HwDecode::Off } else { HwDecode::Auto };
+            OpenOptions { hw, raw, zero_copy, codec_data, ..Default::default() }
+        }
     }
 
     /// Opens `path` into slot `target` (or a new slot), asking for raw video parameters first.
@@ -217,10 +246,9 @@ impl NitPixApp {
     }
 
     fn reopen_all(&mut self, ctx: &egui::Context) {
-        let paths: Vec<PathBuf> = self.session.slots.iter().map(|s| s.path.clone()).collect();
-        for (i, path) in paths.into_iter().enumerate() {
-            self.open(i, path, ctx);
-        }
+        let Some(gpu) = self.gpu.clone() else { return };
+        let options = self.options_fn();
+        self.session.reopen_all(|old| options(old.raw), &gpu, ctx);
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
@@ -248,6 +276,15 @@ impl NitPixApp {
                 s.layout = layout;
                 self.settings.layout = None;
             }
+            Action::Swap => match s.layout {
+                Layout::Split => (s.split.a, s.split.b) = (s.split.b, s.split.a),
+                Layout::Difference => s.diff.swapped = !s.diff.swapped,
+                _ => {}
+            },
+            Action::Faster => s.step_speed(1),
+            Action::Slower => s.step_speed(-1),
+            Action::NormalSpeed => s.set_speed(1.0),
+            Action::ToggleLoupe => self.views.loupe = !self.views.loupe,
             Action::NextSplitKind => {
                 let i = SplitKind::ALL.iter().position(|k| *k == s.split.kind).unwrap_or(0);
                 s.split.kind = SplitKind::ALL[(i + 1) % SplitKind::ALL.len()];
@@ -364,6 +401,8 @@ impl NitPixApp {
         s.diff.other = file.difference.other;
         s.diff.mode = file.diff_mode().unwrap_or(s.diff.mode);
         s.diff.amplify = file.difference.amplify;
+        s.diff.swapped = file.difference.swapped;
+        s.set_speed(file.speed);
         s.view = SharedView { zoom: file.view.zoom, center: file.view.center };
         (s.loop_a, s.loop_b, s.looping) = (file.loop_a, file.loop_b, file.looping);
         s.display.channel = file.channel().unwrap_or(s.display.channel);
@@ -542,6 +581,17 @@ impl NitPixApp {
                 d.exposure_ev = 0.0;
             }
         });
+        ui.horizontal(|ui| {
+            let before = self.codec_overlay;
+            ui.label("Codec overlay").on_hover_text(codec_overlay::support());
+            ui.toggle_value(&mut self.codec_overlay.qp, "QP");
+            ui.toggle_value(&mut self.codec_overlay.motion, "Motion vectors");
+            // Turning the overlays on or off reopens the files with or without the export.
+            if before.any() != self.codec_overlay.any() {
+                self.reopen_all(ui.ctx());
+            }
+        });
+        let d = &mut self.session.display;
         ui.checkbox(&mut d.tone_map, "Tone map HDR to SDR").on_hover_text(
             "PQ and HLG sources: the mastering peak (else MaxCLL, else 1000 cd/m²) maps to display white",
         );
@@ -558,12 +608,21 @@ impl NitPixApp {
             return;
         };
         ui.horizontal(|ui| {
-            ui.label(format!("Difference: {} −", s.reference + 1));
+            let reference = format!("{}", s.reference + 1);
+            if s.diff.swapped {
+                ui.label("Difference:");
+            } else {
+                ui.label(format!("Difference: {reference} −"));
+            }
             egui::ComboBox::from_id_salt("diff other").selected_text(format!("{}", other + 1)).show_ui(ui, |ui| {
                 for i in (0..s.slots.len()).filter(|&i| i != s.reference) {
                     ui.selectable_value(&mut s.diff.other, i, format!("{} {}", i + 1, s.slots[i].name()));
                 }
             });
+            if s.diff.swapped {
+                ui.label(format!("− {reference}"));
+            }
+            ui.toggle_value(&mut s.diff.swapped, "⇄").on_hover_text("Swap the order (X)");
         });
         ui.horizontal_wrapped(|ui| {
             for mode in DiffMode::ALL {
@@ -666,9 +725,11 @@ impl NitPixApp {
             let current = s.reference_frame().unwrap_or(0);
             let mut target = current;
             ui.spacing_mut().slider_width = ui.available_width() - 16.0;
-            if ui.add(egui::Slider::new(&mut target, 0..=count - 1).show_value(false)).changed() {
+            let slider = ui.add(egui::Slider::new(&mut target, 0..=count - 1).show_value(false));
+            if slider.changed() {
                 s.seek_frame(target);
             }
+            bitstream::keyframe_strip(ui, s, slider.rect);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("|<").on_hover_text("Start (Home)").clicked() {
                     s.seek(s.range().0);
@@ -685,8 +746,25 @@ impl NitPixApp {
                 if ui.button(">|").on_hover_text("End (End)").clicked() {
                     s.seek(s.range().1);
                 }
+                let speed = s.speed();
+                let label = |v: f64| if v < 1.0 { format!("1/{:.0}×", 1.0 / v) } else { format!("{v:.0}×") };
+                egui::ComboBox::from_id_salt("speed")
+                    .width(56.0)
+                    .selected_text(label(speed))
+                    .show_ui(ui, |ui| {
+                        for v in session::SPEEDS {
+                            if ui.selectable_label(v == speed, label(v)).clicked() {
+                                s.set_speed(v);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Playback speed (, and . step it, / resets)");
                 ui.separator();
-                ui.monospace(format!("ref frame {current} / {}  {:.3} s", count - 1, s.time));
+                // The shown reference frame's picture type (I, P, B), from the decoder (R-48).
+                let picture = s.reference().and_then(|r| r.shown.as_ref()).map_or('?', |f| f.frame.meta.picture_type);
+                ui.monospace(format!("ref frame {current} / {} {picture}  {:.3} s", count - 1, s.time))
+                    .on_hover_text("Frame number, picture type, time; keyframes are marked under the timeline");
                 ui.separator();
                 if ui.button("Set A").clicked() {
                     s.loop_a = Some(s.time);
@@ -767,6 +845,7 @@ impl eframe::App for NitPixApp {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.bottom_tab, BottomTab::Graph, "Metric graph");
                     ui.selectable_value(&mut self.bottom_tab, BottomTab::Scopes, "Scopes");
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Bitstream, "Bitstream");
                 });
                 match self.bottom_tab {
                     BottomTab::Graph if self.metrics.enabled && self.session.slots.len() >= 2 => {
@@ -775,6 +854,7 @@ impl eframe::App for NitPixApp {
                     BottomTab::Graph => {
                         ui.weak("Open a second source and turn on metrics to see the graph.");
                     }
+                    BottomTab::Bitstream => bitstream::ui(ui, &mut self.session, &mut self.bitstream_kind),
                     BottomTab::Scopes => {
                         self.scopes.update(&self.session, self.metrics.roi, ui.ctx());
                         self.scopes.ui(ui, &self.session);
@@ -785,7 +865,14 @@ impl eframe::App for NitPixApp {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.views_rect = ui.available_rect_before_wrap();
             let map = self.metric_map.update(&self.session);
-            let output = views::show(ui, &mut self.session, &mut self.views, &mut self.metrics.roi, map.as_ref());
+            let output = views::show(
+                ui,
+                &mut self.session,
+                &mut self.views,
+                &mut self.metrics.roi,
+                map.as_ref(),
+                self.codec_overlay,
+            );
             self.view_zoom = output.zoom;
             self.hover = output.hover;
             if let Some((target, path)) = output.dropped {

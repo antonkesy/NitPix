@@ -17,6 +17,13 @@ pub enum Action {
     Reference(usize),
     Layout(Layout),
     NextSplitKind,
+    /// Swap the split's sides or the difference's order (R-47).
+    Swap,
+    Faster,
+    Slower,
+    NormalSpeed,
+    /// Show the loupe while the key is held (R-46).
+    ToggleLoupe,
     Fit,
     Native,
     ZoomIn,
@@ -69,6 +76,9 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
             key(Key::CloseBracket, "]", Action::LoopB, "set loop end B"),
             key(Key::L, "L", Action::ToggleLoop, "loop on / off"),
             with(Modifiers::SHIFT, Key::L, "Shift+L", Action::ClearLoop, "clear A and B"),
+            key(Key::Period, ".", Action::Faster, "faster (up to 8×)"),
+            key(Key::Comma, ",", Action::Slower, "slower (down to 1/8×)"),
+            key(Key::Slash, "/", Action::NormalSpeed, "normal speed"),
         ],
     ),
     (
@@ -89,10 +99,13 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
         &[
             key(Key::S, "S", Action::Layout(Layout::Single), "single"),
             key(Key::B, "B", Action::Layout(Layout::SideBySide), "side by side"),
+            with(Modifiers::SHIFT, Key::B, "Shift+B", Action::Layout(Layout::Stacked), "stacked"),
             key(Key::G, "G", Action::Layout(Layout::Grid), "2×2 grid"),
             key(Key::P, "P", Action::Layout(Layout::Split), "split"),
             key(Key::D, "D", Action::Layout(Layout::Difference), "difference"),
             key(Key::V, "V", Action::NextSplitKind, "split: vertical / horizontal / diagonal"),
+            key(Key::X, "X", Action::Swap, "swap split sides / difference order"),
+            key(Key::M, "M", Action::ToggleLoupe, "loupe on / off (or hold Alt)"),
             key(Key::F, "F", Action::Fit, "fit"),
             key(Key::N, "N", Action::Native, "1:1"),
             key(Key::Plus, "+", Action::ZoomIn, "zoom in"),

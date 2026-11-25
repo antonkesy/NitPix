@@ -9,7 +9,7 @@ use eframe::egui;
 use nitpix_core::colorimetry::HDR_WHITE_NITS;
 use nitpix_core::{ColorInfo, ColorRange, GpuHandle, Matrix, Primaries, SourceTiming, Transfer};
 use nitpix_gpu::display::{DisplayConverter, DisplayTexture};
-use nitpix_media::{Command, DecodedFrame, Event, MediaInfo, OpenOptions, SourceWorker};
+use nitpix_media::{Command, DecodedFrame, Event, FrameIndex, MediaInfo, OpenOptions, SourceWorker};
 
 /// Frames kept ready for display while playing; the decode thread's own queue holds more.
 const PLAYBACK_BUFFER: usize = 3;
@@ -77,6 +77,8 @@ pub struct Slot {
     pub pending_offset: Option<i64>,
     pub info: Option<MediaInfo>,
     pub timing: Option<SourceTiming>,
+    /// Every frame's packet size and key flag (R-48).
+    pub index: Option<Arc<FrameIndex>>,
     pub error: Option<String>,
     pub shown: Option<Shown>,
     pub align: Align,
@@ -116,6 +118,7 @@ impl Slot {
             pending_offset: None,
             info: None,
             timing: None,
+            index: None,
             error: None,
             shown: None,
             align: Align::default(),
@@ -214,6 +217,7 @@ impl Slot {
                         timing.set_offset_frames(offset);
                     }
                     self.timing = Some(timing);
+                    self.index = Some(index);
                     self.info = Some(*info);
                     opened = true;
                 }

@@ -105,10 +105,10 @@ impl ScopesPanel {
                 self.key = Some(key);
             }
         }
-        // The difference layout: histogram of |reference − other| in code steps.
+        // The difference layout: histogram of |a − b| in code steps.
         if session.layout == Layout::Difference
-            && let Some(other) = session.diff_other()
-            && let (Some(a), Some(b)) = (session.reference(), session.slots.get(other))
+            && let Some((a, b)) = session.diff_pair()
+            && let (Some(a), Some(b)) = (session.slots.get(a), session.slots.get(b))
             && let (Some(sa), Some(sb), Some(size)) = (&a.shown, &b.shown, a.size())
             && b.size() == Some(size)
         {

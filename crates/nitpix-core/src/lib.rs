@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod codec_data;
 pub mod color;
 pub mod colorimetry;
 pub mod error;
@@ -16,6 +17,7 @@ pub mod hw;
 pub mod time;
 pub mod timeline;
 
+pub use codec_data::{CodecData, MotionVector, QpBlock, QpMap, QpScale};
 pub use color::{ChromaLocation, ColorInfo, ColorRange, Matrix, Primaries, Transfer};
 pub use error::{Error, Result};
 pub use format::PixelFormat;

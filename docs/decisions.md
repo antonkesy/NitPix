@@ -555,3 +555,24 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - **SSIM:** the first component (Y, or R for RGB), one value per 8×8 window on FFmpeg's 4-pixel grid, shown as 1 − SSIM on the heat scale (amplify applies). Each pixel takes its nearest window.
   - **FLIP:** one value per pixel, LDR or HDR as for the metric, with FLIP's magma colormap as in NVIDIA's tool.
   - Newer requests replace older ones. While a map is computed, the previous map of the same pair stays on screen with a note naming its frame.
+
+### D-88 · Loupe, stacked layout, swap and speed · Default
+- **Decision:**
+  - **Loupe (R-46):** M toggles it, or hold Alt. A square inset next to the pointer in every cell shows the same reference position at 8× the view's zoom (16 to 128 screen pixels per pixel, never less than the view), with the pixel grid. It is the view shader with its own geometry, so it shows exactly what the views show. In a split it shows the side its position is on. Without a pointer over the views it follows the pinned pixel.
+  - **Stacked (R-47):** sources 1 and 2 above each other (Shift+B), for wide content.
+  - **Swap (X):** exchanges the split's sides, or shows other − reference in the difference view. Metrics and the reference stay as they are.
+  - **Speed:** 1/8× to 8× in powers of two (`,` `.` `/`, and a menu in the transport bar). Only the clock runs faster or slower; frames are still paired by timeline time (D-14). Saved in session files; older files read as 1× and not swapped.
+
+### D-89 · QP and motion vectors · Default
+- **Context:** FFmpeg exports quantizers and motion vectors as frame side data (`export_side_data`), but only from software decoders: QP from H.264, VP9 and MPEG-2; vectors from H.264, MPEG-2, MPEG-4 Part 2 and H.263. The HEVC and AV1 decoders export neither.
+- **Decision:**
+  - Turning an overlay on reopens every file with the export and software decoding; turning both off reopens them as before. Reopening keeps each source's offset, alignment and color override and the timeline position (the "Software decoding" switch now does the same).
+  - The values are converted into `nitpix-core` types (`CodecData`, `QpMap`, `MotionVector`) in `nitpix-media`; no FFmpeg type leaves it.
+  - **QP:** each block tinted from green (lowest of the codec's scale) to red (highest), with the frame's mean in the legend. **Vectors:** arrows from the block's position in the reference to its position now; cyan for earlier references, magenta for later ones.
+  - **Verification:** FFmpeg has no dump of the values to compare with (ffprobe names the side data only, and `codecview` draws them). The test checks what the H.264 bitstream implies instead: one QP per macroblock tiling the coded frame, values in range, x264's QP offsets (I < P < B), no vectors in I frames, only past references in P frames, future ones in B frames.
+
+### D-90 · Bitstream graphs · Default
+- **Decision:**
+  - A Bitstream tab plots each source's frame sizes (kB) or bitrate (kbit/s over the trailing second) against timeline time, so sources with different frame rates line up. Keyframes are marked; a click seeks.
+  - Sizes and key flags come from the frame index (packet sizes, D-19). Sources indexed by decoding have no sizes and say so.
+  - The reference's keyframes are marked under the timeline slider. The transport shows the shown frame's picture type from the decoder (the index doesn't know it).

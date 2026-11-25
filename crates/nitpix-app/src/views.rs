@@ -14,6 +14,7 @@ use nitpix_gpu::view::{
     DiffMode, Difference, DisplaySettings, GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer,
 };
 
+use crate::codec_overlay::{self, CodecOverlay, Placement};
 use crate::metric_map::ShownMap;
 use crate::metrics::Roi;
 use crate::session::{Layout, Session, SharedView, SplitKind};
@@ -24,6 +25,11 @@ pub const MAX_ZOOM: f32 = 64.0;
 
 /// Below this zoom the hovered pixel isn't outlined.
 const OUTLINE_ZOOM: f32 = 4.0;
+
+/// The loupe magnifies the view this much, within `LOUPE_ZOOM` physical pixels per reference
+/// pixel (R-46).
+const LOUPE_FACTOR: f32 = 8.0;
+const LOUPE_ZOOM: (f32, f32) = (16.0, 128.0);
 
 /// One view on screen, in physical pixels, with the shared zoom and center resolved.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +100,33 @@ pub fn layer(
     }
 }
 
+fn physical(rect: egui::Rect, ppp: f32) -> egui::Rect {
+    egui::Rect::from_min_max(physical_pos(rect.min, ppp), physical_pos(rect.max, ppp))
+}
+
+fn physical_pos(p: egui::Pos2, ppp: f32) -> egui::Pos2 {
+    egui::pos2(p.x * ppp, p.y * ppp)
+}
+
+/// The loupe's zoom for a view at `zoom` (physical pixels per reference pixel).
+fn loupe_zoom(zoom: f32) -> f32 {
+    (zoom * LOUPE_FACTOR).clamp(LOUPE_ZOOM.0, LOUPE_ZOOM.1).max(zoom)
+}
+
+/// The loupe's square (points) next to `at`, below and right of it unless that leaves the cell.
+fn loupe_rect(cell: egui::Rect, at: egui::Pos2) -> egui::Rect {
+    let side = (cell.width().min(cell.height()) * 0.45).min(260.0);
+    let gap = 24.0;
+    let mut min = at + egui::vec2(gap, gap);
+    if min.x + side > cell.right() {
+        min.x = at.x - gap - side;
+    }
+    if min.y + side > cell.bottom() {
+        min.y = at.y - gap - side;
+    }
+    egui::Rect::from_min_size(min, egui::vec2(side, side))
+}
+
 /// The two half-planes of a split view: (side A, side B).
 pub fn split_planes(rect: egui::Rect, kind: SplitKind, position: f32) -> (HalfPlane, HalfPlane) {
     let (normal, point) = match kind {
@@ -115,7 +148,7 @@ pub enum Cell {
         a: usize,
         b: usize,
     },
-    /// |a − b|, a being the reference (R-17).
+    /// a − b: the reference and another source, or swapped (R-17, R-47).
     Difference {
         a: usize,
         b: usize,
@@ -133,8 +166,8 @@ pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
         Layout::Single => vec![(rect, if n == 0 { Cell::Empty(0) } else { Cell::Slot(session.active) })],
         Layout::Split if n >= 2 => vec![(rect, Cell::Split { a: session.split.a, b: session.split.b })],
         Layout::Split => vec![(rect, cell(0))],
-        Layout::Difference => match session.diff_other() {
-            Some(b) => vec![(rect, Cell::Difference { a: session.reference, b })],
+        Layout::Difference => match session.diff_pair() {
+            Some((a, b)) => vec![(rect, Cell::Difference { a, b })],
             None => vec![(rect, cell(0))],
         },
         Layout::SideBySide => {
@@ -148,6 +181,15 @@ pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
                         ),
                         cell(i),
                     )
+                })
+                .collect()
+        }
+        Layout::Stacked => {
+            let h = (rect.height() - gap) / 2.0;
+            (0..2)
+                .map(|i| {
+                    let min = rect.min + egui::vec2(0.0, i as f32 * (h + gap));
+                    (egui::Rect::from_min_size(min, egui::vec2(rect.width(), h)), cell(i))
                 })
                 .collect()
         }
@@ -222,9 +264,17 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
 /// The view interaction state that lives between frames.
 #[derive(Default)]
 pub struct ViewsState {
+    /// The loupe stays on (M); otherwise it shows while Alt is held (R-46).
+    pub loupe: bool,
     dragging_divider: bool,
     /// Where a Ctrl+drag for the metrics region started, in reference pixels.
     roi_start: Option<egui::Vec2>,
+}
+
+impl ViewsState {
+    pub fn new(loupe: bool) -> Self {
+        Self { loupe, ..Default::default() }
+    }
 }
 
 /// Where the pointer is: a reference position, for the inspector (R-10).
@@ -249,6 +299,7 @@ pub fn show(
     state: &mut ViewsState,
     roi: &mut Option<Roi>,
     map: Option<&ShownMap>,
+    overlay: CodecOverlay,
 ) -> ViewsOutput {
     let rect = ui.available_rect_before_wrap();
     let ppp = ui.ctx().pixels_per_point();
@@ -260,6 +311,18 @@ pub fn show(
 
     let drop = ui.ctx().input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
     let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+    // The loupe follows the reference position under the pointer in every cell, or the pinned
+    // pixel's centre while the pointer is elsewhere (R-46).
+    let loupe_at = (state.loupe || ui.input(|i| i.modifiers.alt))
+        .then(|| {
+            let reference = reference?;
+            let hovered = pointer.and_then(|p| {
+                let (r, _) = cells.iter().find(|(r, c)| r.contains(p) && !matches!(c, Cell::Empty(_)))?;
+                Some(ViewGeom::new(physical(*r, ppp), &session.view, reference).reference_at(physical_pos(p, ppp)))
+            });
+            hovered.or_else(|| session.pin.map(|p| egui::vec2(p[0].floor() + 0.5, p[1].floor() + 0.5)))
+        })
+        .flatten();
 
     for (index, &(cell_rect, cell)) in cells.iter().enumerate() {
         let response = ui.interact(cell_rect, ui.make_persistent_id(("view", index)), egui::Sense::click_and_drag());
@@ -395,7 +458,16 @@ pub fn show(
                 continue;
             }
         }
+        // The loupe's rectangle (points) and view, where this cell shows the loupe's position.
+        let loupe = loupe_at.and_then(|r| {
+            let at = (geom.screen_of(r).to_vec2() / ppp).to_pos2();
+            cell_rect.contains(at).then(|| {
+                let rect = loupe_rect(cell_rect, at);
+                (rect, ViewGeom { rect: physical(rect, ppp), zoom: loupe_zoom(geom.zoom), center: r }, at)
+            })
+        });
         let mut drawn = Vec::new();
+        let mut loupe_drawn = Vec::new();
         for (i, clip) in &layers {
             let Some(slot) = session.slots.get(*i) else { continue };
             let (Some(shown), Some(size)) = (&slot.shown, slot.size()) else { continue };
@@ -406,11 +478,46 @@ pub fn show(
             }
             let map = map.and_then(|m| m.map.clone()).filter(|_| other.is_some());
             let frame = (shown.display.working_view.clone(), shown.display.codes_view.clone());
+            // In a split, the loupe shows the side its position is on, unclipped.
+            if let Some((_, loupe_geom, at)) = &loupe
+                && clip.is_none_or(|c| c.contains([at.x * ppp, at.y * ppp]))
+            {
+                let mut ll = layer(loupe_geom, reference, size, &slot.align, None, display);
+                ll.difference = l.difference;
+                loupe_drawn.push(DrawnLayer {
+                    frame: frame.clone(),
+                    other: other.clone(),
+                    map: map.clone(),
+                    layer: ll,
+                });
+            }
             drawn.push(DrawnLayer { frame, other: other.clone(), map, layer: l });
         }
         if !drawn.is_empty() {
             let callback = ViewCallback { layers: drawn, prepared: Mutex::new(Vec::new()) };
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(cell_rect, callback));
+        }
+        // QP and motion vectors over the frame, under the loupe (R-49).
+        let mut legends = Vec::new();
+        if overlay.any() {
+            let painter = ui.painter().with_clip_rect(cell_rect);
+            for (i, clip) in &layers {
+                let Some(slot) = session.slots.get(*i) else { continue };
+                let (Some(shown), Some(size)) = (&slot.shown, slot.size()) else { continue };
+                let at = Placement { geom: &geom, ppp, reference, size, align: &slot.align, clip: *clip };
+                legends.extend(codec_overlay::draw(&painter, &at, shown.frame.meta.codec_data.as_deref(), overlay));
+            }
+        }
+        if let Some((rect, loupe_geom, _)) = &loupe
+            && !loupe_drawn.is_empty()
+        {
+            let painter = ui.painter().with_clip_rect(cell_rect);
+            painter.rect_filled(*rect, 0.0, egui::Color32::from_gray(20));
+            let callback = ViewCallback { layers: loupe_drawn, prepared: Mutex::new(Vec::new()) };
+            painter.add(egui_wgpu::Callback::new_paint_callback(*rect, callback));
+            painter.rect_stroke(*rect, 0.0, egui::Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Outside);
+            let label = format!("{:.0}×", loupe_geom.zoom / ppp);
+            badge(&painter, rect.left_bottom() + egui::vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, &label, None);
         }
 
         let painter = ui.painter().with_clip_rect(cell_rect);
@@ -445,6 +552,10 @@ pub fn show(
                 egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 150, 40)),
                 egui::StrokeKind::Outside,
             );
+        }
+        for (k, legend) in legends.iter().enumerate() {
+            let pos = cell_rect.right_bottom() + egui::vec2(-6.0, -6.0 - 22.0 * k as f32);
+            badge(&painter, pos, egui::Align2::RIGHT_BOTTOM, legend, None);
         }
         for (k, (i, _)) in layers.iter().enumerate() {
             let Some(slot) = session.slots.get(*i) else { continue };
@@ -588,6 +699,47 @@ mod tests {
         let s = source_at(r, [1920, 1080], [1920, 1080], &align);
         assert_eq!(s, egui::vec2(50.0, 50.0));
         assert_eq!(reference_of(s, [1920, 1080], [1920, 1080], &align), r);
+    }
+
+    #[test]
+    fn r_46_loupe_magnifies_around_the_position() {
+        // The loupe's view is centred on the position: its middle shows the same source pixel.
+        let g = geom(2.0, [960.0, 540.0]);
+        let at = egui::vec2(1000.25, 500.75);
+        let rect = loupe_rect(g.rect, g.screen_of(at));
+        let loupe = ViewGeom { rect, zoom: loupe_zoom(g.zoom), center: at };
+        assert_eq!(loupe.zoom, 16.0);
+        let l = layer(&loupe, [1920, 1080], [1920, 1080], &Align::default(), None, DisplaySettings::default());
+        let c = rect.center();
+        let s = egui::vec2(c.x * l.scale + l.offset[0], c.y * l.scale + l.offset[1]);
+        assert!((s - at).length() < 1e-3, "{s:?}");
+        assert!(l.grid, "16x shows the pixel grid");
+        // Never smaller than the view's zoom.
+        assert_eq!(loupe_zoom(64.0), 128.0);
+        assert_eq!(loupe_zoom(200.0), 200.0);
+    }
+
+    #[test]
+    fn r_46_loupe_stays_in_the_cell() {
+        let cell = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        for at in [egui::pos2(10.0, 10.0), egui::pos2(790.0, 590.0), egui::pos2(790.0, 10.0), egui::pos2(400.0, 300.0)]
+        {
+            let r = loupe_rect(cell, at);
+            assert!(cell.contains_rect(r), "{at:?}: {r:?}");
+            assert!(!r.contains(at), "the loupe doesn't cover its position");
+        }
+    }
+
+    #[test]
+    fn r_47_stacked_cells_are_above_each_other() {
+        let mut session = Session::default();
+        session.layout = Layout::Stacked;
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 602.0));
+        let c = cells(&session, rect);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].0, egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 300.0)));
+        assert_eq!(c[1].0, egui::Rect::from_min_size(egui::pos2(0.0, 302.0), egui::vec2(800.0, 300.0)));
+        assert_eq!((c[0].1, c[1].1), (Cell::Empty(0), Cell::Empty(0)));
     }
 
     #[test]

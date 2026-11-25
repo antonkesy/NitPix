@@ -1,6 +1,6 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-87)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-90)
 
 ## Overview
 
@@ -226,7 +226,7 @@ IDs are stable. M = milestone that delivers it.
 | R-44 | Metric maps: per-pixel SSIM and FLIP of the shown frame pair in the difference layout | M6 |
 | R-45 | Statistics of the active source's frame or region: mean, min, max, standard deviation per channel | M6 |
 | R-46 | Loupe: a magnified inset around the cursor in every view | M7 |
-| R-47 | Stacked (top/bottom) layout, swapping the two sources of split and difference, playback speed 0.25×–4× | M7 |
+| R-47 | Stacked (top/bottom) layout, swapping the two sources of split and difference, playback speed 1/8×–8× | M7 |
 | R-48 | Frame size and bitrate graphs per source; keyframes and picture type under the timeline | M7 |
 | R-49 | QP and motion-vector overlays where the decoder exports them | M7 |
 | R-50 | The worst frames per source and metric, click to seek, in the export | M8 |
@@ -327,9 +327,9 @@ R-42 to R-45.
 ### M7 — Viewing aids and codec view
 
 R-46 to R-49.
-- [CI] QP and motion vectors of an H.264 clip match FFmpeg's exported side data.
-- [CI] Loupe and stacked-layout geometry, and frame pairing at every playback speed, are unit-tested.
-- [HW] The QP overlay on a real HEVC or AV1 clip looks plausible.
+- [CI] QP and motion vectors of an H.264 clip are consistent with its bitstream: one QP per macroblock in range, x264's I < P < B offsets, vector directions by picture type (D-89).
+- [CI] Loupe and stacked-layout geometry, the bitrate window, and the playback clock at every speed are unit-tested.
+- [HW] The QP and motion-vector overlays on a real H.264, VP9 or MPEG-2 clip look plausible.
 
 ### M8 — Metrics workflow
 

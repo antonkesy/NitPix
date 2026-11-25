@@ -31,6 +31,9 @@ pub struct SessionFile {
     pub loop_a: Option<f64>,
     pub loop_b: Option<f64>,
     pub looping: bool,
+    /// Playback speed (R-47); older files read as 1×.
+    #[serde(default = "normal_speed")]
+    pub speed: f64,
     pub display: DisplayEntry,
     pub pin: Option<[f32; 2]>,
     pub metrics: MetricsEntry,
@@ -78,6 +81,9 @@ pub struct DiffEntry {
     pub other: usize,
     pub mode: String,
     pub amplify: f32,
+    /// Added after version 1 was written; older files read as not swapped.
+    #[serde(default)]
+    pub swapped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +108,10 @@ pub struct MetricsEntry {
     pub flip: bool,
     /// x, y, width, height in reference pixels.
     pub roi: Option<[u32; 4]>,
+}
+
+fn normal_speed() -> f64 {
+    1.0
 }
 
 /// The stable name of an enum value: its Rust variant name.
@@ -159,12 +169,14 @@ impl SessionFile {
                 other: session.diff.other,
                 mode: name(session.diff.mode),
                 amplify: session.diff.amplify,
+                swapped: session.diff.swapped,
             },
             view: ViewEntry { zoom: session.view.zoom, center: session.view.center },
             time: session.time,
             loop_a: session.loop_a,
             loop_b: session.loop_b,
             looping: session.looping,
+            speed: session.speed(),
             display: DisplayEntry {
                 channel: name(session.display.channel),
                 exposure_ev: session.display.exposure_ev,
@@ -311,12 +323,13 @@ mod tests {
             active: 0,
             layout: "Difference".into(),
             split: SplitEntry { kind: "Diagonal".into(), position: 0.25, a: 0, b: 1 },
-            difference: DiffEntry { other: 0, mode: "Heatmap".into(), amplify: 16.0 },
+            difference: DiffEntry { other: 0, mode: "Heatmap".into(), amplify: 16.0, swapped: true },
             view: ViewEntry { zoom: Some(4.0), center: Some([10.5, 20.25]) },
             time: 1.25,
             loop_a: Some(0.5),
             loop_b: None,
             looping: true,
+            speed: 0.5,
             display: DisplayEntry { channel: "Y".into(), exposure_ev: -1.5, tone_map: false },
             pin: Some([3.5, 4.5]),
             metrics: MetricsEntry { enabled: true, vmaf: true, ms_ssim: false, flip: true, roi: Some([2, 4, 30, 20]) },
@@ -340,6 +353,14 @@ mod tests {
         assert_eq!(loaded.channel().unwrap(), Channel::Y);
         assert_eq!(loaded.roi(), Some(Roi { x: 2, y: 4, w: 30, h: 20 }));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r_47_files_without_swap_and_speed_still_open() {
+        let file: SessionFile =
+            serde_json::from_str(include_str!("../../../docs/images/sessions/difference.json")).unwrap();
+        assert!(!file.difference.swapped);
+        assert_eq!(file.speed, 1.0);
     }
 
     #[test]

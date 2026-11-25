@@ -1,10 +1,11 @@
 //! Everything being compared: up to four slots on one timeline, the layout and the shared view
-//! (R-04, R-05, R-06, R-07, R-11, R-12).
+//! (R-04, R-05, R-06, R-07, R-11, R-12, R-47).
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
+use nitpix_core::SourceTiming;
 use nitpix_gpu::view::{Channel, DiffMode, DisplaySettings};
 use nitpix_media::OpenOptions;
 
@@ -18,6 +19,8 @@ pub enum Layout {
     Single,
     /// Slots 1 and 2 next to each other.
     SideBySide,
+    /// Slots 1 and 2 above each other (R-47).
+    Stacked,
     /// Slots 1–4 in a 2×2 grid.
     Grid,
     /// Two slots in one view, divided by a draggable line (R-06).
@@ -27,12 +30,14 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub const ALL: [Layout; 5] = [Layout::Single, Layout::SideBySide, Layout::Grid, Layout::Split, Layout::Difference];
+    pub const ALL: [Layout; 6] =
+        [Layout::Single, Layout::SideBySide, Layout::Stacked, Layout::Grid, Layout::Split, Layout::Difference];
 
     pub fn label(self) -> &'static str {
         match self {
             Layout::Single => "Single",
             Layout::SideBySide => "Side by side",
+            Layout::Stacked => "Stacked",
             Layout::Grid => "2×2 grid",
             Layout::Split => "Split",
             Layout::Difference => "Difference",
@@ -101,12 +106,22 @@ pub struct DiffView {
     pub other: usize,
     pub mode: DiffMode,
     pub amplify: f32,
+    /// Show other − reference instead of reference − other (R-47).
+    pub swapped: bool,
 }
 
 impl Default for DiffView {
     fn default() -> Self {
-        Self { other: 1, mode: DiffMode::Heatmap, amplify: 1.0 }
+        Self { other: 1, mode: DiffMode::Heatmap, amplify: 1.0, swapped: false }
     }
+}
+
+/// Playback speeds (R-47).
+pub const SPEEDS: [f64; 7] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+
+/// Timeline time `elapsed` wall-clock seconds after `t0`, at `speed`.
+fn clock_time(t0: f64, elapsed: f64, speed: f64) -> f64 {
+    t0 + elapsed * speed
 }
 
 pub struct Session {
@@ -131,6 +146,8 @@ pub struct Session {
     pub pin: Option<[f32; 2]>,
     /// A timeline position to go to once every source has opened (from a session file).
     pub pending_time: Option<f64>,
+    /// Playback speed, one of `SPEEDS`.
+    speed: f64,
     /// Wall clock and timeline time when playback (re)started.
     clock: Option<(Instant, f64)>,
 }
@@ -152,6 +169,7 @@ impl Default for Session {
             display: DisplayOptions::default(),
             diff: DiffView::default(),
             pending_time: None,
+            speed: 1.0,
             pin: None,
             clock: None,
         }
@@ -187,6 +205,20 @@ impl Session {
         if self.slots.len() >= 2 && self.split.b >= self.slots.len() {
             self.split.b = 1;
         }
+    }
+
+    /// Opens every file again with new options (decoding settings, R-13, R-49), keeping each
+    /// source's offset, alignment and color override, the layout and the timeline position.
+    pub fn reopen_all(&mut self, options: impl Fn(&OpenOptions) -> OpenOptions, gpu: &Gpu, ctx: &egui::Context) {
+        for slot in &mut self.slots {
+            let mut fresh = Slot::open(slot.path.clone(), options(&slot.options), gpu, ctx);
+            fresh.pending_offset = slot.timing.as_ref().map(SourceTiming::offset_frames).or(slot.pending_offset);
+            fresh.align = slot.align;
+            fresh.set_color_override(slot.color_override());
+            *slot = fresh;
+        }
+        self.pause();
+        self.pending_time = Some(self.time);
     }
 
     pub fn close(&mut self, index: usize) {
@@ -227,6 +259,13 @@ impl Session {
     pub fn diff_other(&self) -> Option<usize> {
         let valid = |i: usize| i < self.slots.len() && i != self.reference;
         if valid(self.diff.other) { Some(self.diff.other) } else { (0..self.slots.len()).find(|&i| valid(i)) }
+    }
+
+    /// The difference view's (a, b): a − b is shown. The reference and the other source, or the
+    /// other way round when swapped.
+    pub fn diff_pair(&self) -> Option<(usize, usize)> {
+        let other = self.diff_other()?;
+        Some(if self.diff.swapped { (other, self.reference) } else { (self.reference, other) })
     }
 
     /// The reference's frame size: the coordinate system of the shared view (R-40).
@@ -283,6 +322,24 @@ impl Session {
         let a = self.loop_a.unwrap_or(0.0).clamp(0.0, end);
         let b = self.loop_b.unwrap_or(end).clamp(0.0, end);
         (a.min(b), a.max(b))
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Changes the playback speed; playback continues from the current time.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
+        if self.clock.is_some() {
+            self.clock = Some((Instant::now(), self.time));
+        }
+    }
+
+    /// The next speed in `SPEEDS` up (`step` 1) or down (−1).
+    pub fn step_speed(&mut self, step: isize) {
+        let i = SPEEDS.iter().position(|&s| s >= self.speed).unwrap_or(SPEEDS.len() - 1);
+        self.set_speed(SPEEDS[i.saturating_add_signed(step).min(SPEEDS.len() - 1)]);
     }
 
     pub fn toggle_play(&mut self) {
@@ -350,7 +407,7 @@ impl Session {
             self.clock = Some((Instant::now(), t0));
             return Some(0.002);
         }
-        let mut t = t0 + wall.elapsed().as_secs_f64();
+        let mut t = clock_time(t0, wall.elapsed().as_secs_f64(), self.speed);
         let last_frame = self.reference().map_or(1.0 / 25.0, Slot::frame_duration);
         if t > end + last_frame {
             if self.looping {
@@ -370,6 +427,38 @@ impl Session {
                 next = next.min(due);
             }
         }
-        Some(if next.is_finite() { (next - t).clamp(0.0, 0.1) } else { 0.002 })
+        Some(if next.is_finite() { ((next - t) / self.speed).clamp(0.0, 0.1) } else { 0.002 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r_47_speed_steps_through_the_list_and_stops_at_the_ends() {
+        let mut s = Session::default();
+        assert_eq!(s.speed(), 1.0);
+        s.step_speed(1);
+        assert_eq!(s.speed(), 2.0);
+        for _ in 0..10 {
+            s.step_speed(1);
+        }
+        assert_eq!(s.speed(), 8.0);
+        for _ in 0..10 {
+            s.step_speed(-1);
+        }
+        assert_eq!(s.speed(), 0.125);
+        s.set_speed(3.0);
+        s.step_speed(-1);
+        assert_eq!(s.speed(), 2.0);
+    }
+
+    #[test]
+    fn r_47_speed_scales_the_clock() {
+        // Frames are paired by timeline time (D-14); speed only changes how fast it runs.
+        assert_eq!(clock_time(3.0, 1.0, 1.0), 4.0);
+        assert_eq!(clock_time(3.0, 1.0, 4.0), 7.0);
+        assert_eq!(clock_time(3.0, 2.0, 0.25), 3.5);
     }
 }

@@ -19,7 +19,7 @@ use rsmpeg::ffi;
 
 use crate::Error;
 use crate::ffmpeg::convert::{frame_color, pixel_format, to_frame};
-use crate::ffmpeg::decode::{Decoder, HwDecode, Received, picture_type, side_data_names};
+use crate::ffmpeg::decode::{Decoder, HwDecode, Received, codec_data, picture_type, side_data_names};
 use crate::ffmpeg::demux::{Demuxer, RawVideoOptions};
 use crate::ffmpeg::probe::{frame_hdr, media_info};
 use crate::index::FrameIndex;
@@ -46,11 +46,13 @@ pub struct OpenOptions {
     /// Hand hardware frames out as DMA-BUFs instead of downloading them (M3a, Linux VAAPI
     /// only). The caller must be able to import them (`nitpix_gpu::interop`).
     pub zero_copy: bool,
+    /// Export quantizers and motion vectors with each frame (R-49). Decodes in software.
+    pub codec_data: bool,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { hw: HwDecode::Auto, raw: None, cache_bytes: 512 << 20, zero_copy: false }
+        Self { hw: HwDecode::Auto, raw: None, cache_bytes: 512 << 20, zero_copy: false, codec_data: false }
     }
 }
 
@@ -101,7 +103,9 @@ impl Source {
         }
         info.video.frame_count = index.len();
 
-        let mut decoder = Decoder::open(&codecpar, options.hw)?;
+        // Only software decoders export quantizers and motion vectors (D-89).
+        let hw = if options.codec_data { HwDecode::Off } else { options.hw };
+        let mut decoder = Decoder::open(&codecpar, hw, options.codec_data)?;
         decoder.set_zero_copy(options.zero_copy);
         let cache = FrameCache::new(options.cache_bytes);
         let mut source = Self {
@@ -164,7 +168,7 @@ impl Source {
             }
             Err(Error::UnsupportedPixelFormat(format)) if self.decoder.has_device() => {
                 tracing::warn!(%format, "hardware decoder output has no NitPix layout, switching to software");
-                self.decoder = Decoder::open(&self.codecpar, HwDecode::Off)?;
+                self.decoder = Decoder::open(&self.codecpar, HwDecode::Off, self.options.codec_data)?;
                 self.info.video.decoder.hw = None;
                 self.next = None;
                 self.decode_to(number)
@@ -287,6 +291,7 @@ impl Source {
                     key_frame: av.flags & ffi::AV_FRAME_FLAG_KEY as i32 != 0,
                     packet_size: indexed.and_then(|f| f.packet_size),
                     side_data: side_data_names(&av),
+                    codec_data: codec_data(&av).map(std::sync::Arc::new),
                     color,
                 };
                 self.next = Some(number + 1);
@@ -335,7 +340,7 @@ fn index_by_decoding(
     codecpar: &AVCodecParameters,
     time_base: nitpix_core::Rational,
 ) -> Result<FrameIndex, Error> {
-    let mut decoder = Decoder::open(codecpar, HwDecode::Off)?;
+    let mut decoder = Decoder::open(codecpar, HwDecode::Off, false)?;
     let mut frames = Vec::new();
     let mut collect = |decoder: &mut Decoder| -> Result<(), Error> {
         while let Some(Received::Cpu(av)) = decoder.receive()? {
