@@ -80,6 +80,22 @@ examples dir="docs/images/sessions" seconds="4":
     SVT_LOG=1 run av1_crf52.mp4 -i reference.mp4 -c:v libsvtav1 -crf 52
     echo "examples in {{dir}}: reference.mp4 x264_crf38.mp4 x265_crf36.mp4 av1_crf52.mp4"
 
+# The README's `hero` session: the four clips in a 2×2 grid with metrics on. Extra arguments go to
+# the app, e.g. `just demo --layout diff`.
+#
+# Open the example clips to compare (encodes them first if they are missing)
+demo *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=docs/images/sessions
+    for clip in reference.mp4 x264_crf38.mp4 x265_crf36.mp4 av1_crf52.mp4; do
+        if [ ! -f "$dir/$clip" ]; then
+            "{{just_executable()}}" examples
+            break
+        fi
+    done
+    {{cargo}} run -p nitpix-app --release -- --session "$dir/hero.json" {{args}}
+
 # Regenerate the golden images after an intended display change
 golden:
     NITPIX_UPDATE_GOLDEN=1 {{cargo}} test -p nitpix-media --test golden
