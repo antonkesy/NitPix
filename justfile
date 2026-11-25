@@ -56,6 +56,30 @@ ffmpeg *args:
 testdata:
     {{cargo}} xtask gen-testdata
 
+# By default the clips go next to the README's sessions, so `just run --session
+# docs/images/sessions/hero.json` opens them. Needs an FFmpeg with libx264, libx265 and libsvtav1
+# (or set NITPIX_GEN_FFMPEG).
+#
+# Encode example clips: a reference and its x264, x265 and SVT-AV1 encodes
+examples dir="docs/images/sessions" seconds="4":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ffmpeg="${NITPIX_GEN_FFMPEG:-ffmpeg}"
+    encoders="$("$ffmpeg" -hide_banner -encoders 2>/dev/null || true)"
+    for encoder in libx264 libx265 libsvtav1; do
+        grep -qw "$encoder" <<<"$encoders" \
+            || { echo "$ffmpeg has no $encoder; install a full FFmpeg or set NITPIX_GEN_FFMPEG" >&2; exit 1; }
+    done
+    mkdir -p "{{dir}}"
+    cd "{{dir}}"
+    run() { echo "==> $1"; "$ffmpeg" -hide_banner -loglevel error -y "${@:2}" "$1"; }
+    run reference.mp4 -f lavfi -i "mandelbrot=size=1920x1080:rate=30" -t {{seconds}} \
+        -pix_fmt yuv420p -c:v libx264 -crf 8 -preset slow
+    run x264_crf38.mp4 -i reference.mp4 -c:v libx264 -crf 38
+    run x265_crf36.mp4 -i reference.mp4 -c:v libx265 -crf 36 -x265-params log-level=error
+    SVT_LOG=1 run av1_crf52.mp4 -i reference.mp4 -c:v libsvtav1 -crf 52
+    echo "examples in {{dir}}: reference.mp4 x264_crf38.mp4 x265_crf36.mp4 av1_crf52.mp4"
+
 # Regenerate the golden images after an intended display change
 golden:
     NITPIX_UPDATE_GOLDEN=1 {{cargo}} test -p nitpix-media --test golden

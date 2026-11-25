@@ -3,3 +3,4 @@
 /.flip
 /result
 .cargo/xtask.toml
+/docs/images/sessions/*.mp4

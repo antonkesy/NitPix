@@ -124,6 +124,8 @@ cargo xtask fetch-ffmpeg        # the pinned FFmpeg 8.1.3 LGPL build, into .ffmp
 just run a.mkv b.mkv            # or: cargo run -p nitpix-app --release -- a.mkv b.mkv
 ```
 
+To try it on something, `just examples` encodes a reference clip and three encodes of it (needs an FFmpeg with libx264, libx265 and libsvtav1) next to the screenshot sessions; `just run --session docs/images/sessions/hero.json` opens them as in the screenshot above.
+
 The [justfile](justfile) runs cargo through `scripts/with-libclang`, which finds a suitable libclang (`LIBCLANG_PATH`, a system LLVM 21–18, or the one the Nix flake pins); `just` lists every recipe. On Arch: `pacman -S clang21`. `nix develop` gives a shell with the pinned toolchain and all tools.
 
 <details>
