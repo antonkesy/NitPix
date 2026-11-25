@@ -258,6 +258,8 @@ pub(crate) fn download(frame: &AVFrame) -> Result<AVFrame, Error> {
     Ok(cpu)
 }
 
+// bindgen types FFmpeg's enum constants as u32 on Linux and i32 on Windows.
+#[allow(clippy::unnecessary_cast)]
 fn supports_device(codec: &AVCodec, api: HwApi) -> bool {
     if api == HwApi::Vaapi && !vaapi_libraries_present() {
         return false;

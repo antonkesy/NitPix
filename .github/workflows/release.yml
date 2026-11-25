@@ -35,9 +35,23 @@ jobs:
         with:
           path: .ffmpeg/downloads
           key: ffmpeg-${{ runner.os }}-${{ hashFiles('xtask/src/ffmpeg.rs') }}
-      - name: Install libclang
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - name: Cache LLVM
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-21.1.8-${{ runner.os }}
+      # The FFmpeg bindings (bindgen 0.71) need libclang 21 or older (D-43); the runners' own LLVM
+      # may be newer, so pin one.
+      - name: Install LLVM 21
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "21.1.8"
+          directory: ${{ runner.temp }}/llvm
+          cached: ${{ steps.cache-llvm.outputs.cache-hit }}
+      - name: Point bindgen at LLVM 21
+        shell: bash
+        run: echo "LIBCLANG_PATH=${{ runner.temp }}/llvm/$([ "$RUNNER_OS" = Windows ] && echo bin || echo lib)" >> "$GITHUB_ENV"
       - name: Install cargo-about
         uses: taiki-e/install-action@v2
         with:

@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nitpix_core::{Frame, FrameInfo, FrameStorage, HwHandle, Timestamp};
+use nitpix_core::{Frame, Timestamp};
+#[cfg(target_os = "linux")]
+use nitpix_core::{FrameInfo, FrameStorage, HwHandle};
 use rsmpeg::avcodec::{AVCodecParameters, AVPacket};
 use rsmpeg::ffi;
 
@@ -26,6 +28,12 @@ use crate::info::{DecoderInfo, FrameMeta, MediaInfo};
 /// Decode forward instead of seeking when the target is at most this many frames ahead.
 const SEQUENTIAL_WINDOW: usize = 48;
 /// How often a seek falls back to an earlier keyframe before giving up.
+/// A zero-copy frame from the decoder (M3a); there are none outside Linux.
+#[cfg(target_os = "linux")]
+type HwPayload = (nitpix_core::hw::DmaBufFrame, nitpix_core::PixelFormat);
+#[cfg(not(target_os = "linux"))]
+type HwPayload = std::convert::Infallible;
+
 const SEEK_ATTEMPTS: usize = 4;
 
 #[derive(Clone, Debug)]
@@ -241,7 +249,7 @@ impl Source {
     fn decode_next(&mut self) -> Result<Option<DecodedFrame>, Error> {
         loop {
             if let Some(received) = self.decoder.receive()? {
-                let (av, dmabuf) = match received {
+                let (av, dmabuf): (_, Option<HwPayload>) = match received {
                     Received::Cpu(av) => (av, None),
                     #[cfg(target_os = "linux")]
                     Received::DmaBuf { props, dmabuf, format } => (props, Some((dmabuf, format))),
@@ -260,10 +268,13 @@ impl Source {
                 }
                 let frame = match dmabuf {
                     None => to_frame(&av, pts)?,
+                    #[cfg(target_os = "linux")]
                     Some((dmabuf, format)) => {
                         let info = FrameInfo { width: av.width as u32, height: av.height as u32, format, color };
                         Frame::new(pts, info, FrameStorage::HwSurface(HwHandle::new(dmabuf)))?
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    Some(never) => match never {},
                 };
                 if number == 0 {
                     self.fill_frame_hdr(&av);

@@ -32,6 +32,7 @@ pub fn zero_copy_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 }
 
 /// The texture format each plane is imported as: exact integer samples, like the copy path.
+#[cfg(target_os = "linux")]
 fn plane_format(format: PixelFormat, plane: usize) -> Option<wgpu::TextureFormat> {
     Some(match (format, plane) {
         (PixelFormat::Nv12, 0) => wgpu::TextureFormat::R8Uint,

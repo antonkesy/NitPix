@@ -63,35 +63,75 @@ fn parse_exports(text: &str) -> Result<Vec<(String, String)>> {
 /// rsmpeg's bindings come from rusty_ffmpeg 0.16, whose bindgen 0.71 mis-parses FFmpeg's headers
 /// with libclang 22 or newer (D-43). Fails early with a hint instead of opaque rsmpeg errors.
 pub fn check_libclang() -> Result<()> {
-    if cfg!(windows) {
-        return Ok(());
-    }
-    let dirs: Vec<PathBuf> = match std::env::var_os("LIBCLANG_PATH") {
-        Some(dir) => vec![dir.into()],
-        None => ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"].iter().map(PathBuf::from).collect(),
+    let set = std::env::var("LIBCLANG_PATH").ok();
+    let newest = if cfg!(windows) {
+        // Windows: clang-sys takes libclang.dll from LIBCLANG_PATH or the LLVM install; the
+        // clang.exe next to it tells the version.
+        set.as_ref().and_then(|dir| clang_exe_major(Path::new(dir)))
+    } else {
+        let dirs: Vec<PathBuf> = match &set {
+            Some(dir) => vec![dir.into()],
+            // Where clang-sys looks, including Debian's /usr/lib/llvm-N/lib.
+            None => {
+                let mut dirs: Vec<PathBuf> =
+                    ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"].iter().map(PathBuf::from).collect();
+                for parent in ["/usr/lib", "/usr/lib64"] {
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        dirs.extend(
+                            entries
+                                .filter_map(|e| e.ok().map(|e| e.path()))
+                                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("llvm")))
+                                .map(|p| p.join("lib")),
+                        );
+                    }
+                }
+                dirs
+            }
+        };
+        // The highest libclang in the search dirs is what clang-sys picks.
+        dirs.iter()
+            .filter_map(|d| std::fs::read_dir(d).ok().map(|entries| (d, entries)))
+            .flat_map(|(d, entries)| {
+                entries
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter_map(move |name| libclang_major(&name).or_else(|| unversioned_major(d, &name)))
+            })
+            .max()
     };
-    // The highest libclang.so.N in the search dirs is what clang-sys picks.
-    let newest = dirs
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter_map(|name| libclang_major(&name))
-        .max();
     match newest {
         Some(major) if major >= 22 => bail!(
             "libclang {major} found{}, but FFmpeg bindings need libclang 21 or older (D-43).\n\
              Install an older one (Arch: `pacman -S clang21`) and set LIBCLANG_PATH \
-             (e.g. /usr/lib/llvm21/lib), or use the Nix devShell.",
-            std::env::var("LIBCLANG_PATH").map(|p| format!(" in LIBCLANG_PATH={p}")).unwrap_or_default()
+             (e.g. /usr/lib/llvm21/lib), use `scripts/with-libclang`, or use the Nix devShell.",
+            set.map(|p| format!(" in LIBCLANG_PATH={p}")).unwrap_or_default()
         ),
         _ => Ok(()),
     }
 }
 
-/// `libclang.so.22.1` -> 22. Unversioned `libclang.so` says nothing.
+/// The major version in a libclang file name: `libclang.so.21.1.8` or Debian's `libclang-18.so.1`.
 fn libclang_major(file_name: &str) -> Option<u32> {
-    file_name.strip_prefix("libclang.so.")?.split('.').next()?.parse().ok()
+    if let Some(rest) = file_name.strip_prefix("libclang.so.") {
+        return rest.split('.').next()?.parse().ok();
+    }
+    file_name.strip_prefix("libclang-")?.split(['.', '-']).next()?.parse().ok()
+}
+
+/// An unversioned `libclang.so` in a versioned directory (`/usr/lib/llvm-22/lib`, `llvm21/lib`).
+fn unversioned_major(dir: &Path, file_name: &str) -> Option<u32> {
+    if file_name != "libclang.so" {
+        return None;
+    }
+    let llvm = dir.parent()?.file_name()?.to_string_lossy().into_owned();
+    llvm.strip_prefix("llvm")?.trim_start_matches('-').parse().ok()
+}
+
+/// The major version of the `clang.exe` in `dir` (Windows LLVM installs keep libclang.dll there).
+fn clang_exe_major(dir: &Path) -> Option<u32> {
+    let output = Command::new(dir.join("clang.exe")).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split("clang version ").nth(1)?;
+    version.split('.').next()?.trim().parse().ok()
 }
 
 pub fn require(program: &str, hint: &str) -> Result<()> {
@@ -145,6 +185,10 @@ mod tests {
         assert_eq!(libclang_major("libclang.so.21"), Some(21));
         assert_eq!(libclang_major("libclang.so"), None);
         assert_eq!(libclang_major("libclang-cpp.so.22"), None);
+        assert_eq!(libclang_major("libclang-18.so.1"), Some(18));
+        assert_eq!(unversioned_major(Path::new("/usr/lib/llvm-22/lib"), "libclang.so"), Some(22));
+        assert_eq!(unversioned_major(Path::new("/usr/lib/llvm21/lib"), "libclang.so"), Some(21));
+        assert_eq!(unversioned_major(Path::new("/usr/lib"), "libclang.so"), None);
     }
 
     #[test]
