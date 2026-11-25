@@ -1,37 +1,130 @@
+<div align="center">
+
 # NitPix
 
-Compare up to four images or videos at pixel level, with objective quality metrics. Linux and Windows.
+**Compare up to four images or videos, pixel by pixel.**
 
-**Status:** early development. M5 is done: up to four videos or still images compared side by side, in a grid, split or difference view, with synced zoom and playback, HDR tone mapping, channel views, a full pixel inspector, and PSNR, SSIM, MS-SSIM, FLIP and VMAF per frame with a graph; on Linux, VAAPI-decoded frames go to the GPU without a copy. Zero-copy on Windows (M3b) waits for a Windows test machine. Screenshots, metric export (CSV, JSON), session files and keyboard shortcuts (F1) are in. The first release, v0.1, follows M4. See [docs/spec.md](docs/spec.md) for the plan, [docs/decisions.md](docs/decisions.md) for the choices made along the way and [docs/milestones/](docs/milestones/) for progress.
+Synced views, a pixel inspector that shows the coded values, HDR-aware display,<br>
+and PSNR · SSIM · MS-SSIM · FLIP · VMAF for every frame, on the GPU.
 
-## Build
+[![CI](https://github.com/antonkesy/NitPix/actions/workflows/ci.yml/badge.svg)](https://github.com/antonkesy/NitPix/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/antonkesy/NitPix?include_prereleases&sort=semver)](https://github.com/antonkesy/NitPix/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational)
+![Rust](https://img.shields.io/badge/rust-1.95%2B%20%C2%B7%202024%20edition-orange?logo=rust)
+![FFmpeg](https://img.shields.io/badge/FFmpeg-8.x-green?logo=ffmpeg)
+![GPU](https://img.shields.io/badge/GPU-wgpu%20%C2%B7%20Vulkan%20%7C%20DX12-purple)
 
-Needs Rust stable, a Vulkan (Linux) or DX12 (Windows) GPU driver, and libclang 21 or older for the FFmpeg bindings (Arch: `pacman -S clang21` and `export LIBCLANG_PATH=/usr/lib/llvm21/lib`; the Nix devShell sets this up).
+<img src="docs/images/hero.webp" alt="NitPix comparing a reference clip with x264, x265 and SVT-AV1 encodes in a 2×2 grid, with per-frame metrics and a PSNR graph" width="100%">
+
+</div>
+
+## Highlights
+
+- **Compare four sources at once.** Single view (flip with <kbd>1</kbd>–<kbd>4</kbd>), side by side, 2×2 grid, a draggable vertical, horizontal or diagonal split, or a difference heat map. Zoom from 1/16× to 64× (pixel grid from 8×), pan and play in sync, loop an A–B range. Sources with different frame rates line up by timestamp; different resolutions are mapped onto the reference without resampling.
+- **See the real samples.** The inspector shows each plane's code value at native bit depth (and which chroma sample a pixel uses), normalized values, linear RGB, luminance in cd/m², display RGB, the difference to the reference and a 5×5 or 9×9 neighbourhood. Pin a pixel and step through frames.
+- **Color done explicitly.** YUV 4:2:0 / 4:2:2 / 4:4:4 at 8–12 bit, NV12/P010, RGB(A) up to 16 bit, float EXR. BT.709 and BT.2020, PQ and HLG with tone mapping and an exposure slider, R/G/B/A/Y/U/V/luma channel views, per-source overrides for primaries, transfer, matrix and range. Nothing is converted without saying so.
+- **Metrics you can trust.** Per-frame PSNR, SSIM, MS-SSIM, FLIP (LDR and HDR) on the GPU, plus VMAF through libvmaf, each checked against its reference tool (see [Accuracy](#accuracy)). Average, min and max, a graph that seeks on click, a region of interest, and CSV or JSON export.
+- **Fast decoding.** Hardware decoding (VAAPI, NVDEC, D3D11VA, D3D12VA) with software fallback; on Linux, VAAPI frames go to the GPU without a copy.
+- **Sessions and shortcuts.** Save and reopen everything (sources, offsets, overrides, layout, view, metrics) as JSON; every view mode and playback action has a key (<kbd>F1</kbd> lists them).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/difference.webp" alt="Difference view: heat map of the x264 encode's error, amplified 4×"></td>
+    <td width="50%"><img src="docs/images/split.webp" alt="Diagonal split at 4× zoom: reference against an SVT-AV1 encode"></td>
+  </tr>
+  <tr>
+    <td><b>Difference heat map.</b> |reference − x264| per pixel, amplified 4×, with the per-frame metrics.</td>
+    <td><b>Split view.</b> Reference against SVT-AV1 at 4× zoom, divided diagonally.</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/images/inspector.webp" alt="Side by side at 16× with the pixel grid and a pinned pixel; the inspector shows code values, linear light and the neighbourhood"></td>
+  </tr>
+  <tr>
+    <td colspan="2"><b>Pixel inspector.</b> 16× with the pixel grid; the pinned pixel's Y/U/V codes, chroma sample, linear RGB, cd/m² and its 5×5 neighbourhood, for every source.</td>
+  </tr>
+</table>
+
+<sub>Test content: FFmpeg's <code>mandelbrot</code> source at 1080p, encoded with x264, x265 and SVT-AV1 at low quality.</sub>
+
+## Accuracy
+
+Every metric is tested against the tool it is defined by, frame by frame, on the GPU and on a CPU reference ([N-05](docs/spec.md)):
+
+| Metric | Reference | Largest difference in the tests |
+|---|---|---|
+| PSNR | FFmpeg `psnr` | 2.3 × 10⁻⁶ dB |
+| SSIM | FFmpeg `ssim` | 6 × 10⁻⁷ |
+| MS-SSIM | libvmaf `float_ms_ssim` | 5 × 10⁻⁷ |
+| FLIP | NVIDIA's reference implementation | identical means (LDR 0.159693, HDR 0.283547) |
+| VMAF | libvmaf through FFmpeg | identical |
+
+Identical frames give PSNR ∞ (exported as `inf`); averages are computed from the mean MSE, as FFmpeg does.
+
+## Install
+
+Download the archive for your platform from the [releases page](https://github.com/antonkesy/NitPix/releases), unpack it and run `nitpix` (Linux) or `nitpix.exe` (Windows).
+
+| | Linux x86_64 | Windows x64 |
+|---|---|---|
+| Archive | `nitpix-<version>-linux-x86_64.tar.gz` | `nitpix-<version>-windows-x64.zip` |
+| Needs | glibc 2.35+ (Ubuntu 22.04, Debian 12, RHEL 9 or newer) and a Vulkan driver | a DirectX 12 GPU driver |
+
+Both bundle an LGPL build of FFmpeg 8. `NITPIX_FFMPEG_DIR=/path/to/lib` uses another FFmpeg 8.x instead, e.g. a GPL build with more codecs.
+
+## Usage
 
 ```sh
-cargo xtask fetch-ffmpeg   # the pinned FFmpeg 8.1.3 LGPL build, into .ffmpeg/
-cargo run -p nitpix-app --release -- some-video.mkv
-cargo xtask ci             # the same checks GitHub CI runs
+nitpix reference.mkv encoded.mkv                    # compare two files side by side
+nitpix --layout grid a.mp4 b.mp4 c.mp4 d.mp4        # four in a grid
+nitpix --layout diff --zoom 4 ref.png test.png      # difference heat map at 4×
+nitpix --session comparison.json                    # reopen a saved session
 ```
 
-A [justfile](justfile) has shortcuts for these and more (`just run a.mkv b.mkv`, `just test`, `just lint`, `just clean`); `just` lists them. Its cargo commands run through `scripts/with-libclang`, which uses `LIBCLANG_PATH` if set, else a system LLVM 21–18, else the libclang the Nix flake pins.
+Drop files onto the views to open them; raw `.yuv` files ask for size, pixel format and frame rate.
 
-`NITPIX_FFMPEG_DIR=/path/to/lib` runs NitPix with another FFmpeg 8.x build, e.g. a GPL one with x264/x265.
+| Keys | |
+|---|---|
+| <kbd>Space</kbd> <kbd>←</kbd> <kbd>→</kbd> <kbd>Home</kbd> <kbd>End</kbd> | play / pause, step, jump |
+| <kbd>1</kbd>–<kbd>4</kbd>, <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>4</kbd> | show source n, make it the reference |
+| <kbd>S</kbd> <kbd>B</kbd> <kbd>G</kbd> <kbd>P</kbd> <kbd>D</kbd> | single, side by side, grid, split, difference |
+| <kbd>F</kbd> <kbd>N</kbd> <kbd>+</kbd> <kbd>−</kbd> | fit, 1:1, zoom |
+| <kbd>[</kbd> <kbd>]</kbd> <kbd>L</kbd> | loop A, loop B, loop on/off |
+| <kbd>C</kbd> <kbd>E</kbd> <kbd>T</kbd> | next channel, reset exposure, tone mapping |
+| <kbd>Ctrl</kbd>+drag | draw the metrics region |
+| <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>O</kbd> / <kbd>E</kbd>, <kbd>F12</kbd> | save / open session, export metrics, screenshot |
+| <kbd>F1</kbd> | all shortcuts |
 
-`cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine. With cargo-xwin installed (the Nix devShell has it), it also runs clippy for the Windows target, so Linux-only code is caught without a Windows machine; `--no-cross` skips that.
+## Build from source
 
-### Releases
+Needs Rust stable, a Vulkan (Linux) or DX12 (Windows) driver, and libclang 21 or older for the FFmpeg bindings.
 
-`cargo xtask package` builds the release archive for the current platform (it needs `cargo-about`). Pushing a `v*` tag that matches the workspace version (e.g. `v0.1.0`) runs `.github/workflows/release.yml`, which builds the Linux and Windows archives and publishes them as a GitHub release.
+```sh
+cargo xtask fetch-ffmpeg        # the pinned FFmpeg 8.1.3 LGPL build, into .ffmpeg/
+just run a.mkv b.mkv            # or: cargo run -p nitpix-app --release -- a.mkv b.mkv
+```
 
-### Nix
+The [justfile](justfile) runs cargo through `scripts/with-libclang`, which finds a suitable libclang (`LIBCLANG_PATH`, a system LLVM 21–18, or the one the Nix flake pins); `just` lists every recipe. On Arch: `pacman -S clang21`. `nix develop` gives a shell with the pinned toolchain and all tools.
 
-`nix develop` gives a shell with the pinned toolchain, cargo-xwin, cargo-nextest, cargo-deny and lavapipe. On non-NixOS hosts, binaries built in that shell can't load the host's GPU drivers, so GPU code runs on lavapipe there. Run the app from a plain setup to use the real GPU.
+<details>
+<summary><b>Development: CI, Windows, releases</b></summary>
 
-### Testing on Windows from Linux
+- **CI checks:** `cargo xtask ci` (or `just ci`) runs what GitHub CI runs: fmt, clippy, build, tests and `cargo deny`. GPU tests run on the software adapter (lavapipe: `vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu); `--any-adapter` uses your GPU. With cargo-xwin installed it also runs clippy for the Windows target, so Linux-only code is caught without a Windows machine.
+- **Hardware tests:** `just test-hw` expects hardware decoding and zero-copy on your GPU.
+- **Windows from Linux:** `cargo xtask win-test` cross-compiles the tests and runs them on a Windows machine over SSH; `cargo xtask win-deploy` unpacks a release build there. Configure the machine in `.cargo/xtask.toml` (see `.cargo/xtask.toml.example`).
+- **Nix:** on non-NixOS hosts, binaries built inside `nix develop` can't load the host's GPU drivers and run on lavapipe; build the app outside it to use the real GPU.
+- **Releases:** `cargo xtask package` builds the release archive for the current platform. Pushing a `v*` tag that matches the workspace version builds both archives and publishes a GitHub release.
 
-`cargo xtask win-test` cross-compiles the tests with cargo-xwin, runs them on a Windows machine over SSH (it needs an OpenSSH server and `cargo-nextest`, but no Rust) and copies the JUnit results back. `cargo xtask win-deploy` builds and unpacks a release there. Configure the machine in `.cargo/xtask.toml`; `.cargo/xtask.toml.example` shows the format.
+</details>
+
+## Project status
+
+Early development, built milestone by milestone from the [spec](docs/spec.md): decoding and playback, multi-source comparison, still images, color and HDR, zero-copy on Linux, metrics and the difference view, and export, sessions and shortcuts are done. Still open: zero-copy on Windows and on NVIDIA under Linux, which wait for test hardware. Each [milestone note](docs/milestones/) says what was verified on which hardware; [decisions.md](docs/decisions.md) records the choices made along the way.
+
+NitPix only analyses: it never generates or alters images. Variants to compare are made with other tools and opened as files.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). Release archives bundle FFmpeg under the LGPL; its license, source and the notices for all Rust dependencies ship with them.

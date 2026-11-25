@@ -46,6 +46,8 @@ pub struct Settings {
     /// just before closing (scripted checks of R-22 and R-23).
     pub save_session: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
+    /// The same with the whole window, panels included (README images).
+    pub screenshot_window: Option<PathBuf>,
     pub export_metrics: Option<PathBuf>,
 }
 
@@ -301,7 +303,12 @@ impl NitPixApp {
 
     /// Asks egui for a screenshot; the views' part is saved as PNG when it arrives (R-22).
     fn screenshot(&mut self, path: PathBuf, ctx: &egui::Context) {
-        let rect = self.views_rect * ctx.pixels_per_point();
+        self.capture(path, self.views_rect, ctx);
+    }
+
+    /// Saves the part of the window inside `rect` (points) as PNG once egui delivers it.
+    fn capture(&mut self, path: PathBuf, rect: egui::Rect, ctx: &egui::Context) {
+        let rect = rect * ctx.pixels_per_point();
         let (tx, repaint) = (self.screenshots.0.clone(), ctx.clone());
         let callback = egui::ScreenshotCallback::new(move |image| {
             let result = export::save_png(&image, rect, &path).map(|()| path).map_err(|e| format!("{e:#}"));
@@ -772,6 +779,9 @@ impl eframe::App for NitPixApp {
             Some(n) if self.frames + 3 == n => {
                 if let Some(path) = self.settings.screenshot.take() {
                     self.screenshot(path, &ctx);
+                }
+                if let Some(path) = self.settings.screenshot_window.take() {
+                    self.capture(path, ctx.content_rect(), &ctx);
                 }
                 ctx.request_repaint();
             }

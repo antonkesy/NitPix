@@ -23,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
     "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split|diff] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
-              [--session <file>] [--exit-after-frames <n> [--save-session <file>] [--screenshot <file.png>]
+              [--session <file>] [--exit-after-frames <n> [--save-session <file>] [--screenshot[-window] <file.png>]
               [--export-metrics <file.csv|json>]] [FILE...]   (up to four files)";
 
 fn parse_args() -> Result<app::Settings> {
@@ -35,6 +35,7 @@ fn parse_args() -> Result<app::Settings> {
         session: None,
         save_session: None,
         screenshot: None,
+        screenshot_window: None,
         export_metrics: None,
         open: Vec::new(),
         layout: None,
@@ -58,6 +59,9 @@ fn parse_args() -> Result<app::Settings> {
             }
             Some("--screenshot") => {
                 settings.screenshot = Some(args.next().context("--screenshot needs a file")?.into())
+            }
+            Some("--screenshot-window") => {
+                settings.screenshot_window = Some(args.next().context("--screenshot-window needs a file")?.into());
             }
             Some("--export-metrics") => {
                 settings.export_metrics = Some(args.next().context("--export-metrics needs a file")?.into());

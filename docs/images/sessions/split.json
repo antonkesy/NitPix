@@ -1,0 +1,75 @@
+{
+  "nitpix_session": 1,
+  "sources": [
+    {
+      "path": "reference.mp4",
+      "raw": null,
+      "offset_frames": 0,
+      "align_scale": 1.0,
+      "align_offset": [
+        0.0,
+        0.0
+      ],
+      "color": {
+        "primaries": null,
+        "transfer": null,
+        "matrix": null,
+        "range": null
+      }
+    },
+    {
+      "path": "av1_crf52.mp4",
+      "raw": null,
+      "offset_frames": 0,
+      "align_scale": 1.0,
+      "align_offset": [
+        0.0,
+        0.0
+      ],
+      "color": {
+        "primaries": null,
+        "transfer": null,
+        "matrix": null,
+        "range": null
+      }
+    }
+  ],
+  "reference": 0,
+  "active": 0,
+  "layout": "Split",
+  "split": {
+    "kind": "Diagonal",
+    "position": 0.5,
+    "a": 0,
+    "b": 1
+  },
+  "difference": {
+    "other": 1,
+    "mode": "Heatmap",
+    "amplify": 4.0
+  },
+  "view": {
+    "zoom": 4.0,
+    "center": [
+      1300.0,
+      255.0
+    ]
+  },
+  "time": 2.5,
+  "loop_a": null,
+  "loop_b": null,
+  "looping": false,
+  "display": {
+    "channel": "Color",
+    "exposure_ev": 0.0,
+    "tone_map": true
+  },
+  "pin": null,
+  "metrics": {
+    "enabled": true,
+    "vmaf": false,
+    "ms_ssim": true,
+    "flip": true,
+    "roi": null
+  }
+}
