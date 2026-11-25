@@ -515,3 +515,11 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - `.github/workflows/release.yml` runs it on ubuntu-22.04 (glibc 2.35, D-29) and windows-latest for a `v*` tag, which must match the workspace version. It then publishes a GitHub release with notes from `cargo xtask release-notes`: downloads, glibc baseline, the bundled FFmpeg, and each milestone's status.
   - Package builds put only `$ORIGIN/lib` into the runpath themselves (`NITPIX_PACKAGE`). The development FFmpeg directory is left out.
   - On Linux, rustc's self-contained linker still appends its library search directories after `$ORIGIN/lib`. The bundled libraries come first, so this doesn't change what is loaded.
+
+### D-83 · Shaders that DX12's FXC compiles · Default
+- **Context:** on DX12, wgpu compiles WGSL through HLSL with FXC. FXC failed on the view shader with "internal error: argument pulled into unrelated predicate": a `discard` ahead of loops, and functions returning from inside `switch` statements called within those loops. The compute shaders were unaffected.
+- **Decision:**
+  - Fragment shaders discard once, at the end.
+  - Functions they call use if chains with one return instead of `switch`.
+  - Small helpers (sRGB, tone mapping) are branch-free with `select`.
+  - GitHub's Windows job (WARP) checks this on every push. Moving to DXC would need a new dependency, so FXC stays the compiler until a shader can't be written this way.
