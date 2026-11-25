@@ -37,49 +37,43 @@ struct Params {
 @group(0) @binding(4) var codes_b: texture_2d<f32>;
 
 // The display value of one pixel's working and code values: encoded RGB and the alpha to
-// composite with (CPU reference: `display`).
+// composite with (CPU reference: `display`). If chains and one return, no switch: FXC (DX12)
+// fails on switches with returns inside the loops below.
 fn display_value(w: vec4<f32>, c: vec4<f32>) -> vec4<f32> {
-    switch p.channel {
-        case 4u: {
-            return vec4<f32>(vec3<f32>(w.a), 1.0);
+    let ch = p.channel;
+    var out: vec4<f32>;
+    if (ch == 4u) {
+        out = vec4<f32>(vec3<f32>(w.a), 1.0);
+    } else if (ch == 5u) {
+        out = vec4<f32>(vec3<f32>(c.r), 1.0);
+    } else if (ch == 6u) {
+        out = vec4<f32>(vec3<f32>(c.g), 1.0);
+    } else if (ch == 7u) {
+        out = vec4<f32>(vec3<f32>(c.b), 1.0);
+    } else {
+        var rgb = w.rgb * p.exposure;
+        if (p.peak > 0.0) {
+            rgb = tone_map(rgb, p.peak);
         }
-        case 5u: {
-            return vec4<f32>(vec3<f32>(c.r), 1.0);
+        let disp = clamp(p.to_display * rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        var lin = disp;
+        var alpha = w.a;
+        if (ch == 1u) {
+            lin = vec3<f32>(disp.r);
+            alpha = 1.0;
+        } else if (ch == 2u) {
+            lin = vec3<f32>(disp.g);
+            alpha = 1.0;
+        } else if (ch == 3u) {
+            lin = vec3<f32>(disp.b);
+            alpha = 1.0;
+        } else if (ch == 8u) {
+            lin = vec3<f32>(dot(vec3<f32>(0.2126, 0.7152, 0.0722), disp));
+            alpha = 1.0;
         }
-        case 6u: {
-            return vec4<f32>(vec3<f32>(c.g), 1.0);
-        }
-        case 7u: {
-            return vec4<f32>(vec3<f32>(c.b), 1.0);
-        }
-        default: {
-            var rgb = w.rgb * p.exposure;
-            if (p.peak > 0.0) {
-                rgb = tone_map(rgb, p.peak);
-            }
-            let disp = clamp(p.to_display * rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-            var lin = disp;
-            var alpha = 1.0;
-            switch p.channel {
-                case 1u: {
-                    lin = vec3<f32>(disp.r);
-                }
-                case 2u: {
-                    lin = vec3<f32>(disp.g);
-                }
-                case 3u: {
-                    lin = vec3<f32>(disp.b);
-                }
-                case 8u: {
-                    lin = vec3<f32>(dot(vec3<f32>(0.2126, 0.7152, 0.0722), disp));
-                }
-                default: {
-                    alpha = w.a;
-                }
-            }
-            return vec4<f32>(srgb_oetf(lin.r), srgb_oetf(lin.g), srgb_oetf(lin.b), alpha);
-        }
+        out = vec4<f32>(srgb_oetf(lin.r), srgb_oetf(lin.g), srgb_oetf(lin.b), alpha);
     }
+    return out;
 }
 
 // |display(A) − display(B)| at one texel.
@@ -105,13 +99,23 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let pos = frag.xy;
-    if (p.clip_enabled == 1u && dot(p.clip_normal, pos) < p.clip_d) {
-        discard;
-    }
     let src = pos * p.scale + p.offset;
-    if (src.x < 0.0 || src.y < 0.0 || src.x >= p.src_size.x || src.y >= p.src_size.y) {
+    let clipped = p.clip_enabled == 1u && dot(p.clip_normal, pos) < p.clip_d;
+    let outside = src.x < 0.0 || src.y < 0.0 || src.x >= p.src_size.x || src.y >= p.src_size.y;
+    // FXC (DX12) fails on a discard ahead of the loops in `shade`, so it comes last.
+    let visible = !clipped && !outside;
+    var color = vec4<f32>(0.0);
+    if (visible) {
+        color = shade(pos, src);
+    }
+    if (!visible) {
         discard;
     }
+    return color;
+}
+
+// The color of a visible framebuffer pixel at `pos`, showing source position `src`.
+fn shade(pos: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
     var color: vec4<f32>;
     if (p.diff_mode != 0u) {
         var d: vec3<f32>;

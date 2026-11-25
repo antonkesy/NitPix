@@ -34,19 +34,15 @@ fn hlg_inverse_oetf(v: f32) -> f32 {
     return (exp((x - c) / a) + b) / 12.0;
 }
 
+// The helpers used by the view shader have no early returns: FXC (DX12) mis-compiles them in
+// fragment shaders with loops and discard.
 fn srgb_eotf(v: f32) -> f32 {
-    if (v <= 0.04045) {
-        return v / 12.92;
-    }
-    return pow((v + 0.055) / 1.055, 2.4);
+    return select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
 }
 
 fn srgb_oetf(l: f32) -> f32 {
     let x = clamp(l, 0.0, 1.0);
-    if (x <= 0.0031308) {
-        return x * 12.92;
-    }
-    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
 }
 
 // Normalized code values to relative linear light (1.0 = reference white), in the source's
@@ -79,9 +75,7 @@ fn linearize(transfer: u32, rgb: vec3<f32>, weights: vec3<f32>) -> vec3<f32> {
 // Extended Reinhard on max(R, G, B): `peak` maps to 1, hue is kept.
 fn tone_map(rgb: vec3<f32>, peak: f32) -> vec3<f32> {
     let m = max(rgb.r, max(rgb.g, rgb.b));
-    if (m <= 0.0) {
-        return rgb;
-    }
-    let mapped = m * (1.0 + m / (peak * peak)) / (1.0 + m);
-    return rgb * (mapped / m);
+    let safe = max(m, 1e-30);
+    let mapped = safe * (1.0 + safe / (peak * peak)) / (1.0 + safe);
+    return select(rgb * (mapped / safe), rgb, m <= 0.0);
 }

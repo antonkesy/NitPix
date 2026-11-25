@@ -65,10 +65,18 @@ impl Vmaf {
             .expect("no NUL");
             let mut dist = graph.create_filter_context(&buffer, c"dist", Some(&args)).map_err(err("buffer"))?;
             let mut reference = graph.create_filter_context(&buffer, c"ref", Some(&args)).map_err(err("buffer"))?;
-            let vmaf_args = CString::new(format!("log_fmt=json:log_path={}:n_threads={threads}", log.display()))
+            // Options are set one by one: in an option string, the colon of a Windows path
+            // (C:\...) would end the value.
+            let log_path = CString::new(log.display().to_string())
                 .map_err(|_| Error::Vmaf("temporary path contains NUL".into()))?;
             let libvmaf = AVFilter::get_by_name(c"libvmaf").expect("checked above");
-            let mut vmaf = graph.create_filter_context(&libvmaf, c"vmaf", Some(&vmaf_args)).map_err(err("libvmaf"))?;
+            let mut vmaf = graph
+                .alloc_filter_context(&libvmaf, c"vmaf")
+                .ok_or_else(|| Error::Vmaf("allocating libvmaf".into()))?;
+            vmaf.opt_set(c"log_fmt", c"json").map_err(err("libvmaf log_fmt"))?;
+            vmaf.opt_set(c"log_path", &log_path).map_err(err("libvmaf log_path"))?;
+            vmaf.opt_set_int(c"n_threads", i64::from(threads)).map_err(err("libvmaf n_threads"))?;
+            vmaf.init_str(None).map_err(err("libvmaf"))?;
             let sink = AVFilter::get_by_name(c"buffersink").expect("FFmpeg always has buffersink");
             let mut out = graph.create_filter_context(&sink, c"out", None).map_err(err("buffersink"))?;
             dist.link(0, &mut vmaf, 0).map_err(err("link"))?;
