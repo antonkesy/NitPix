@@ -1,0 +1,14 @@
+# cargo-about: THIRD_PARTY_NOTICES.md for release archives (`cargo xtask package`). The accepted
+# licenses are the ones `cargo deny` allows (deny.toml).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSD-2-Clause-Patent",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]

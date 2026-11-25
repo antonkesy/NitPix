@@ -504,3 +504,14 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - Letters switch layouts (S, B, G, P, D).
   - 1–4 flips the single view; Shift+1–4 sets the reference.
   - Ctrl+O, Ctrl+S, F12 and Ctrl+E open, save, take a screenshot and export the metrics.
+
+## Release
+
+### D-82 · Release archives and workflow · Default
+- **Decision:**
+  - `cargo xtask package` builds a release (symbols kept, debug info stripped) and archives it with FFmpeg's libraries, `LICENSE`, FFmpeg's LGPL text and source offer (`licenses/`), `THIRD_PARTY_NOTICES.md` from cargo-about (`about.toml` accepts what `deny.toml` allows) and the README.
+    - **Linux:** `nitpix-<version>-linux-x86_64.tar.gz` with `lib/`.
+    - **Windows:** `nitpix-<version>-windows-x64.zip` with `ffmpeg\`.
+  - `.github/workflows/release.yml` runs it on ubuntu-22.04 (glibc 2.35, D-29) and windows-latest for a `v*` tag, which must match the workspace version. It then publishes a GitHub release with notes from `cargo xtask release-notes`: downloads, glibc baseline, the bundled FFmpeg, and each milestone's status.
+  - Package builds put only `$ORIGIN/lib` into the runpath themselves (`NITPIX_PACKAGE`). The development FFmpeg directory is left out.
+  - On Linux, rustc's self-contained linker still appends its library search directories after `$ORIGIN/lib`. The bundled libraries come first, so this doesn't change what is loaded.

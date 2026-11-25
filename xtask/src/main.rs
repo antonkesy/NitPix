@@ -14,6 +14,7 @@ mod config;
 mod ffmpeg;
 mod flip_images;
 mod gen_testdata;
+mod package;
 mod remote;
 mod tools;
 mod win_deploy;
@@ -41,6 +42,11 @@ commands:
       (needs libx264, libx265, libsvtav1), expected ffprobe output,
       per-frame checksums and metric results from the pinned build.
       --metrics regenerates only the metric pairs.
+  package
+      Release build and archive for this platform (Linux .tar.gz, Windows .zip)
+      with the FFmpeg libraries, licenses and THIRD_PARTY_NOTICES.md (cargo-about).
+  release-notes <tag>
+      Print the GitHub release notes, built from docs/milestones/.
   win-test [--software-only] [-- <nextest filters>]
       Cross-build the tests for x86_64-pc-windows-msvc, run them on the Windows
       machine with cargo-nextest and copy junit.xml back. Fails if the remote
@@ -58,6 +64,8 @@ fn main() -> Result<()> {
         Some("ci") => ci::run(&rest),
         Some("fetch-ffmpeg") => ffmpeg::run(&rest),
         Some("fetch-flip-images") => flip_images::run(&rest),
+        Some("package") => package::run(&rest),
+        Some("release-notes") => package::notes(&rest),
         Some("gen-testdata") => gen_testdata::run(&rest),
         Some("win-test") => win_test::run(&rest),
         Some("win-deploy") => {

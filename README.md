@@ -20,6 +20,10 @@ A [justfile](justfile) has shortcuts for these and more (`just run a.mkv b.mkv`,
 
 `cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine.
 
+### Releases
+
+`cargo xtask package` builds the release archive for the current platform (it needs `cargo-about`). Pushing a `v*` tag that matches the workspace version (e.g. `v0.1.0`) runs `.github/workflows/release.yml`, which builds the Linux and Windows archives and publishes them as a GitHub release.
+
 ### Nix
 
 `nix develop` gives a shell with the pinned toolchain, cargo-xwin, cargo-nextest, cargo-deny and lavapipe. On non-NixOS hosts, binaries built in that shell can't load the host's GPU drivers, so GPU code runs on lavapipe there. Run the app from a plain setup to use the real GPU.

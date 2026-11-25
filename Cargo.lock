@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "nitpix-app"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "nitpix-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "nitpix-gpu"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "nitpix-core",
  "nitpix-metrics",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "nitpix-media"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "nitpix-metrics"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "nitpix-core",
  "nitpix-media",
@@ -3701,7 +3701,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",

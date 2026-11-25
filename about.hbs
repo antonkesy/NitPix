@@ -1,0 +1,22 @@
+# Third-party notices
+
+NitPix is licensed under the MIT license. It includes the following Rust crates. FFmpeg, which
+NitPix loads as shared libraries, is covered in `licenses/`.
+
+{{#each overview}}
+- {{{name}}} ({{count}} crates)
+{{/each}}
+
+{{#each licenses}}
+## {{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+```
+{{{text}}}
+```
+
+{{/each}}

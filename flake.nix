@@ -45,6 +45,7 @@
           cargo-xwin
           cargo-nextest
           cargo-deny
+          cargo-about
           just
           # cargo-xwin's cross toolchain: clang-cl, lld-link, llvm-lib
           llvmPackages.clang-unwrapped

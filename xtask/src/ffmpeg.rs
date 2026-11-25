@@ -20,8 +20,8 @@ use crate::tools::{require, run as run_cmd, workspace_root};
 const LAYOUT: &str = "3";
 
 /// BtbN's month-end autobuilds are kept long-term; dailies disappear after about two weeks.
-const RELEASE: &str = "autobuild-2026-10-31-12-59";
-const BUILD: &str = "ffmpeg-n8.1.3-27-g8dca1586f4";
+pub const RELEASE: &str = "autobuild-2026-10-31-12-59";
+pub const BUILD: &str = "ffmpeg-n8.1.3-27-g8dca1586f4";
 pub const VERSION: &str = "8.1.3";
 
 struct Pin {
