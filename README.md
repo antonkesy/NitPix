@@ -14,7 +14,7 @@ cargo run -p nitpix-app --release -- some-video.mkv
 cargo xtask ci             # the same checks GitHub CI runs
 ```
 
-A [justfile](justfile) has shortcuts for these and more (`just run a.mkv b.mkv`, `just test`, `just lint`, `just clean`); `just` lists them.
+A [justfile](justfile) has shortcuts for these and more (`just run a.mkv b.mkv`, `just test`, `just lint`, `just clean`); `just` lists them. Its cargo commands run through `scripts/with-libclang`, which uses `LIBCLANG_PATH` if set, else a system LLVM 21–18, else the libclang the Nix flake pins.
 
 `NITPIX_FFMPEG_DIR=/path/to/lib` runs NitPix with another FFmpeg 8.x build, e.g. a GPL one with x264/x265.
 

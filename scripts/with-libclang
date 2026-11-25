@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs a command with LIBCLANG_PATH pointing at libclang 21 or older, which the FFmpeg bindings
+# need (bindgen 0.71 breaks with libclang 22+, D-43). An LIBCLANG_PATH that is already set wins.
+# Otherwise: a system LLVM 21 to 18, else the one the Nix flake pins.
+#
+#   scripts/with-libclang cargo build
+
+if [ -z "$LIBCLANG_PATH" ]; then
+    for v in 21 20 19 18; do
+        for dir in "/usr/lib/llvm-$v/lib" "/usr/lib/llvm$v/lib" "/usr/lib64/llvm$v/lib"; do
+            if ls "$dir"/libclang.so* >/dev/null 2>&1; then
+                LIBCLANG_PATH=$dir
+                break 2
+            fi
+        done
+    done
+fi
+
+if [ -z "$LIBCLANG_PATH" ] && command -v nix >/dev/null 2>&1; then
+    root=$(cd "$(dirname "$0")/.." && pwd)
+    system=$(nix eval --impure --raw --expr builtins.currentSystem 2>/dev/null)
+    LIBCLANG_PATH=$(nix eval --raw "$root#devShells.$system.default.LIBCLANG_PATH" 2>/dev/null)
+    # Evaluating doesn't download; make sure the store path exists.
+    if [ -n "$LIBCLANG_PATH" ] && [ ! -d "$LIBCLANG_PATH" ]; then
+        nix-store --realise "${LIBCLANG_PATH%/lib}" >/dev/null 2>&1
+    fi
+fi
+
+if [ -z "$LIBCLANG_PATH" ]; then
+    echo "with-libclang: no libclang 21 or older found; install clang 21 (Arch: clang21) and set" >&2
+    echo "LIBCLANG_PATH, or install Nix to use the flake's (see README)." >&2
+else
+    export LIBCLANG_PATH
+fi
+exec "$@"
