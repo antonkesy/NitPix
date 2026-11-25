@@ -18,7 +18,7 @@ A [justfile](justfile) has shortcuts for these and more (`just run a.mkv b.mkv`,
 
 `NITPIX_FFMPEG_DIR=/path/to/lib` runs NitPix with another FFmpeg 8.x build, e.g. a GPL one with x264/x265.
 
-`cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine.
+`cargo xtask ci` runs the GPU tests on the software adapter, as CI does. It needs lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu) and `cargo-deny`. `--any-adapter` uses your GPU instead, `--no-deny` skips the license check, and `--windows` also runs the tests on the Windows machine. With cargo-xwin installed (the Nix devShell has it), it also runs clippy for the Windows target, so Linux-only code is caught without a Windows machine; `--no-cross` skips that.
 
 ### Releases
 

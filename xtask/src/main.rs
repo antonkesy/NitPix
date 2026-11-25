@@ -26,10 +26,11 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
-  ci [--no-deny] [--any-adapter] [--windows]
+  ci [--no-deny] [--any-adapter] [--windows] [--cross | --no-cross]
       Run the CI checks locally: fmt, clippy -D warnings, build, test (GPU tests
-      on the software adapter unless --any-adapter) and cargo deny. --windows
-      also runs win-test.
+      on the software adapter unless --any-adapter) and cargo deny. On Linux,
+      clippy also runs for Windows through cargo-xwin when it's installed
+      (--cross requires it, --no-cross skips it). --windows also runs win-test.
   fetch-ffmpeg [--target windows|linux]
       Download the pinned FFmpeg build (checksum-verified) into .ffmpeg/host,
       or .ffmpeg/win64 for cross builds. Builds find .ffmpeg/host through

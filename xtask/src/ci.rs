@@ -5,22 +5,33 @@
 //! `cargo deny check`. GPU tests run strictly on the software adapter (lavapipe / WARP), as on
 //! GitHub, unless `--any-adapter` is given. `--windows` then runs `win-test` on the Windows
 //! machine.
+//!
+//! On Linux, clippy also runs for `x86_64-pc-windows-msvc` through cargo-xwin, so code that only
+//! builds on Linux is caught without a Windows machine. It runs when cargo-xwin is installed (the
+//! Nix devShell has it); `--cross` requires it, `--no-cross` skips it.
 
 use anyhow::{Result, bail};
 
 use crate::ffmpeg;
-use crate::tools::{cargo, check_libclang, require, run as run_cmd, workspace_root};
+use crate::tools::{
+    WINDOWS_TARGET, cargo, check_libclang, require, run as run_cmd, windows_ffmpeg, windows_ffmpeg_env, workspace_root,
+    xwin_env,
+};
 use crate::win_test;
 
 pub fn run(args: &[String]) -> Result<()> {
     let mut deny = true;
     let mut any_adapter = false;
     let mut windows = false;
+    // None: when cargo-xwin is available.
+    let mut cross: Option<bool> = None;
     for arg in args {
         match arg.as_str() {
             "--no-deny" => deny = false,
             "--any-adapter" => any_adapter = true,
             "--windows" => windows = true,
+            "--cross" => cross = Some(true),
+            "--no-cross" => cross = Some(false),
             other => bail!("unknown ci option `{other}`"),
         }
     }
@@ -65,6 +76,26 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if deny {
         step("deny", &["deny", "check"])?;
+    }
+    if !cfg!(windows) {
+        let xwin = cargo().args(["xwin", "--version"]).output().is_ok_and(|o| o.status.success());
+        match cross {
+            Some(true) if !xwin => bail!("--cross needs cargo-xwin (cargo install cargo-xwin, or the Nix devShell)"),
+            Some(false) => {}
+            _ if !xwin => println!("==> cross-check for Windows skipped: cargo-xwin isn't installed"),
+            _ => {
+                println!("==> clippy ({WINDOWS_TARGET}, cargo-xwin)");
+                let ffmpeg = windows_ffmpeg()?;
+                run_cmd(
+                    cargo()
+                        .current_dir(&ws)
+                        .envs(xwin_env()?)
+                        .envs(windows_ffmpeg_env(&ffmpeg))
+                        .args(["clippy", "--target", WINDOWS_TARGET, "--workspace", "--all-targets"])
+                        .args(["--", "-D", "warnings"]),
+                )?;
+            }
+        }
     }
     if windows {
         println!("==> win-test");
