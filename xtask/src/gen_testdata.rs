@@ -7,7 +7,9 @@
 //!   - `<clip>.ffprobe.json`: `ffprobe -show_streams -show_frames` (R-36, R-37);
 //!   - `<clip>.framecrc`: Adler-32 of every decoded frame in its native pixel format (seek tests).
 //! - Metric pairs (M4): a corpus clip re-encoded at low quality, plus the pinned FFmpeg's
-//!   per-frame psnr, ssim and libvmaf (VMAF, float_ms_ssim) results for the pair (N-05).
+//!   per-frame psnr, ssim, libvmaf (VMAF with each model, float_ms_ssim, CAMBI) and xpsnr results
+//!   for the pair (N-05, R-52). `--metric-references` recomputes only those results, from the
+//!   committed pairs, without an encoder.
 //!
 //! Every file is small, and the corpus is committed so tests and CI never need an encoder.
 //! `testdata/README.md` lists what each clip is for.
@@ -279,7 +281,16 @@ pub fn run(args: &[String]) -> Result<()> {
     let metrics_only = match args {
         [] => false,
         [flag] if flag == "--metrics" => true,
-        _ => bail!("gen-testdata takes no arguments except --metrics"),
+        [flag] if flag == "--metric-references" => {
+            let pinned = fetch(Platform::host(), true)?.join("bin");
+            let out = workspace_root().join("testdata");
+            for (reference, distorted, _) in METRIC_PAIRS {
+                println!("==> {distorted}");
+                metric_references(&pinned, &out, &out.join(reference), &out.join(distorted))?;
+            }
+            return Ok(());
+        }
+        _ => bail!("gen-testdata takes no arguments except --metrics or --metric-references"),
     };
     if cfg!(windows) {
         bail!("gen-testdata runs on Linux (the corpus is committed, so Windows never needs it)");
@@ -394,7 +405,9 @@ const METRIC_PAIRS: &[(&str, &str, &[&str])] = &[
 /// input and the reference as the second:
 /// - `<distorted>.psnr.txt` and `<distorted>.ssim.txt`: per-frame `lavfi.*` metadata as printed
 ///   by the `metadata` filter;
-/// - `<distorted>.vmaf.json`: libvmaf's JSON log (VMAF with the default model, float_ms_ssim).
+/// - `<distorted>.vmaf.json`: libvmaf's JSON log (VMAF with the default model, float_ms_ssim);
+/// - `<distorted>.vmaf_neg.json`, `.vmaf_4k.json`: the NEG model with CAMBI, and the 4K model;
+/// - `<distorted>.xpsnr.txt`: per-frame `lavfi.xpsnr.*` metadata.
 fn metric_pairs(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {
     for (reference, distorted, args) in METRIC_PAIRS {
         println!("==> {distorted}");
@@ -407,21 +420,32 @@ fn metric_pairs(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {
                 .args(*args)
                 .arg(&distorted),
         )?;
-        let name = distorted.file_name().unwrap().to_string_lossy().into_owned();
-        let compare = |filter: String| {
-            run_cmd(
-                Command::new(pinned.join("ffmpeg"))
-                    .current_dir(out)
-                    .args(["-hide_banner", "-loglevel", "error", "-i"])
-                    .arg(&distorted)
-                    .arg("-i")
-                    .arg(&reference)
-                    .args(["-lavfi", &format!("[0:v][1:v]{filter}"), "-f", "null", "-"]),
-            )
-        };
-        compare(format!("psnr,metadata=mode=print:file={name}.psnr.txt"))?;
-        compare(format!("ssim,metadata=mode=print:file={name}.ssim.txt"))?;
-        compare(format!("libvmaf=log_fmt=json:log_path={name}.vmaf.json:feature=name=float_ms_ssim"))?;
+        metric_references(pinned, out, &reference, &distorted)?;
     }
+    Ok(())
+}
+
+/// The pinned FFmpeg's results for one pair (see [`metric_pairs`]).
+fn metric_references(pinned: &Path, out: &Path, reference: &Path, distorted: &Path) -> Result<()> {
+    let name = distorted.file_name().context("pair without a file name")?.to_string_lossy().into_owned();
+    let compare = |filter: String| {
+        run_cmd(
+            Command::new(pinned.join("ffmpeg"))
+                .current_dir(out)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(distorted)
+                .arg("-i")
+                .arg(reference)
+                .args(["-lavfi", &format!("[0:v][1:v]{filter}"), "-f", "null", "-"]),
+        )
+    };
+    compare(format!("psnr,metadata=mode=print:file={name}.psnr.txt"))?;
+    compare(format!("ssim,metadata=mode=print:file={name}.ssim.txt"))?;
+    compare(format!("libvmaf=log_fmt=json:log_path={name}.vmaf.json:feature=name=float_ms_ssim"))?;
+    compare(format!(
+        "libvmaf=log_fmt=json:log_path={name}.vmaf_neg.json:model=version=vmaf_v0.6.1neg:feature=name=cambi"
+    ))?;
+    compare(format!("libvmaf=log_fmt=json:log_path={name}.vmaf_4k.json:model=version=vmaf_4k_v0.6.1"))?;
+    compare(format!("xpsnr,metadata=mode=print:file={name}.xpsnr.txt"))?;
     Ok(())
 }

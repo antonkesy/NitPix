@@ -576,3 +576,26 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - A Bitstream tab plots each source's frame sizes (kB) or bitrate (kbit/s over the trailing second) against timeline time, so sources with different frame rates line up. Keyframes are marked; a click seeks.
   - Sizes and key flags come from the frame index (packet sizes, D-19). Sources indexed by decoding have no sizes and say so.
   - The reference's keyframes are marked under the timeline slider. The transport shows the shown frame's picture type from the decoder (the index doesn't know it).
+
+### D-91 · More metrics through FFmpeg's filters · Default
+- **Decision:**
+  - VMAF, CAMBI and XPSNR run through FFmpeg's own filters (libvmaf, xpsnr) on a shared two-input graph that takes (distorted, reference) pairs in display order (`ffmpeg/pair.rs`). Options are set one by one, as for VMAF's log path (Windows paths have colons).
+  - **VMAF model:** v0.6.1 (default), NEG or 4K, all built into libvmaf.
+  - **CAMBI:** libvmaf's banding feature, run with VMAF when chosen.
+  - **XPSNR:** per plane from each output frame's `lavfi.xpsnr.*` metadata; the panel shows Y, the exports all three.
+  - All three arrive when the job ends, like VMAF.
+  - **Reference data:** `cargo xtask gen-testdata --metric-references` recomputes the pinned FFmpeg's results from the committed pairs, without an encoder.
+  - The tests match them exactly: same code, same inputs.
+
+### D-92 · ΔE · Default
+- **Decision:** one ΔE per frame, chosen by the reference, as FLIP is (D-78):
+  - **SDR: CIEDE2000.** The display path's working light is converted to linear BT.709 and clamped (what is shown), then to CIELAB with D65 white.
+  - **HDR: ΔE ITP (BT.2124).** BT.2020 light with reference white at 203 cd/m², through ICtCp.
+  - The mean over all pixels is computed on the GPU, from the working textures. The CPU reference is `nitpix_metrics::delta_e`; CIEDE2000 is checked against Sharma, Wu and Dalal's 34 test pairs.
+  - On by default; it costs about as much as PSNR.
+
+### D-93 · Worst frames · Default
+- **Decision:**
+  - Per source, the 10 worst frames by a chosen metric are listed in the Metrics panel; a click seeks. Lowest first for qualities, highest first for FLIP, ΔE and CAMBI.
+  - Ties keep frame order, and identical frames (PSNR ∞) count as the best.
+  - The JSON export lists the 10 worst frames for every metric.

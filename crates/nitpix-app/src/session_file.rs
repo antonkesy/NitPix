@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use nitpix_core::{ColorRange, Matrix, PixelFormat, Primaries, Rational, Transfer};
 use nitpix_gpu::view::{Channel, DiffMode};
-use nitpix_media::RawVideoOptions;
+use nitpix_media::{RawVideoOptions, VmafModel};
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{Metrics, Roi};
@@ -100,14 +100,27 @@ pub struct DisplayEntry {
     pub tone_map: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricsEntry {
     pub enabled: bool,
     pub vmaf: bool,
     pub ms_ssim: bool,
     pub flip: bool,
+    /// R-51, added after version 1 was written: older files read with the defaults.
+    #[serde(default)]
+    pub vmaf_model: Option<String>,
+    #[serde(default)]
+    pub cambi: bool,
+    #[serde(default)]
+    pub xpsnr: bool,
+    #[serde(default = "yes")]
+    pub delta_e: bool,
     /// x, y, width, height in reference pixels.
     pub roi: Option<[u32; 4]>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn normal_speed() -> f64 {
@@ -188,6 +201,10 @@ impl SessionFile {
                 vmaf: metrics.vmaf,
                 ms_ssim: metrics.ms_ssim,
                 flip: metrics.flip,
+                vmaf_model: Some(name(metrics.vmaf_options.model)),
+                cambi: metrics.vmaf_options.cambi,
+                xpsnr: metrics.xpsnr,
+                delta_e: metrics.delta_e,
                 roi: metrics.roi.map(|r| [r.x, r.y, r.w, r.h]),
             },
         }
@@ -225,6 +242,7 @@ impl SessionFile {
         self.layout()?;
         self.split_kind()?;
         self.diff_mode()?;
+        self.vmaf_model()?;
         self.channel()?;
         let n = self.sources.len();
         if n > crate::session::MAX_SLOTS {
@@ -249,6 +267,13 @@ impl SessionFile {
 
     pub fn split_kind(&self) -> Result<SplitKind> {
         parse(&SplitKind::ALL, &self.split.kind, "split kind")
+    }
+
+    pub fn vmaf_model(&self) -> Result<VmafModel> {
+        match &self.metrics.vmaf_model {
+            Some(model) => parse(&VmafModel::ALL, model, "VMAF model"),
+            None => Ok(VmafModel::default()),
+        }
     }
 
     pub fn diff_mode(&self) -> Result<DiffMode> {
@@ -332,7 +357,17 @@ mod tests {
             speed: 0.5,
             display: DisplayEntry { channel: "Y".into(), exposure_ev: -1.5, tone_map: false },
             pin: Some([3.5, 4.5]),
-            metrics: MetricsEntry { enabled: true, vmaf: true, ms_ssim: false, flip: true, roi: Some([2, 4, 30, 20]) },
+            metrics: MetricsEntry {
+                enabled: true,
+                vmaf: true,
+                ms_ssim: false,
+                flip: true,
+                vmaf_model: Some("V061Neg".into()),
+                cambi: true,
+                xpsnr: true,
+                delta_e: false,
+                roi: Some([2, 4, 30, 20]),
+            },
         }
     }
 
@@ -361,6 +396,8 @@ mod tests {
             serde_json::from_str(include_str!("../../../docs/images/sessions/difference.json")).unwrap();
         assert!(!file.difference.swapped);
         assert_eq!(file.speed, 1.0);
+        assert_eq!(file.vmaf_model().unwrap(), VmafModel::V061);
+        assert!(file.metrics.delta_e && !file.metrics.xpsnr && !file.metrics.cambi);
     }
 
     #[test]

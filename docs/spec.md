@@ -1,6 +1,6 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-90)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-93)
 
 ## Overview
 
@@ -334,7 +334,7 @@ R-46 to R-49.
 ### M8 — Metrics workflow
 
 R-50 to R-52.
-- [CI] VMAF (all models), CAMBI and XPSNR match the pinned FFmpeg per frame; CIEDE2000 matches the published test pairs.
+- [CI] VMAF (all models), CAMBI and XPSNR match the pinned FFmpeg per frame; CIEDE2000 matches the published test pairs; the ΔE kernel matches its CPU reference.
 
 ### M9 — Headless, sequences, export
 

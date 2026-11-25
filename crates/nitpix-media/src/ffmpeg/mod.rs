@@ -6,6 +6,8 @@ pub mod demux;
 #[cfg(target_os = "linux")]
 pub(crate) mod hw;
 pub mod loader;
+pub(crate) mod pair;
 pub(crate) mod probe;
 pub mod version;
 pub mod vmaf;
+pub mod xpsnr;

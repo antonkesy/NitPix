@@ -413,6 +413,8 @@ impl NitPixApp {
         let m = &mut self.metrics;
         (m.enabled, m.vmaf, m.ms_ssim, m.flip) =
             (file.metrics.enabled, file.metrics.vmaf, file.metrics.ms_ssim, file.metrics.flip);
+        m.vmaf_options.model = file.vmaf_model().unwrap_or_default();
+        (m.vmaf_options.cambi, m.xpsnr, m.delta_e) = (file.metrics.cambi, file.metrics.xpsnr, file.metrics.delta_e);
         m.roi = file.roi();
     }
 
@@ -534,7 +536,10 @@ impl NitPixApp {
                 egui::CollapsingHeader::new("Display").default_open(true).show(ui, |ui| self.display_ui(ui));
                 egui::CollapsingHeader::new("Metrics")
                     .default_open(true)
-                    .show(ui, |ui| metrics::panel_ui(ui, &mut self.metrics, &self.session));
+                    .show(ui, |ui| metrics::panel_ui(ui, &mut self.metrics, &self.session))
+                    .body_returned
+                    .flatten()
+                    .inspect(|&n| self.session.seek_frame(n));
                 egui::CollapsingHeader::new("Inspector")
                     .default_open(true)
                     .show(ui, |ui| inspector::show(ui, &mut self.session, self.hover, &mut self.inspector));

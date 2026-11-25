@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod component;
+pub mod delta_e;
 pub mod flip;
 pub mod ms_ssim;
 pub mod psnr;

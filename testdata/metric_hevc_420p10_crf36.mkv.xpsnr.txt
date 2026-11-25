@@ -1,0 +1,120 @@
+frame:0    pts:0       pts_time:0
+lavfi.xpsnr.xpsnr.y=39.353371
+lavfi.xpsnr.xpsnr.u=40.032768
+lavfi.xpsnr.xpsnr.v=38.913254
+frame:1    pts:33      pts_time:0.033
+lavfi.xpsnr.xpsnr.y=29.162426
+lavfi.xpsnr.xpsnr.u=29.842270
+lavfi.xpsnr.xpsnr.v=26.951921
+frame:2    pts:67      pts_time:0.067
+lavfi.xpsnr.xpsnr.y=28.798462
+lavfi.xpsnr.xpsnr.u=28.868441
+lavfi.xpsnr.xpsnr.v=26.233662
+frame:3    pts:100     pts_time:0.1
+lavfi.xpsnr.xpsnr.y=29.270773
+lavfi.xpsnr.xpsnr.u=29.435699
+lavfi.xpsnr.xpsnr.v=26.871895
+frame:4    pts:133     pts_time:0.133
+lavfi.xpsnr.xpsnr.y=29.153881
+lavfi.xpsnr.xpsnr.u=29.473557
+lavfi.xpsnr.xpsnr.v=26.625086
+frame:5    pts:167     pts_time:0.167
+lavfi.xpsnr.xpsnr.y=31.032154
+lavfi.xpsnr.xpsnr.u=30.458088
+lavfi.xpsnr.xpsnr.v=29.043560
+frame:6    pts:200     pts_time:0.2
+lavfi.xpsnr.xpsnr.y=28.920811
+lavfi.xpsnr.xpsnr.u=30.123915
+lavfi.xpsnr.xpsnr.v=27.077517
+frame:7    pts:233     pts_time:0.233
+lavfi.xpsnr.xpsnr.y=29.099094
+lavfi.xpsnr.xpsnr.u=29.683292
+lavfi.xpsnr.xpsnr.v=26.659155
+frame:8    pts:267     pts_time:0.267
+lavfi.xpsnr.xpsnr.y=30.662392
+lavfi.xpsnr.xpsnr.u=30.018259
+lavfi.xpsnr.xpsnr.v=28.534870
+frame:9    pts:300     pts_time:0.3
+lavfi.xpsnr.xpsnr.y=27.973494
+lavfi.xpsnr.xpsnr.u=28.496157
+lavfi.xpsnr.xpsnr.v=25.855215
+frame:10   pts:333     pts_time:0.333
+lavfi.xpsnr.xpsnr.y=28.507839
+lavfi.xpsnr.xpsnr.u=28.663755
+lavfi.xpsnr.xpsnr.v=26.719278
+frame:11   pts:367     pts_time:0.367
+lavfi.xpsnr.xpsnr.y=27.540470
+lavfi.xpsnr.xpsnr.u=28.344894
+lavfi.xpsnr.xpsnr.v=25.795147
+frame:12   pts:400     pts_time:0.4
+lavfi.xpsnr.xpsnr.y=29.105249
+lavfi.xpsnr.xpsnr.u=29.112827
+lavfi.xpsnr.xpsnr.v=27.355400
+frame:13   pts:433     pts_time:0.433
+lavfi.xpsnr.xpsnr.y=27.983618
+lavfi.xpsnr.xpsnr.u=28.232912
+lavfi.xpsnr.xpsnr.v=25.498533
+frame:14   pts:467     pts_time:0.467
+lavfi.xpsnr.xpsnr.y=27.620861
+lavfi.xpsnr.xpsnr.u=27.965441
+lavfi.xpsnr.xpsnr.v=25.646643
+frame:15   pts:500     pts_time:0.5
+lavfi.xpsnr.xpsnr.y=29.269726
+lavfi.xpsnr.xpsnr.u=29.385996
+lavfi.xpsnr.xpsnr.v=28.267015
+frame:16   pts:533     pts_time:0.533
+lavfi.xpsnr.xpsnr.y=28.619965
+lavfi.xpsnr.xpsnr.u=28.924280
+lavfi.xpsnr.xpsnr.v=26.892759
+frame:17   pts:567     pts_time:0.567
+lavfi.xpsnr.xpsnr.y=27.657537
+lavfi.xpsnr.xpsnr.u=27.919802
+lavfi.xpsnr.xpsnr.v=26.580893
+frame:18   pts:600     pts_time:0.6
+lavfi.xpsnr.xpsnr.y=29.557016
+lavfi.xpsnr.xpsnr.u=29.184988
+lavfi.xpsnr.xpsnr.v=28.663511
+frame:19   pts:633     pts_time:0.633
+lavfi.xpsnr.xpsnr.y=27.678829
+lavfi.xpsnr.xpsnr.u=27.816393
+lavfi.xpsnr.xpsnr.v=26.500069
+frame:20   pts:667     pts_time:0.667
+lavfi.xpsnr.xpsnr.y=28.490931
+lavfi.xpsnr.xpsnr.u=28.508162
+lavfi.xpsnr.xpsnr.v=26.557037
+frame:21   pts:700     pts_time:0.7
+lavfi.xpsnr.xpsnr.y=29.228325
+lavfi.xpsnr.xpsnr.u=28.306684
+lavfi.xpsnr.xpsnr.v=26.680235
+frame:22   pts:733     pts_time:0.733
+lavfi.xpsnr.xpsnr.y=28.174917
+lavfi.xpsnr.xpsnr.u=27.705288
+lavfi.xpsnr.xpsnr.v=26.358217
+frame:23   pts:767     pts_time:0.767
+lavfi.xpsnr.xpsnr.y=30.186735
+lavfi.xpsnr.xpsnr.u=28.759247
+lavfi.xpsnr.xpsnr.v=28.604528
+frame:24   pts:800     pts_time:0.8
+lavfi.xpsnr.xpsnr.y=28.657314
+lavfi.xpsnr.xpsnr.u=27.409994
+lavfi.xpsnr.xpsnr.v=26.185148
+frame:25   pts:833     pts_time:0.833
+lavfi.xpsnr.xpsnr.y=28.819290
+lavfi.xpsnr.xpsnr.u=28.338848
+lavfi.xpsnr.xpsnr.v=27.672899
+frame:26   pts:867     pts_time:0.867
+lavfi.xpsnr.xpsnr.y=30.151569
+lavfi.xpsnr.xpsnr.u=28.804693
+lavfi.xpsnr.xpsnr.v=28.597315
+frame:27   pts:900     pts_time:0.9
+lavfi.xpsnr.xpsnr.y=28.386200
+lavfi.xpsnr.xpsnr.u=27.019564
+lavfi.xpsnr.xpsnr.v=25.311960
+frame:28   pts:933     pts_time:0.933
+lavfi.xpsnr.xpsnr.y=29.462574
+lavfi.xpsnr.xpsnr.u=27.231226
+lavfi.xpsnr.xpsnr.v=26.201824
+frame:29   pts:967     pts_time:0.967
+lavfi.xpsnr.xpsnr.y=29.247110
+lavfi.xpsnr.xpsnr.u=26.987200
+lavfi.xpsnr.xpsnr.v=26.588257

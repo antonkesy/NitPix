@@ -1,7 +1,8 @@
-//! Metrics against the reference (R-18 to R-21, R-41): a background job decodes every source
-//! again on the copy path, pairs each reference frame with the frame every other source shows
-//! at the same time (D-14), and computes PSNR, SSIM, MS-SSIM and FLIP on the GPU and, if asked,
-//! VMAF through libvmaf. Results stream to the UI frame by frame; VMAF arrives at the end.
+//! Metrics against the reference (R-18 to R-21, R-41, R-51): a background job decodes every
+//! source again on the copy path, pairs each reference frame with the frame every other source
+//! shows at the same time (D-14), and computes PSNR, SSIM, MS-SSIM, FLIP and ΔE on the GPU and, if
+//! asked, VMAF (with CAMBI) through libvmaf and XPSNR through FFmpeg's filter. Results stream to
+//! the UI frame by frame; VMAF, CAMBI and XPSNR arrive at the end.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui;
 use nitpix_core::{Frame, SourceTiming};
+use nitpix_gpu::delta_e::DeltaEKernels;
 use nitpix_gpu::display::DisplayConverter;
 use nitpix_gpu::flip::FlipKernels;
 use nitpix_gpu::metrics::MetricKernels;
-use nitpix_media::{OpenOptions, Source, Vmaf, VmafScores};
+use nitpix_media::{OpenOptions, Source, Vmaf, VmafOptions, VmafScores, Xpsnr, XpsnrFrame};
+use nitpix_metrics::delta_e::DeltaEKind;
 use nitpix_metrics::flip::{self, Exposures};
 use nitpix_metrics::{Component, Psnr, Ssim, components};
 
@@ -50,6 +53,8 @@ pub struct FrameMetrics {
     pub ms_ssim: Option<f64>,
     /// Mean FLIP: LDR-FLIP, or HDR-FLIP for PQ and HLG references (D-78).
     pub flip: Option<f64>,
+    /// Mean ΔE: CIEDE2000, or ΔE ITP for PQ and HLG references (D-92).
+    pub delta_e: Option<(DeltaEKind, f64)>,
 }
 
 /// Everything computed for one source against the reference.
@@ -61,6 +66,7 @@ pub struct SlotMetrics {
     /// Indexed by reference frame.
     pub frames: Vec<Option<FrameMetrics>>,
     pub vmaf: Option<Result<VmafScores, String>>,
+    pub xpsnr: Option<Result<Vec<XpsnrFrame>, String>>,
 }
 
 /// What a job computes; a change restarts it.
@@ -71,8 +77,11 @@ struct JobKey {
     slots: Vec<(u64, i64, ColorOverride)>,
     roi: Option<Roi>,
     vmaf: bool,
+    vmaf_options: VmafOptions,
     ms_ssim: bool,
     flip: bool,
+    xpsnr: bool,
+    delta_e: bool,
 }
 
 enum JobEvent {
@@ -80,6 +89,7 @@ enum JobEvent {
     SlotError { slot: usize, message: String },
     MsSsimNote { slot: usize, note: String },
     Vmaf { slot: usize, result: Result<VmafScores, String> },
+    Xpsnr { slot: usize, result: Result<Vec<XpsnrFrame>, String> },
     Progress(usize),
 }
 
@@ -100,7 +110,13 @@ pub struct Metrics {
     /// MS-SSIM and FLIP cost most of the GPU time; they can be switched off.
     pub ms_ssim: bool,
     pub flip: bool,
+    /// VMAF model and CAMBI (R-51).
+    pub vmaf_options: VmafOptions,
+    pub xpsnr: bool,
+    pub delta_e: bool,
     pub roi: Option<Roi>,
+    /// The metric the worst frames are listed by (R-50).
+    pub worst_kind: Kind,
     /// Indexed by slot; the reference's own entry stays empty.
     pub results: Vec<SlotMetrics>,
     pub done: usize,
@@ -114,6 +130,7 @@ pub struct Metrics {
 pub struct Kernels {
     pub(crate) metrics: MetricKernels,
     pub(crate) flip: FlipKernels,
+    delta_e: DeltaEKernels,
     pub(crate) gpu: Gpu,
 }
 
@@ -122,6 +139,7 @@ impl Kernels {
         Self {
             metrics: MetricKernels::new(&gpu.device, &gpu.queue),
             flip: FlipKernels::new(&gpu.device, &gpu.queue),
+            delta_e: DeltaEKernels::new(&gpu.device, &gpu.queue),
             gpu: gpu.clone(),
         }
     }
@@ -134,7 +152,11 @@ impl Metrics {
             vmaf: false,
             ms_ssim: true,
             flip: true,
+            vmaf_options: VmafOptions::default(),
+            xpsnr: false,
+            delta_e: true,
             roi: None,
+            worst_kind: Kind::PsnrY,
             results: Vec::new(),
             done: 0,
             total: 0,
@@ -160,8 +182,11 @@ impl Metrics {
                 .collect(),
             roi: self.roi,
             vmaf: self.vmaf,
+            vmaf_options: self.vmaf_options,
             ms_ssim: self.ms_ssim,
             flip: self.flip,
+            xpsnr: self.xpsnr,
+            delta_e: self.delta_e,
         });
         if key != self.key {
             self.job = None;
@@ -187,6 +212,7 @@ impl Metrics {
                 JobEvent::SlotError { slot, message } => self.results[slot].error = Some(message),
                 JobEvent::MsSsimNote { slot, note } => self.results[slot].ms_ssim_note = Some(note),
                 JobEvent::Vmaf { slot, result } => self.results[slot].vmaf = Some(result),
+                JobEvent::Xpsnr { slot, result } => self.results[slot].xpsnr = Some(result),
                 JobEvent::Progress(done) => self.done = done,
             }
         }
@@ -265,6 +291,7 @@ struct Compared {
     slot: usize,
     frames: Receiver<Prefetched>,
     vmaf: Option<Vmaf>,
+    xpsnr: Option<Xpsnr>,
     ms_ssim: bool,
     failed: bool,
 }
@@ -280,12 +307,8 @@ fn run(
     let open = |s: &JobSource| Source::open(&s.path, s.options.clone()).map_err(|e| e.to_string());
     let converter = DisplayConverter::new(&kernels.gpu.device, &kernels.gpu.queue);
     let ppd = flip::default_ppd();
-    // FLIP compares what is shown: the display path's linear light, in BT.709 (D-78).
-    let linear = |frame: &Frame, color: &ColorOverride| {
-        let display = converter.convert(frame, &color.apply(frame.color))?;
-        let rgb = kernels.flip.from_working(&display.working_view, frame.width, frame.height);
-        Some((rgb, display.conversion.is_hdr()))
-    };
+    // FLIP and ΔE compare what is shown: the display path's working light (D-78, D-92).
+    let shown = |frame: &Frame, color: &ColorOverride| converter.convert(frame, &color.apply(frame.color));
     let reference = &sources[reference];
     let ref_source = open(reference)?;
     let ref_size = (ref_source.info().video.width, ref_source.info().video.height);
@@ -311,7 +334,7 @@ fn run(
         // The frame shown at each reference frame's time (D-14).
         let numbers = (0..frame_count).map(|n| s.timing.frame_at(reference.timing.time_of(n))).collect();
         let frames = prefetch(source, numbers, roi);
-        compared.push(Compared { slot: s.slot, frames, vmaf: None, ms_ssim: true, failed: false });
+        compared.push(Compared { slot: s.slot, frames, vmaf: None, xpsnr: None, ms_ssim: true, failed: false });
     }
 
     let ref_frames = prefetch(ref_source, (0..frame_count).collect(), roi);
@@ -322,11 +345,16 @@ fn run(
         let (ref_frame, ref_components) =
             ref_frames.recv().map_err(|_| "the reference decoder stopped".to_owned())??;
         let ref_gpu = kernels.metrics.upload(&ref_components);
-        let ref_linear = if key.flip { linear(&ref_frame, &reference.color) } else { None };
+        let ref_shown = if key.flip || key.delta_e { shown(&ref_frame, &reference.color) } else { None };
+        let ref_hdr = ref_shown.as_ref().is_some_and(|d| d.conversion.is_hdr());
+        let (w, h) = (ref_frame.width, ref_frame.height);
+        let ref_linear =
+            ref_shown.as_ref().filter(|_| key.flip).map(|d| kernels.flip.from_working(&d.working_view, w, h));
         let exposures = match &ref_linear {
-            Some((rgb, true)) => Some(Exposures::of(&kernels.flip.download(rgb))),
+            Some(rgb) if ref_hdr => Some(Exposures::of(&kernels.flip.download(rgb))),
             _ => None,
         };
+        let delta_e_kind = if ref_hdr { DeltaEKind::Itp } else { DeltaEKind::Ciede2000 };
         for c in compared.iter_mut().filter(|c| !c.failed) {
             let color = sources.iter().find(|s| s.slot == c.slot).map_or_else(ColorOverride::default, |s| s.color);
             let result = (|| -> Result<FrameMetrics, String> {
@@ -334,11 +362,21 @@ fn run(
                 let gpu = kernels.metrics.upload(&components);
                 let psnr = kernels.metrics.psnr(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
                 let ssim = kernels.metrics.ssim(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
-                let flip = match (&ref_linear, ref_linear.as_ref().and_then(|_| linear(&frame, &color))) {
-                    (Some((r, _)), Some((d, _))) => Some(match exposures {
-                        Some(e) => kernels.flip.hdr(r, &d, ppd, e),
-                        None => kernels.flip.ldr(r, &d, ppd),
-                    }),
+                let test_shown = ref_shown.as_ref().and_then(|_| shown(&frame, &color));
+                let flip = match (&ref_linear, &test_shown) {
+                    (Some(r), Some(d)) => {
+                        let d = kernels.flip.from_working(&d.working_view, w, h);
+                        Some(match exposures {
+                            Some(e) => kernels.flip.hdr(r, &d, ppd, e),
+                            None => kernels.flip.ldr(r, &d, ppd),
+                        })
+                    }
+                    _ => None,
+                };
+                let delta_e = match (&ref_shown, &test_shown) {
+                    (Some(r), Some(d)) if key.delta_e => {
+                        Some((delta_e_kind, kernels.delta_e.mean(&r.working_view, &d.working_view, w, h, delta_e_kind)))
+                    }
                     _ => None,
                 };
                 let ms_ssim = if c.ms_ssim && key.ms_ssim {
@@ -353,8 +391,20 @@ fn run(
                 } else {
                     None
                 };
+                if key.xpsnr && n == 0 {
+                    match Xpsnr::new(frame.width, frame.height, frame.format) {
+                        Ok(x) => c.xpsnr = Some(x),
+                        Err(e) => send(JobEvent::Xpsnr { slot: c.slot, result: Err(e.to_string()) }),
+                    }
+                }
+                if let Some(x) = c.xpsnr.as_mut()
+                    && let Err(e) = x.push(&frame, &ref_frame)
+                {
+                    c.xpsnr = None;
+                    send(JobEvent::Xpsnr { slot: c.slot, result: Err(e.to_string()) });
+                }
                 if vmaf && n == 0 {
-                    match Vmaf::new(frame.width, frame.height, frame.format, 0) {
+                    match Vmaf::new(frame.width, frame.height, frame.format, 0, key.vmaf_options) {
                         Ok(v) => c.vmaf = Some(v),
                         Err(e) => send(JobEvent::Vmaf { slot: c.slot, result: Err(e.to_string()) }),
                     }
@@ -365,7 +415,7 @@ fn run(
                     c.vmaf = None;
                     send(JobEvent::Vmaf { slot: c.slot, result: Err(e.to_string()) });
                 }
-                Ok(FrameMetrics { psnr, ssim, ms_ssim, flip })
+                Ok(FrameMetrics { psnr, ssim, ms_ssim, flip, delta_e })
             })();
             match result {
                 Ok(metrics) => send(JobEvent::Frame { slot: c.slot, frame: n, metrics: Box::new(metrics) }),
@@ -389,6 +439,9 @@ fn run(
         if let Some(v) = c.vmaf.take() {
             send(JobEvent::Vmaf { slot: c.slot, result: v.finish().map_err(|e| e.to_string()) });
         }
+        if let Some(x) = c.xpsnr.take() {
+            send(JobEvent::Xpsnr { slot: c.slot, result: x.finish().map_err(|e| e.to_string()) });
+        }
     }
     Ok(())
 }
@@ -401,11 +454,24 @@ pub enum Kind {
     Ssim,
     MsSsim,
     Flip,
+    DeltaE,
     Vmaf,
+    Cambi,
+    Xpsnr,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::PsnrY, Kind::PsnrAvg, Kind::Ssim, Kind::MsSsim, Kind::Flip, Kind::Vmaf];
+    pub const ALL: [Kind; 9] = [
+        Kind::PsnrY,
+        Kind::PsnrAvg,
+        Kind::Ssim,
+        Kind::MsSsim,
+        Kind::Flip,
+        Kind::DeltaE,
+        Kind::Vmaf,
+        Kind::Cambi,
+        Kind::Xpsnr,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -414,7 +480,25 @@ impl Kind {
             Kind::Ssim => "SSIM (All)",
             Kind::MsSsim => "MS-SSIM",
             Kind::Flip => "FLIP (mean, lower is better)",
+            Kind::DeltaE => "ΔE (CIEDE2000, or ITP for HDR; lower is better)",
             Kind::Vmaf => "VMAF",
+            Kind::Cambi => "CAMBI (banding, lower is better)",
+            Kind::Xpsnr => "XPSNR (first component)",
+        }
+    }
+
+    /// The name in exported files.
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::PsnrY => "psnr",
+            Kind::PsnrAvg => "psnr_avg",
+            Kind::Ssim => "ssim",
+            Kind::MsSsim => "ms_ssim",
+            Kind::Flip => "flip",
+            Kind::DeltaE => "delta_e",
+            Kind::Vmaf => "vmaf",
+            Kind::Cambi => "cambi",
+            Kind::Xpsnr => "xpsnr",
         }
     }
 
@@ -425,7 +509,10 @@ impl Kind {
             Kind::Ssim => "SSIM",
             Kind::MsSsim => "MS-SSIM",
             Kind::Flip => "FLIP",
+            Kind::DeltaE => "ΔE",
             Kind::Vmaf => "VMAF",
+            Kind::Cambi => "CAMBI",
+            Kind::Xpsnr => "XPSNR",
         }
     }
 
@@ -433,6 +520,8 @@ impl Kind {
     pub fn value(self, m: &SlotMetrics, n: usize) -> Option<f64> {
         match self {
             Kind::Vmaf => m.vmaf.as_ref()?.as_ref().ok()?.frames.get(n).copied(),
+            Kind::Cambi => m.vmaf.as_ref()?.as_ref().ok()?.cambi.as_ref()?.get(n).copied(),
+            Kind::Xpsnr => m.xpsnr.as_ref()?.as_ref().ok()?.get(n).map(|f| f.planes[0]),
             _ => {
                 let f = m.frames.get(n)?.as_ref()?;
                 match self {
@@ -441,7 +530,8 @@ impl Kind {
                     Kind::Ssim => Some(f.ssim.all()),
                     Kind::MsSsim => f.ms_ssim,
                     Kind::Flip => f.flip,
-                    Kind::Vmaf => unreachable!(),
+                    Kind::DeltaE => f.delta_e.map(|d| d.1),
+                    Kind::Vmaf | Kind::Cambi | Kind::Xpsnr => unreachable!(),
                 }
             }
         }
@@ -466,9 +556,31 @@ impl Kind {
         Some((mean, min, max))
     }
 
+    /// FLIP, ΔE and CAMBI are errors (lower is better); the others are qualities.
+    pub fn higher_is_better(self) -> bool {
+        !matches!(self, Kind::Flip | Kind::DeltaE | Kind::Cambi)
+    }
+
+    /// The `count` worst frames as (reference frame, value), worst first (R-50). Ties keep frame
+    /// order; frames without a value are left out.
+    pub fn worst(self, m: &SlotMetrics, count: usize) -> Vec<(usize, f64)> {
+        let mut values: Vec<(usize, f64)> = (0..m.frames.len().max(self.vmaf_len(m)))
+            .filter_map(|n| self.value(m, n).filter(|v| !v.is_nan()).map(|v| (n, v)))
+            .collect();
+        if self.higher_is_better() {
+            values.sort_by(|a, b| a.1.total_cmp(&b.1));
+        } else {
+            values.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        values.truncate(count);
+        values
+    }
+
+    /// How many frames a metric computed at the end of the job has.
     fn vmaf_len(self, m: &SlotMetrics) -> usize {
-        match (self, &m.vmaf) {
-            (Kind::Vmaf, Some(Ok(v))) => v.frames.len(),
+        match (self, &m.vmaf, &m.xpsnr) {
+            (Kind::Vmaf | Kind::Cambi, Some(Ok(v)), _) => v.frames.len(),
+            (Kind::Xpsnr, _, Some(Ok(x))) => x.len(),
             _ => 0,
         }
     }
@@ -480,41 +592,64 @@ impl Kind {
             return "∞".into();
         }
         match self {
-            Kind::PsnrY | Kind::PsnrAvg => format!("{v:.2} dB"),
+            Kind::PsnrY | Kind::PsnrAvg | Kind::Xpsnr => format!("{v:.2} dB"),
             Kind::Vmaf => format!("{v:.2}"),
+            Kind::DeltaE | Kind::Cambi => format!("{v:.3}"),
             _ => format!("{v:.4}"),
         }
     }
 }
 
-/// The Metrics section of the side panel: switches, region, progress and per-source values.
-pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
+/// Frames listed as the worst per source (R-50).
+pub const WORST: usize = 10;
+
+/// The Metrics section of the side panel: switches, region, progress, per-source values and the
+/// worst frames. Returns a reference frame to go to.
+pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) -> Option<usize> {
     if metrics.kernels.is_none() {
         ui.weak("Metrics need a GPU device.");
-        return;
+        return None;
     }
     ui.checkbox(&mut metrics.enabled, "Compare with the reference")
         .on_hover_text("PSNR, SSIM and MS-SSIM for every frame, against the reference source (R-18).");
     ui.horizontal(|ui| {
         ui.checkbox(&mut metrics.ms_ssim, "MS-SSIM");
         ui.checkbox(&mut metrics.flip, "FLIP");
+        ui.checkbox(&mut metrics.delta_e, "ΔE")
+            .on_hover_text("Mean color difference: CIEDE2000 of the shown SDR colors, ΔE ITP (BT.2124) for HDR.");
     })
     .response
     .on_hover_text("The slowest GPU metrics; switch them off for faster results on large frames.");
     if nitpix_media::ffmpeg::vmaf::available() {
-        ui.checkbox(&mut metrics.vmaf, "VMAF")
-            .on_hover_text("libvmaf on the CPU; scores arrive when the clip is done.");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut metrics.vmaf, "VMAF")
+                .on_hover_text("libvmaf on the CPU; scores arrive when the clip is done.");
+            ui.add_enabled_ui(metrics.vmaf, |ui| {
+                let options = &mut metrics.vmaf_options;
+                egui::ComboBox::from_id_salt("vmaf model").selected_text(options.model.label()).show_ui(ui, |ui| {
+                    for model in nitpix_media::VmafModel::ALL {
+                        ui.selectable_value(&mut options.model, model, model.label()).on_hover_text(model.version());
+                    }
+                });
+                ui.checkbox(&mut options.cambi, "CAMBI").on_hover_text("Banding of each source, from libvmaf.");
+            });
+        });
     } else {
         ui.weak("VMAF: the loaded FFmpeg has no libvmaf filter.");
+    }
+    if nitpix_media::ffmpeg::xpsnr::available() {
+        ui.checkbox(&mut metrics.xpsnr, "XPSNR")
+            .on_hover_text("FFmpeg's xpsnr filter on the CPU; values arrive when the clip is done.");
     }
     roi_ui(ui, metrics, session);
     if session.slots.len() < 2 {
         ui.weak("Open a second source to compare.");
-        return;
+        return None;
     }
     if !metrics.enabled {
-        return;
+        return None;
     }
+    let mut seek = None;
     if metrics.total > 0 {
         let fraction = metrics.done as f32 / metrics.total as f32;
         ui.add(egui::ProgressBar::new(fraction).text(format!("{} / {} frames", metrics.done, metrics.total)));
@@ -542,8 +677,11 @@ pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
             for kind in Kind::ALL {
                 let off = match kind {
                     Kind::Vmaf => !metrics.vmaf,
+                    Kind::Cambi => !(metrics.vmaf && metrics.vmaf_options.cambi),
+                    Kind::Xpsnr => !metrics.xpsnr,
                     Kind::MsSsim => !metrics.ms_ssim,
                     Kind::Flip => !metrics.flip,
+                    Kind::DeltaE => !metrics.delta_e,
                     _ => false,
                 };
                 if off {
@@ -552,7 +690,12 @@ pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
                 ui.label(kind.short());
                 let note = match kind {
                     Kind::MsSsim => m.ms_ssim_note.clone(),
-                    Kind::Vmaf => match &m.vmaf {
+                    Kind::Vmaf | Kind::Cambi => match &m.vmaf {
+                        None => Some("after the last frame".into()),
+                        Some(Err(e)) => Some(e.clone()),
+                        Some(Ok(_)) => None,
+                    },
+                    Kind::Xpsnr => match &m.xpsnr {
                         None => Some("after the last frame".into()),
                         Some(Err(e)) => Some(e.clone()),
                         Some(Ok(_)) => None,
@@ -583,7 +726,29 @@ pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
                 ui.end_row();
             }
         });
+        let worst = metrics.worst_kind.worst(m, WORST);
+        if !worst.is_empty() {
+            egui::CollapsingHeader::new(format!("Worst {} frames", worst.len())).id_salt(("worst", i)).show(ui, |ui| {
+                egui::ComboBox::from_id_salt(("worst kind", i)).selected_text(metrics.worst_kind.short()).show_ui(
+                    ui,
+                    |ui| {
+                        for k in Kind::ALL {
+                            ui.selectable_value(&mut metrics.worst_kind, k, k.short());
+                        }
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (n, v) in worst {
+                        let text = format!("{n}: {}", metrics.worst_kind.format(v));
+                        if ui.selectable_label(frame == Some(n), text).on_hover_text("Go to this frame").clicked() {
+                            seek = Some(n);
+                        }
+                    }
+                });
+            });
+        }
     }
+    seek
 }
 
 /// R-21: the region the metrics cover, in reference pixels.
@@ -681,6 +846,16 @@ pub fn log_summary(metrics: &Metrics, session: &Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_50_worst_frames_by_direction() {
+        let vmaf = |frames: Vec<f64>| Some(Ok(VmafScores { mean: 0.0, frames, cambi: None }));
+        let m = SlotMetrics { vmaf: vmaf(vec![90.0, 40.0, 95.0, 40.0, f64::NAN, 70.0]), ..Default::default() };
+        // Lowest first, ties in frame order, NaN left out.
+        assert_eq!(Kind::Vmaf.worst(&m, 3), [(1, 40.0), (3, 40.0), (5, 70.0)]);
+        assert_eq!(Kind::Vmaf.worst(&m, 10).len(), 5);
+        assert!(Kind::PsnrY.higher_is_better() && !Kind::Flip.higher_is_better());
+    }
 
     #[test]
     fn r_21_roi_snaps_to_even_and_clamps() {

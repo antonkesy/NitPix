@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use eframe::egui;
 use serde_json::{Value, json};
 
-use crate::metrics::{Kind, Metrics, SlotMetrics};
+use crate::metrics::{Kind, Metrics, SlotMetrics, WORST};
 use crate::session::Session;
 
 /// A number for CSV: `inf` for infinity, empty when missing.
@@ -68,13 +68,14 @@ pub fn metrics_csv(metrics: &Metrics, session: &Session) -> String {
     for n in &names {
         let _ = write!(out, ",ssim_{n}");
     }
-    out += ",ssim_all,ms_ssim,flip,vmaf\n";
+    out += ",ssim_all,ms_ssim,flip,delta_e,vmaf,cambi,xpsnr_y,xpsnr_u,xpsnr_v\n";
     for (slot, m) in compared(metrics, session) {
         let file = session.slots.get(slot).map_or(String::new(), |s| s.path.display().to_string());
         for n in 0..m.frames.len() {
             let f = m.frames[n].as_ref();
             let vmaf = Kind::Vmaf.value(m, n);
-            if f.is_none() && vmaf.is_none() {
+            let xpsnr = xpsnr_planes(m, n);
+            if f.is_none() && vmaf.is_none() && xpsnr.is_none() {
                 continue;
             }
             let mut row = format!("{n},{},{},{}", csv_number(time_of(session, n)), slot + 1, csv_field(&file));
@@ -91,21 +92,33 @@ pub fn metrics_csv(metrics: &Metrics, session: &Session) -> String {
             for i in 0..names.len() {
                 let _ = write!(row, ",{}", csv_number(f.and_then(|f| f.ssim.components.get(i)).map(|c| c.ssim)));
             }
-            let _ = writeln!(
+            let _ = write!(
                 row,
-                ",{},{},{},{}",
+                ",{},{},{},{},{},{}",
                 csv_number(f.map(|f| f.ssim.all())),
                 csv_number(f.and_then(|f| f.ms_ssim)),
                 csv_number(f.and_then(|f| f.flip)),
-                csv_number(vmaf)
+                csv_number(Kind::DeltaE.value(m, n)),
+                csv_number(vmaf),
+                csv_number(Kind::Cambi.value(m, n)),
             );
+            for i in 0..3 {
+                let _ = write!(row, ",{}", csv_number(xpsnr.map(|x| x[i])));
+            }
+            row.push('\n');
             out += &row;
         }
     }
     out
 }
 
-/// Per compared source: averages (D-24) and every frame's values.
+/// A frame's XPSNR per plane, once the run is done.
+fn xpsnr_planes(m: &SlotMetrics, n: usize) -> Option<[f64; 3]> {
+    m.xpsnr.as_ref()?.as_ref().ok()?.get(n).map(|f| f.planes)
+}
+
+/// Per compared source: averages (D-24), the worst frames per metric (R-50) and every frame's
+/// values.
 pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
     let named = |names: &[&str], values: Vec<Option<f64>>, total: (&str, Option<f64>)| {
         let mut map = serde_json::Map::new();
@@ -119,13 +132,14 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
         .map(|(slot, m)| {
             let summary: serde_json::Map<String, Value> = Kind::ALL
                 .iter()
-                .map(|k| (k.short().to_lowercase().replace([' ', '-'], "_"), json_number(k.summary(m).map(|s| s.0))))
+                .map(|k| (k.key().to_owned(), json_number(k.summary(m).map(|s| s.0))))
                 .collect();
             let frames: Vec<Value> = (0..m.frames.len())
                 .filter_map(|n| {
                     let vmaf = Kind::Vmaf.value(m, n);
+                    let xpsnr = xpsnr_planes(m, n);
                     let f = m.frames[n].as_ref();
-                    if f.is_none() && vmaf.is_none() {
+                    if f.is_none() && vmaf.is_none() && xpsnr.is_none() {
                         return None;
                     }
                     let names: Vec<&str> = f.map(|f| f.psnr.components.iter().map(|c| c.name).collect()).unwrap_or_default();
@@ -137,8 +151,18 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
                         "ssim": f.map(|f| named(&names, f.ssim.components.iter().map(|c| Some(c.ssim)).collect(), ("All", Some(f.ssim.all())))),
                         "ms_ssim": json_number(f.and_then(|f| f.ms_ssim)),
                         "flip": json_number(f.and_then(|f| f.flip)),
+                        "delta_e": json_number(Kind::DeltaE.value(m, n)),
                         "vmaf": json_number(vmaf),
+                        "cambi": json_number(Kind::Cambi.value(m, n)),
+                        "xpsnr": xpsnr.map(|x| json!({ "Y": json_number(Some(x[0])), "U": json_number(Some(x[1])), "V": json_number(Some(x[2])) })),
                     }))
+                })
+                .collect();
+            let worst: serde_json::Map<String, Value> = Kind::ALL
+                .iter()
+                .map(|k| {
+                    let frames = k.worst(m, WORST).into_iter().map(|(n, v)| json!({ "frame": n, "value": json_number(Some(v)) }));
+                    (k.key().to_owned(), Value::Array(frames.collect()))
                 })
                 .collect();
             json!({
@@ -146,6 +170,7 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
                 "file": session.slots.get(slot).map(|s| s.path.display().to_string()),
                 "error": m.error,
                 "average": summary,
+                "worst": worst,
                 "frames": frames,
             })
         })
@@ -238,6 +263,7 @@ mod tests {
             ssim: Ssim::compute(&a, d).unwrap(),
             ms_ssim: None,
             flip: Some(0.25),
+            delta_e: None,
         };
         let mut metrics = crate::metrics::Metrics::new(None);
         metrics.results = vec![
@@ -249,7 +275,7 @@ mod tests {
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(
             lines[0],
-            "frame,time_s,source,file,psnr_Y,mse_Y,psnr_avg,mse_avg,ssim_Y,ssim_all,ms_ssim,flip,vmaf"
+            "frame,time_s,source,file,psnr_Y,mse_Y,psnr_avg,mse_avg,ssim_Y,ssim_all,ms_ssim,flip,delta_e,vmaf,cambi,xpsnr_y,xpsnr_u,xpsnr_v"
         );
         assert_eq!(lines.len(), 3, "frame 1 has no values: {csv}");
         assert!(lines[1].starts_with("0,,2,,inf,0,inf,0,1,1,,0.25,"), "{}", lines[1]);
@@ -262,5 +288,9 @@ mod tests {
         assert_eq!(source["average"]["flip"], json!(0.25));
         // The average PSNR comes from the mean MSE (D-24): finite although one frame is ∞.
         assert!(source["average"]["psnr"].as_f64().unwrap().is_finite());
+        // R-50: worst first; identical frames (∞ dB) are the best.
+        assert_eq!(source["worst"]["psnr"][0]["frame"], json!(2));
+        assert_eq!(source["worst"]["psnr"][1]["value"], json!("inf"));
+        assert_eq!(source["worst"]["vmaf"], json!([]));
     }
 }

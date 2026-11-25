@@ -26,8 +26,9 @@ pub enum Error {
     #[error("zero-copy unavailable: {0}")]
     ZeroCopyUnavailable(String),
 
-    #[error("VMAF: {0}")]
-    Vmaf(String),
+    /// A metric filter run through FFmpeg (VMAF, XPSNR) failed.
+    #[error("{filter}: {message}")]
+    Filter { filter: &'static str, message: String },
 
     #[error(transparent)]
     Core(#[from] nitpix_core::Error),

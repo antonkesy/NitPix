@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 mod context;
+pub mod delta_e;
 pub mod display;
 pub mod flip;
 pub mod inspect;
