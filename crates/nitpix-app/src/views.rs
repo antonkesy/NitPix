@@ -6,11 +6,15 @@
 //! reference grid by the width ratio of the two sizes, times the slot's manual scale, plus its
 //! manual offset; it is drawn straight from its own pixels, never pre-scaled (R-40, D-07).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use eframe::{egui, egui_wgpu};
-use nitpix_gpu::view::{Difference, DisplaySettings, GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer};
+use nitpix_gpu::maps::MetricMap;
+use nitpix_gpu::view::{
+    DiffMode, Difference, DisplaySettings, GRID_ZOOM, HalfPlane, PreparedLayer, ViewLayer, ViewRenderer,
+};
 
+use crate::metric_map::ShownMap;
 use crate::metrics::Roi;
 use crate::session::{Layout, Session, SharedView, SplitKind};
 use crate::slot::Align;
@@ -162,10 +166,19 @@ pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
 /// A frame's two textures from `nitpix_gpu::display::DisplayTexture`.
 type FrameViews = (wgpu::TextureView, wgpu::TextureView);
 
+/// One layer of a cell, as the paint callback draws it.
+struct DrawnLayer {
+    frame: FrameViews,
+    /// The second frame of a difference.
+    other: Option<FrameViews>,
+    /// The metric map of a map mode.
+    map: Option<Arc<MetricMap>>,
+    layer: ViewLayer,
+}
+
 /// Paint callback drawing a cell's layers with NitPix's own view shader.
 struct ViewCallback {
-    /// Per layer: the frame's textures, the second frame's for a difference, and how to draw.
-    layers: Vec<(FrameViews, Option<FrameViews>, ViewLayer)>,
+    layers: Vec<DrawnLayer>,
     prepared: Mutex<Vec<PreparedLayer>>,
 }
 
@@ -182,8 +195,9 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
             let prepared = self
                 .layers
                 .iter()
-                .map(|((working, codes), other, layer)| {
-                    renderer.prepare(device, working, codes, other.as_ref().map(|(w, c)| (w, c)), layer)
+                .map(|d| {
+                    let other = d.other.as_ref().map(|(w, c)| (w, c));
+                    renderer.prepare(device, &d.frame.0, &d.frame.1, other, d.map.as_deref(), &d.layer)
                 })
                 .collect();
             *self.prepared.lock().expect("not poisoned") = prepared;
@@ -228,7 +242,14 @@ pub struct ViewsOutput {
     pub zoom: Option<f32>,
 }
 
-pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, roi: &mut Option<Roi>) -> ViewsOutput {
+/// `map` is the metric map for a difference view in a map mode (R-44).
+pub fn show(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    state: &mut ViewsState,
+    roi: &mut Option<Roi>,
+    map: Option<&ShownMap>,
+) -> ViewsOutput {
     let rect = ui.available_rect_before_wrap();
     let ppp = ui.ctx().pixels_per_point();
     let cells = cells(session, rect);
@@ -383,7 +404,9 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, ro
             if other.is_some() {
                 l.difference = Some(Difference { mode: session.diff.mode, amplify: session.diff.amplify });
             }
-            drawn.push(((shown.display.working_view.clone(), shown.display.codes_view.clone()), other.clone(), l));
+            let map = map.and_then(|m| m.map.clone()).filter(|_| other.is_some());
+            let frame = (shown.display.working_view.clone(), shown.display.codes_view.clone());
+            drawn.push(DrawnLayer { frame, other: other.clone(), map, layer: l });
         }
         if !drawn.is_empty() {
             let callback = ViewCallback { layers: drawn, prepared: Mutex::new(Vec::new()) };
@@ -428,7 +451,21 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, ro
             let mut label = format!("{} {}", i + 1, slot.name());
             if let Cell::Difference { b, .. } = cell {
                 let name = session.slots.get(b).map_or(String::new(), |s| s.name());
-                label = format!("|{label} − {} {name}| ×{}", b + 1, session.diff.amplify);
+                let amplify = session.diff.amplify;
+                label = match session.diff.mode {
+                    DiffMode::SsimMap => format!("1 − SSIM: {label} vs. {} {name}, ×{amplify}", b + 1),
+                    DiffMode::FlipMap => format!("FLIP: {label} vs. {} {name}", b + 1),
+                    _ => format!("|{label} − {} {name}| ×{amplify}", b + 1),
+                };
+                if let Some(note) = map.and_then(|m| m.note.as_deref()) {
+                    badge(
+                        &painter,
+                        cell_rect.left_bottom() + egui::vec2(6.0, -6.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        note,
+                        None,
+                    );
+                }
             }
             let anchor = if k == 0 {
                 (cell_rect.left_top() + egui::vec2(6.0, 6.0), egui::Align2::LEFT_TOP)

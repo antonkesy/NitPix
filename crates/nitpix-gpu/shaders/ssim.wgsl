@@ -34,6 +34,38 @@ fn sample_b(x: u32, y: u32) -> f32 {
     return f32((b[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu);
 }
 
+// SSIM of the 8×8 window at (4·wx, 4·wy).
+fn window_ssim(wx: u32, wy: u32) -> f32 {
+    let x0 = wx * 4u;
+    let y0 = wy * 4u;
+    // Sums of at most 64 16-bit values are below 2^24: exact in f32.
+    var s1 = 0.0;
+    var s2 = 0.0;
+    for (var y = 0u; y < 8u; y = y + 1u) {
+        for (var x = 0u; x < 8u; x = x + 1u) {
+            s1 = s1 + sample_a(x0 + x, y0 + y);
+            s2 = s2 + sample_b(x0 + x, y0 + y);
+        }
+    }
+    let ma = s1 / 64.0;
+    let mb = s2 / 64.0;
+    var va = 0.0;
+    var vb = 0.0;
+    var cov = 0.0;
+    for (var y = 0u; y < 8u; y = y + 1u) {
+        for (var x = 0u; x < 8u; x = x + 1u) {
+            let da = sample_a(x0 + x, y0 + y) - ma;
+            let db = sample_b(x0 + x, y0 + y) - mb;
+            va = va + da * da;
+            vb = vb + db * db;
+            cov = cov + da * db;
+        }
+    }
+    let vars = 64.0 * (va + vb);
+    let covar = 64.0 * cov;
+    return (2.0 * s1 * s2 + p.c1) * (2.0 * covar + p.c2) / ((s1 * s1 + s2 * s2 + p.c1) * (vars + p.c2));
+}
+
 @compute @workgroup_size(16, 16)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -42,34 +74,7 @@ fn main(
 ) {
     var v = 0.0;
     if (gid.x < p.windows_x && gid.y < p.windows_y) {
-        let x0 = gid.x * 4u;
-        let y0 = gid.y * 4u;
-        // Sums of at most 64 16-bit values are below 2^24: exact in f32.
-        var s1 = 0.0;
-        var s2 = 0.0;
-        for (var y = 0u; y < 8u; y = y + 1u) {
-            for (var x = 0u; x < 8u; x = x + 1u) {
-                s1 = s1 + sample_a(x0 + x, y0 + y);
-                s2 = s2 + sample_b(x0 + x, y0 + y);
-            }
-        }
-        let ma = s1 / 64.0;
-        let mb = s2 / 64.0;
-        var va = 0.0;
-        var vb = 0.0;
-        var cov = 0.0;
-        for (var y = 0u; y < 8u; y = y + 1u) {
-            for (var x = 0u; x < 8u; x = x + 1u) {
-                let da = sample_a(x0 + x, y0 + y) - ma;
-                let db = sample_b(x0 + x, y0 + y) - mb;
-                va = va + da * da;
-                vb = vb + db * db;
-                cov = cov + da * db;
-            }
-        }
-        let vars = 64.0 * (va + vb);
-        let covar = 64.0 * cov;
-        v = (2.0 * s1 * s2 + p.c1) * (2.0 * covar + p.c2) / ((s1 * s1 + s2 * s2 + p.c1) * (vars + p.c2));
+        v = window_ssim(gid.x, gid.y);
     }
     sums[li] = v;
     workgroupBarrier();
@@ -81,5 +86,13 @@ fn main(
     }
     if (li == 0u) {
         partials[wid.y * p.groups_x + wid.x] = sums[0];
+    }
+}
+
+// The SSIM map (R-44): every window's value, row by row (`windows_x` per row), into `partials`.
+@compute @workgroup_size(16, 16)
+fn map(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < p.windows_x && gid.y < p.windows_y) {
+        partials[gid.y * p.windows_x + gid.x] = window_ssim(gid.x, gid.y);
     }
 }

@@ -12,8 +12,10 @@ use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 use crate::export;
 use crate::info_panel;
 use crate::inspector::{self, InspectorState};
+use crate::metric_map::MapWorker;
 use crate::metrics::{self, Metrics};
 use crate::raw_dialog::{self, DialogResult, RawDialog};
+use crate::scopes_ui::ScopesPanel;
 use crate::session::{Layout, MAX_SLOTS, Session, SharedView, SplitKind};
 use crate::session_file::SessionFile;
 use crate::shortcuts::{self, Action};
@@ -48,7 +50,16 @@ pub struct Settings {
     pub screenshot: Option<PathBuf>,
     /// The same with the whole window, panels included (README images).
     pub screenshot_window: Option<PathBuf>,
+    /// Start with the Scopes tab showing this scope (scripted checks).
+    pub scopes: Option<crate::scopes_ui::ScopeKind>,
     pub export_metrics: Option<PathBuf>,
+}
+
+/// What the bottom panel shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BottomTab {
+    Graph,
+    Scopes,
 }
 
 /// Where a screenshot was saved, or why not.
@@ -100,6 +111,9 @@ pub struct NitPixApp {
     started: Instant,
     metrics: Metrics,
     graph_kind: metrics::Kind,
+    scopes: ScopesPanel,
+    metric_map: MapWorker,
+    bottom_tab: BottomTab,
     help: bool,
     file_dialog: Option<FileDialog>,
     /// The last file operation's outcome, shown in the top bar for a while.
@@ -141,8 +155,17 @@ impl NitPixApp {
         session.pin = settings.pin;
         let kernels = gpu.as_ref().map(|g| Arc::new(metrics::Kernels::new(g)));
         Self {
+            metric_map: MapWorker::new(kernels.clone(), &cc.egui_ctx),
             metrics: Metrics::new(kernels),
             graph_kind: metrics::Kind::PsnrY,
+            scopes: {
+                let mut panel = ScopesPanel::new(gpu.as_ref());
+                if let Some(kind) = settings.scopes {
+                    panel.kind = kind;
+                }
+                panel
+            },
+            bottom_tab: if settings.scopes.is_some() { BottomTab::Scopes } else { BottomTab::Graph },
             help: false,
             file_dialog: None,
             status: None,
@@ -541,8 +564,11 @@ impl NitPixApp {
                     ui.selectable_value(&mut s.diff.other, i, format!("{} {}", i + 1, s.slots[i].name()));
                 }
             });
-            ui.selectable_value(&mut s.diff.mode, DiffMode::Heatmap, "Heat map");
-            ui.selectable_value(&mut s.diff.mode, DiffMode::Color, "Color");
+        });
+        ui.horizontal_wrapped(|ui| {
+            for mode in DiffMode::ALL {
+                ui.selectable_value(&mut s.diff.mode, mode, mode.label());
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Amplify");
@@ -736,14 +762,30 @@ impl eframe::App for NitPixApp {
         self.top_bar(ui);
         self.side_panel(ui);
         self.transport(ui);
-        if self.metrics.enabled && self.session.slots.len() >= 2 {
-            egui::Panel::bottom("metric graph").resizable(true).default_size(170.0).show(ui, |ui| {
-                metrics::graph_ui(ui, &self.metrics, &mut self.session, &mut self.graph_kind);
+        if !self.session.slots.is_empty() {
+            egui::Panel::bottom("metric graph").resizable(true).default_size(260.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Graph, "Metric graph");
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Scopes, "Scopes");
+                });
+                match self.bottom_tab {
+                    BottomTab::Graph if self.metrics.enabled && self.session.slots.len() >= 2 => {
+                        metrics::graph_ui(ui, &self.metrics, &mut self.session, &mut self.graph_kind);
+                    }
+                    BottomTab::Graph => {
+                        ui.weak("Open a second source and turn on metrics to see the graph.");
+                    }
+                    BottomTab::Scopes => {
+                        self.scopes.update(&self.session, self.metrics.roi, ui.ctx());
+                        self.scopes.ui(ui, &self.session);
+                    }
+                }
             });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.views_rect = ui.available_rect_before_wrap();
-            let output = views::show(ui, &mut self.session, &mut self.views, &mut self.metrics.roi);
+            let map = self.metric_map.update(&self.session);
+            let output = views::show(ui, &mut self.session, &mut self.views, &mut self.metrics.roi, map.as_ref());
             self.view_zoom = output.zoom;
             self.hover = output.hover;
             if let Some((target, path)) = output.dropped {

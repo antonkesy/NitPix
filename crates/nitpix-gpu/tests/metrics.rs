@@ -73,3 +73,19 @@ fn r_18_gpu_ms_ssim_matches_cpu_reference() {
         assert!((gpu - cpu).abs() < 1e-4, "max {max}: gpu {gpu} cpu {cpu}");
     }
 }
+
+#[test]
+fn r_44_ssim_map_mean_is_the_ssim() {
+    let ctx = context();
+    let kernels = MetricKernels::new(&ctx.device, &ctx.queue);
+    let mut rng = Rng(0x55_1e_00_44);
+    let reference = vec![component("Y", 93, 61, 1023, &mut rng, None)];
+    let distorted = vec![component("Y", 93, 61, 1023, &mut rng, Some(&reference[0]))];
+    let (gr, gd) = (kernels.upload(&reference), kernels.upload(&distorted));
+    let map = kernels.ssim_map(&gr, &gd).unwrap();
+    assert_eq!((map.width, map.height), (93 / 4 - 1, 61 / 4 - 1));
+    let values = nitpix_gpu::read_r32f(ctx, &map.texture).unwrap();
+    let mean = values.iter().map(|&v| f64::from(v)).sum::<f64>() / values.len() as f64;
+    let ssim = Ssim::compute(&reference, &distorted).unwrap().components[0].ssim;
+    assert!((mean - ssim).abs() < 1e-5, "map mean {mean}, SSIM {ssim}");
+}

@@ -24,10 +24,16 @@ struct Params {
     exposure: f32,
     // Relative peak that tone mapping maps to white; 0 turns it off.
     peak: f32,
-    // 0 image, 1 difference as color, 2 difference as heat map.
+    // 0 image; difference: 1 color, 2 heat map, 3 signed, 4 squared, 5 relative, 6 SSIM map,
+    // 7 FLIP map.
     diff_mode: u32,
     amplify: f32,
     to_display: mat3x3<f32>,
+    // Metric map texel (i, j) belongs to source position (i, j) · map_scale + map_offset.
+    map_scale: f32,
+    map_offset: f32,
+    _pad2: u32,
+    _pad3: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -35,6 +41,14 @@ struct Params {
 @group(0) @binding(2) var codes: texture_2d<f32>;
 @group(0) @binding(3) var working_b: texture_2d<f32>;
 @group(0) @binding(4) var codes_b: texture_2d<f32>;
+@group(0) @binding(5) var metric_map: texture_2d<f32>;
+
+// The metric map's value nearest to source texel `t` (R-44).
+fn map_value(t: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(metric_map));
+    let i = floor((vec2<f32>(t) + 0.5 - p.map_offset) / p.map_scale + 0.5);
+    return textureLoad(metric_map, clamp(vec2<i32>(i), vec2<i32>(0), size - 1), 0).r;
+}
 
 // The display value of one pixel's working and code values: encoded RGB and the alpha to
 // composite with (CPU reference: `display`). If chains and one return, no switch: FXC (DX12)
@@ -76,11 +90,38 @@ fn display_value(w: vec4<f32>, c: vec4<f32>) -> vec4<f32> {
     return out;
 }
 
-// |display(A) − display(B)| at one texel.
+// The difference of display(A) and display(B) at one texel (R-17, R-43): |Δ| per channel for the
+// color and heat-map modes, otherwise a scalar in x: luma of A − B (signed), the largest squared
+// channel difference, or the largest difference relative to A.
 fn texel_difference(t: vec2<i32>) -> vec3<f32> {
-    let a = display_value(textureLoad(working, t, 0), textureLoad(codes, t, 0));
-    let b = display_value(textureLoad(working_b, t, 0), textureLoad(codes_b, t, 0));
-    return abs(a.rgb - b.rgb);
+    // One return and no early exits: FXC (DX12) mis-compiles those inside the loops (D-83).
+    var v = vec3<f32>(0.0);
+    if (p.diff_mode == 6u) {
+        v = vec3<f32>(1.0 - map_value(t), 0.0, 0.0);
+    } else if (p.diff_mode == 7u) {
+        v = vec3<f32>(map_value(t), 0.0, 0.0);
+    } else {
+        let a = display_value(textureLoad(working, t, 0), textureLoad(codes, t, 0));
+        let b = display_value(textureLoad(working_b, t, 0), textureLoad(codes_b, t, 0));
+        let d = a.rgb - b.rgb;
+        let ad = abs(d);
+        v = ad;
+        if (p.diff_mode == 3u) {
+            v = vec3<f32>(dot(vec3<f32>(0.2126, 0.7152, 0.0722), d), 0.0, 0.0);
+        } else if (p.diff_mode == 4u) {
+            let sq = ad * ad;
+            v = vec3<f32>(max(sq.r, max(sq.g, sq.b)), 0.0, 0.0);
+        } else if (p.diff_mode == 5u) {
+            let rel = ad / (abs(a.rgb) + vec3<f32>(0.01));
+            v = vec3<f32>(max(rel.r, max(rel.g, rel.b)), 0.0, 0.0);
+        }
+    }
+    return v;
+}
+
+// Blue for negative, black for zero, red for positive, for −1..1.
+fn diverging(v: f32) -> vec3<f32> {
+    return vec3<f32>(clamp(v, 0.0, 1.0), 0.0, clamp(-v, 0.0, 1.0));
 }
 
 // Black, red, yellow, white for 0..1.
@@ -138,10 +179,16 @@ fn shade(pos: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
             d = sum / area;
         }
         d = d * p.amplify;
-        if (p.diff_mode == 2u) {
-            color = vec4<f32>(heat(max(d.r, max(d.g, d.b))), 1.0);
-        } else {
+        if (p.diff_mode == 1u) {
             color = vec4<f32>(clamp(d, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        } else if (p.diff_mode == 2u) {
+            color = vec4<f32>(heat(max(d.r, max(d.g, d.b))), 1.0);
+        } else if (p.diff_mode == 3u) {
+            color = vec4<f32>(diverging(d.x), 1.0);
+        } else if (p.diff_mode == 7u) {
+            color = vec4<f32>(MAGMA[u32(clamp(d.x, 0.0, 1.0) * 255.0 + 0.5)], 1.0);
+        } else {
+            color = vec4<f32>(heat(d.x), 1.0);
         }
     } else {
         // Code values are only shown by the Y, U and V channel views; minified views read every

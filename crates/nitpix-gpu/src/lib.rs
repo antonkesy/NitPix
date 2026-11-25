@@ -11,11 +11,13 @@ pub mod flip;
 pub mod inspect;
 #[allow(unsafe_code)]
 pub mod interop;
+pub mod maps;
 pub mod metrics;
 mod readback;
+pub mod scopes;
 mod scratch;
 pub mod view;
 
 pub use context::{AdapterPreference, AdapterSummary, Error, GpuContext, list_adapters, primary_backends};
-pub use readback::{clear_and_read_back, read_rgba8, read_rgba16f};
+pub use readback::{clear_and_read_back, read_r32f, read_rgba8, read_rgba16f};
 pub use wgpu;

@@ -52,6 +52,12 @@ pub fn read_rgba16f(ctx: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<[f3
         .collect())
 }
 
+/// Reads an `R32Float` texture (a metric map) back as one `f32` per texel, row by row.
+pub fn read_r32f(ctx: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<f32>, Error> {
+    let bytes = read_bytes(ctx, texture, 4)?;
+    Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
 fn read_bytes(ctx: &GpuContext, texture: &wgpu::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, Error> {
     let size = texture.size();
     let (width, height) = (size.width, size.height);

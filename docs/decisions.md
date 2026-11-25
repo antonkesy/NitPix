@@ -523,3 +523,35 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - Functions they call use if chains with one return instead of `switch`.
   - Small helpers (sRGB, tone mapping) are branch-free with `select`.
   - GitHub's Windows job (WARP) checks this on every push. Moving to DXC would need a new dependency, so FXC stays the compiler until a shader can't be written this way.
+
+## M6–M9
+
+### D-84 · New M6–M9 for features of comparable tools · Accepted
+- **Context:** the maintainer asked for what comparable tools offer. Researched: video-compare, YUView, tev, NVIDIA ICAT, MSU VQMT, Elecard Video Quality Estimator and StreamEye, DualView. Kept to analysis features (D-71).
+- **Decision:** R-42 to R-56 in four new milestones, reusing the numbers M6–M9, which have been free since D-71:
+  - M6: scopes and error maps;
+  - M7: viewing aids and codec view;
+  - M8: metrics workflow;
+  - M9: headless runs, image sequences, reload and frame export.
+
+### D-85 · What the scopes measure · Default
+- **Decision:**
+  - The scopes and statistics read the shown frame's normalized code values (the `codes` texture): Y/Cb/Cr for YUV sources, R/G/B for RGB. They show what is coded, before any display conversion, as the inspector's code values do (R-38).
+  - 256 bins per axis at every bit depth. Log counts are the default (log₁₀(1 + n)), with a switch for linear.
+  - The region is the metrics region when the active source has the reference's size, else the whole frame.
+  - The error histogram (difference layout) counts the largest channel of |A − B| per pixel, in code steps of the active source's bit depth.
+  - Computed on the GPU with `atomicAdd` and read back asynchronously; the panel shows the last result until a new one arrives (rule 5).
+
+### D-86 · Difference modes · Default
+- **Decision:** all modes work on the display values, so they show what the eye compares; amplify multiplies before the color mapping.
+  - **Color:** |A − B| per channel. **Heat map:** the largest channel of |A − B|.
+  - **Signed:** the BT.709 luma of A − B, blue for B brighter, red for A brighter.
+  - **Squared:** the largest channel of (A − B)², heat-mapped.
+  - **Relative:** the largest channel of |A − B| / (|A| + 0.01), heat-mapped; the 0.01 keeps black from dominating.
+
+### D-87 · Metric maps on demand · Default
+- **Decision:**
+  - The SSIM and FLIP maps are computed for the shown frame pair only, on a thread of their own that decodes both frames again on the copy path, as the metrics job does. So a map's mean is the frame's SSIM or FLIP value.
+  - **SSIM:** the first component (Y, or R for RGB), one value per 8×8 window on FFmpeg's 4-pixel grid, shown as 1 − SSIM on the heat scale (amplify applies). Each pixel takes its nearest window.
+  - **FLIP:** one value per pixel, LDR or HDR as for the metric, with FLIP's magma colormap as in NVIDIA's tool.
+  - Newer requests replace older ones. While a map is computed, the previous map of the same pair stays on screen with a note naming its frame.

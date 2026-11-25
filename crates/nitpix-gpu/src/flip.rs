@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use nitpix_metrics::flip::{self, Exposures, RgbImage};
 use wgpu::util::DeviceExt;
 
+use crate::maps::{MapPacker, MetricMap};
 use crate::scratch::{Scratch, ScratchGuard};
 
 /// Image buffers no longer in use, kept for the next frame (allocating them costs more than
@@ -40,6 +41,7 @@ pub struct FlipKernels {
     pipelines: [wgpu::ComputePipeline; 7],
     scratch: Scratch,
     pool: Pool,
+    packer: MapPacker,
 }
 
 const FROM_WORKING: usize = 0;
@@ -71,6 +73,7 @@ impl FlipKernels {
             device: device.clone(),
             queue: queue.clone(),
             scratch: Scratch::new(device),
+            packer: MapPacker::new(device),
             pool: Pool::default(),
             pipelines: [
                 pipeline("flip from_working", include_str!("../shaders/flip_from_working.wgsl"), "from_working"),
@@ -153,7 +156,25 @@ impl FlipKernels {
         self.run(reference, test, ppd, Some(exposures))
     }
 
+    /// The FLIP error map of two images (R-44): one texel per pixel, LDR-FLIP or (with
+    /// `exposures`) HDR-FLIP. The work is submitted; nothing waits for it.
+    pub fn map(&self, reference: &GpuRgb, test: &GpuRgb, ppd: f32, exposures: Option<Exposures>) -> MetricMap {
+        self.encode(reference, test, ppd, exposures, true).1.expect("asked for a map")
+    }
+
     fn run(&self, reference: &GpuRgb, test: &GpuRgb, ppd: f32, exposures: Option<Exposures>) -> f64 {
+        self.encode(reference, test, ppd, exposures, false).0.expect("asked for the mean")
+    }
+
+    /// FLIP's passes, then either the mean (read back) or the error map (packed into a texture).
+    fn encode(
+        &self,
+        reference: &GpuRgb,
+        test: &GpuRgb,
+        ppd: f32,
+        exposures: Option<Exposures>,
+        map: bool,
+    ) -> (Option<f64>, Option<MetricMap>) {
         let (w, h) = (reference.width, reference.height);
         let n = u64::from(w * h);
         let (ycx, cz) = flip::spatial_filters(ppd);
@@ -204,6 +225,11 @@ impl FlipKernels {
             let b = [&r_tmp, &t_tmp, &feature_buf, &color, &error].map(Binding::Buffer);
             self.dispatch(&mut encoder, FEATURE_V, &p, &b, grid(w, h));
         }
+        if map {
+            let m = self.packer.pack(&mut encoder, &error, (w, h), 1.0, 0.5);
+            self.queue.submit([encoder.finish()]);
+            return (None, Some(m));
+        }
         let groups = (w * h).div_ceil(256);
         let groups_x = groups.min(65535);
         let groups_y = groups.div_ceil(groups_x);
@@ -219,7 +245,7 @@ impl FlipKernels {
         self.queue.submit([encoder.finish()]);
         let bytes = self.read(&mut scratch, &partials, u64::from(groups) * 4);
         let sum: f64 = bytes.as_chunks::<4>().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).sum();
-        sum / n as f64
+        (Some(sum / n as f64), None)
     }
 
     fn dispatch(

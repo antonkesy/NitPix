@@ -112,9 +112,9 @@ pub struct Metrics {
 
 /// The GPU work a metrics job needs, created once.
 pub struct Kernels {
-    metrics: MetricKernels,
-    flip: FlipKernels,
-    gpu: Gpu,
+    pub(crate) metrics: MetricKernels,
+    pub(crate) flip: FlipKernels,
+    pub(crate) gpu: Gpu,
 }
 
 impl Kernels {

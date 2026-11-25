@@ -1,6 +1,6 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-83)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-87)
 
 ## Overview
 
@@ -13,7 +13,9 @@ Name: NitPix.
 ### In scope
 
 - Image and video loading, synced multi-view comparison, pixel inspection
-- Difference views and quality metrics (PSNR, SSIM, MS-SSIM, FLIP, VMAF)
+- Difference views and quality metrics (PSNR, SSIM, MS-SSIM, FLIP, VMAF, XPSNR, ΔE, CAMBI)
+- Scopes, error and metric maps, codec internals (frame sizes, QP, motion vectors) as overlays
+- Headless metric runs for automation, image sequences, frame export
 - Correct handling of YUV, bit depth and HDR transfer functions
 
 ### Non-goals
@@ -219,6 +221,21 @@ IDs are stable. M = milestone that delivers it.
 | R-39 | *Removed (D-71):* media and pixel info per pipeline node | — |
 | R-40 | Sources of different resolution are never pre-scaled to a common size. Each view samples its source's own pixel grid directly in one pass; synced zoom and pan map each source's grid onto the reference's by the size ratio, so all views show the same field of view (a 4K source next to a 1080p reference is minified 2× at reference 1:1). A per-source manual offset and scale override lets the user align them, or show a source at its own 1:1 (D-07) | M1b |
 | R-41 | Metrics and difference view require equal resolution. Otherwise they are disabled with the reason shown (e.g. "1920×1080 vs. 3840×2160") | M4 |
+| R-42 | Scopes for the active source's frame or the region: histogram (Y or R/G/B, linear or log), waveform (luma or RGB parade), vectorscope (Cb/Cr); an error histogram in the difference layout | M6 |
+| R-43 | Difference modes: absolute (color, heat map), signed, squared and relative error | M6 |
+| R-44 | Metric maps: per-pixel SSIM and FLIP of the shown frame pair in the difference layout | M6 |
+| R-45 | Statistics of the active source's frame or region: mean, min, max, standard deviation per channel | M6 |
+| R-46 | Loupe: a magnified inset around the cursor in every view | M7 |
+| R-47 | Stacked (top/bottom) layout, swapping the two sources of split and difference, playback speed 0.25×–4× | M7 |
+| R-48 | Frame size and bitrate graphs per source; keyframes and picture type under the timeline | M7 |
+| R-49 | QP and motion-vector overlays where the decoder exports them | M7 |
+| R-50 | The worst frames per source and metric, click to seek, in the export | M8 |
+| R-51 | More metrics: VMAF models (default, NEG, 4K), CAMBI, XPSNR, ΔE (CIEDE2000 for SDR, ΔE ITP for HDR) | M8 |
+| R-52 | Reference data for the new metrics from the pinned FFmpeg, compared per frame | M8 |
+| R-53 | Headless metrics from the command line, results as CSV or JSON | M9 |
+| R-54 | Image sequences (a directory or a numbered pattern) as video sources | M9 |
+| R-55 | Reload a source when its file changes on disk | M9 |
+| R-56 | Frame export per source: display PNG, coded samples (Y4M or 16-bit PNG), linear EXR; whole frame or region | M9 |
 
 ## Non-functional
 
@@ -297,6 +314,33 @@ R-17 to R-21, R-41.
 
 R-22 to R-24.
 - [CI] Save, close, reopen a session: identical view and metric values.
+
+M6 to M9 add what comparable analysis tools offer (video-compare, YUView, tev, ICAT, MSU VQMT, Elecard); the numbers were free since D-71 (D-84).
+
+### M6 — Scopes and error maps
+
+R-42 to R-45.
+- [CI] Scope kernels match their CPU reference on random frames; the new difference modes match the view shader's CPU reference.
+- [CI] The means of the SSIM and FLIP maps equal the scalar metrics within 1e-5.
+- [CI] Golden images for a heat map and a FLIP map.
+
+### M7 — Viewing aids and codec view
+
+R-46 to R-49.
+- [CI] QP and motion vectors of an H.264 clip match FFmpeg's exported side data.
+- [CI] Loupe and stacked-layout geometry, and frame pairing at every playback speed, are unit-tested.
+- [HW] The QP overlay on a real HEVC or AV1 clip looks plausible.
+
+### M8 — Metrics workflow
+
+R-50 to R-52.
+- [CI] VMAF (all models), CAMBI and XPSNR match the pinned FFmpeg per frame; CIEDE2000 matches the published test pairs.
+
+### M9 — Headless, sequences, export
+
+R-53 to R-56.
+- [CI] The command line reproduces the app's metric values on the metric pairs.
+- [CI] PNG and EXR sequences decode bit-exact; a changed file is reloaded; exported coded samples equal FFmpeg's decode.
 
 ## Testing and CI
 

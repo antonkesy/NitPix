@@ -6,8 +6,10 @@ mod app;
 mod export;
 mod info_panel;
 mod inspector;
+mod metric_map;
 mod metrics;
 mod raw_dialog;
+mod scopes_ui;
 mod session;
 mod session_file;
 mod shortcuts;
@@ -22,7 +24,7 @@ use nitpix_media::ffmpeg::loader;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
-    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split|diff] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
+    "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split|diff] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts] [--scopes histogram|waveform|parade|vectorscope|error]
               [--session <file>] [--exit-after-frames <n> [--save-session <file>] [--screenshot[-window] <file.png>]
               [--export-metrics <file.csv|json>]] [FILE...]   (up to four files)";
 
@@ -36,6 +38,7 @@ fn parse_args() -> Result<app::Settings> {
         save_session: None,
         screenshot: None,
         screenshot_window: None,
+        scopes: None,
         export_metrics: None,
         open: Vec::new(),
         layout: None,
@@ -59,6 +62,12 @@ fn parse_args() -> Result<app::Settings> {
             }
             Some("--screenshot") => {
                 settings.screenshot = Some(args.next().context("--screenshot needs a file")?.into())
+            }
+            Some("--scopes") => {
+                let name = args.next().context("--scopes needs a kind")?;
+                let name = name.to_string_lossy().to_lowercase();
+                let kind = scopes_ui::ScopeKind::ALL.into_iter().find(|k| format!("{k:?}").to_lowercase() == name);
+                settings.scopes = Some(kind.with_context(|| format!("unknown scope `{name}`\n{USAGE}"))?);
             }
             Some("--screenshot-window") => {
                 settings.screenshot_window = Some(args.next().context("--screenshot-window needs a file")?.into());

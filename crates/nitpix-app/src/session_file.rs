@@ -240,7 +240,7 @@ impl SessionFile {
     }
 
     pub fn diff_mode(&self) -> Result<DiffMode> {
-        parse(&[DiffMode::Color, DiffMode::Heatmap], &self.difference.mode, "difference mode")
+        parse(&DiffMode::ALL, &self.difference.mode, "difference mode")
     }
 
     pub fn channel(&self) -> Result<Channel> {

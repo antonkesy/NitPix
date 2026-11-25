@@ -13,6 +13,7 @@ use nitpix_metrics::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::maps::{MapPacker, MetricMap};
 use crate::scratch::Scratch;
 
 /// A frame's components on the GPU.
@@ -47,6 +48,8 @@ pub struct MetricKernels {
     layout: wgpu::BindGroupLayout,
     psnr: wgpu::ComputePipeline,
     ssim: wgpu::ComputePipeline,
+    ssim_map: wgpu::ComputePipeline,
+    packer: MapPacker,
     ms_ssim: [wgpu::ComputePipeline; 4],
     scratch: Scratch,
     pool: Pool,
@@ -96,7 +99,7 @@ impl MetricKernels {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |label, source: &str| {
+        let pipeline_entry = |label, source: &str, entry| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -105,11 +108,12 @@ impl MetricKernels {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point: Some("main"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let pipeline = |label, source| pipeline_entry(label, source, "main");
         let ms_ssim_pipeline = |label, kernel: &str, entry| {
             let source = format!("{}\n{kernel}", include_str!("../shaders/ms_ssim.wgsl"));
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -142,6 +146,8 @@ impl MetricKernels {
             pool: Pool::default(),
             psnr: pipeline("psnr", include_str!("../shaders/psnr.wgsl")),
             ssim: pipeline("ssim", include_str!("../shaders/ssim.wgsl")),
+            ssim_map: pipeline_entry("ssim map", include_str!("../shaders/ssim.wgsl"), "map"),
+            packer: MapPacker::new(device),
             layout,
         }
     }
@@ -238,6 +244,55 @@ impl MetricKernels {
         Ok(Ssim { components })
     }
 
+    /// The SSIM map of the first component (Y, or R for RGB), one texel per 8×8 window on the
+    /// 4-sample grid (R-44). Submitted; nothing waits for it.
+    pub fn ssim_map(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<MetricMap, MetricError> {
+        check_pair(&reference.info, &distorted.info)?;
+        let c = &reference.info[0];
+        let (wx, wy) = ((c.width / 4).saturating_sub(1), (c.height / 4).saturating_sub(1));
+        if wx == 0 || wy == 0 {
+            return Err(MetricError::TooSmall(8, 8));
+        }
+        let values = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ssim map"),
+            size: u64::from(wx * wy) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let max = f64::from(c.max);
+        let c1 = (0.01 * 0.01 * max * max * 64.0 + 0.5).floor() as f32;
+        let c2 = (0.03 * 0.03 * max * max * 64.0 * 63.0 + 0.5).floor() as f32;
+        let mut p = params([c.width, wx, wy, 0]);
+        p[16..20].copy_from_slice(&c1.to_le_bytes());
+        p[20..24].copy_from_slice(&c2.to_le_bytes());
+        let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ssim map params"),
+            contents: &p,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ssim map"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: reference.buffers[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: distorted.buffers[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: values.as_entire_binding() },
+            ],
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.ssim_map);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(wx.div_ceil(SSIM_GROUP), wy.div_ceil(SSIM_GROUP), 1);
+        }
+        // Window (i, j) covers source pixels 4i..4i+8: its center is at 4i + 4.
+        let map = self.packer.pack(&mut encoder, &values, (wx, wy), 4.0, 4.0);
+        self.queue.submit([encoder.finish()]);
+        Ok(map)
+    }
+
     /// MS-SSIM of the luma components, as [`nitpix_metrics::ms_ssim()`] gives it (within f32
     /// precision).
     pub fn ms_ssim(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<f64, MetricError> {
@@ -265,10 +320,10 @@ impl MetricKernels {
         }
         for i in 1..SCALES {
             let ((w, h), (sw, sh)) = (sizes[i - 1], sizes[i]);
-            for side in 0..2 {
+            for (from, to) in images[i - 1].iter().zip(&images[i]) {
                 let p = ms_ssim_params([w, h, sw, sh], 1.0, 0);
                 let groups = (sw.div_ceil(16), sh.div_ceil(16));
-                self.dispatch(&mut encoder, DECIMATE, &p, &[&images[i - 1][side], &images[i][side]], groups);
+                self.dispatch(&mut encoder, DECIMATE, &p, &[from, to], groups);
             }
         }
         // Per scale: valid region, workgroups and the offset of its partials in the readback.
