@@ -4,7 +4,7 @@
 //! weren't computed are empty (CSV) or `null` (JSON).
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;
@@ -12,6 +12,30 @@ use serde_json::{Value, json};
 
 use crate::metrics::{Kind, Metrics, SlotMetrics, WORST};
 use crate::session::Session;
+
+/// What the exports say about the sources: from the app's session, or the command line (R-53).
+pub struct ExportSources {
+    /// The reference's slot.
+    pub reference: usize,
+    /// Per slot, its file.
+    pub files: Vec<PathBuf>,
+    /// The reference's frame start times on the timeline, in seconds.
+    pub times: Vec<f64>,
+}
+
+impl ExportSources {
+    pub fn of(session: &Session) -> Self {
+        let times = session
+            .reference()
+            .and_then(|s| s.timing.as_ref())
+            .map_or_else(Vec::new, |t| (0..t.len()).map(|n| t.time_of(n)).collect());
+        Self { reference: session.reference, files: session.slots.iter().map(|s| s.path.clone()).collect(), times }
+    }
+
+    fn file(&self, slot: usize) -> Option<String> {
+        self.files.get(slot).map(|p| p.display().to_string())
+    }
+}
 
 /// A number for CSV: `inf` for infinity, empty when missing.
 fn csv_number(v: Option<f64>) -> String {
@@ -48,17 +72,17 @@ fn component_names(metrics: &Metrics) -> Vec<&'static str> {
 }
 
 /// The compared sources: (slot, results), without the reference.
-fn compared<'a>(metrics: &'a Metrics, session: &Session) -> impl Iterator<Item = (usize, &'a SlotMetrics)> {
-    let reference = session.reference;
+fn compared<'a>(metrics: &'a Metrics, sources: &ExportSources) -> impl Iterator<Item = (usize, &'a SlotMetrics)> {
+    let reference = sources.reference;
     metrics.results.iter().enumerate().filter(move |(i, _)| *i != reference)
 }
 
-fn time_of(session: &Session, n: usize) -> Option<f64> {
-    session.reference().and_then(|s| s.timing.as_ref()).map(|t| t.time_of(n))
+fn time_of(sources: &ExportSources, n: usize) -> Option<f64> {
+    sources.times.get(n).copied()
 }
 
 /// One row per reference frame and compared source.
-pub fn metrics_csv(metrics: &Metrics, session: &Session) -> String {
+pub fn metrics_csv(metrics: &Metrics, sources: &ExportSources) -> String {
     let names = component_names(metrics);
     let mut out = String::from("frame,time_s,source,file");
     for n in &names {
@@ -69,8 +93,8 @@ pub fn metrics_csv(metrics: &Metrics, session: &Session) -> String {
         let _ = write!(out, ",ssim_{n}");
     }
     out += ",ssim_all,ms_ssim,flip,delta_e,vmaf,cambi,xpsnr_y,xpsnr_u,xpsnr_v\n";
-    for (slot, m) in compared(metrics, session) {
-        let file = session.slots.get(slot).map_or(String::new(), |s| s.path.display().to_string());
+    for (slot, m) in compared(metrics, sources) {
+        let file = sources.file(slot).unwrap_or_default();
         for n in 0..m.frames.len() {
             let f = m.frames[n].as_ref();
             let vmaf = Kind::Vmaf.value(m, n);
@@ -78,7 +102,7 @@ pub fn metrics_csv(metrics: &Metrics, session: &Session) -> String {
             if f.is_none() && vmaf.is_none() && xpsnr.is_none() {
                 continue;
             }
-            let mut row = format!("{n},{},{},{}", csv_number(time_of(session, n)), slot + 1, csv_field(&file));
+            let mut row = format!("{n},{},{},{}", csv_number(time_of(sources, n)), slot + 1, csv_field(&file));
             for i in 0..names.len() {
                 let c = f.and_then(|f| f.psnr.components.get(i));
                 let _ = write!(row, ",{},{}", csv_number(f.map(|f| f.psnr.psnr(i))), csv_number(c.map(|c| c.mse)));
@@ -119,7 +143,7 @@ fn xpsnr_planes(m: &SlotMetrics, n: usize) -> Option<[f64; 3]> {
 
 /// Per compared source: averages (D-24), the worst frames per metric (R-50) and every frame's
 /// values.
-pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
+pub fn metrics_json(metrics: &Metrics, sources: &ExportSources) -> Value {
     let named = |names: &[&str], values: Vec<Option<f64>>, total: (&str, Option<f64>)| {
         let mut map = serde_json::Map::new();
         for (n, v) in names.iter().zip(values) {
@@ -128,7 +152,7 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
         map.insert(total.0.to_owned(), json_number(total.1));
         Value::Object(map)
     };
-    let sources: Vec<Value> = compared(metrics, session)
+    let results: Vec<Value> = compared(metrics, sources)
         .map(|(slot, m)| {
             let summary: serde_json::Map<String, Value> = Kind::ALL
                 .iter()
@@ -145,7 +169,7 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
                     let names: Vec<&str> = f.map(|f| f.psnr.components.iter().map(|c| c.name).collect()).unwrap_or_default();
                     Some(json!({
                         "frame": n,
-                        "time_s": json_number(time_of(session, n)),
+                        "time_s": json_number(time_of(sources, n)),
                         "psnr": f.map(|f| named(&names, (0..names.len()).map(|i| Some(f.psnr.psnr(i))).collect(), ("avg", Some(f.psnr.psnr_avg())))),
                         "mse": f.map(|f| named(&names, f.psnr.components.iter().map(|c| Some(c.mse)).collect(), ("avg", Some(f.psnr.mse_avg())))),
                         "ssim": f.map(|f| named(&names, f.ssim.components.iter().map(|c| Some(c.ssim)).collect(), ("All", Some(f.ssim.all())))),
@@ -167,7 +191,7 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
                 .collect();
             json!({
                 "source": slot + 1,
-                "file": session.slots.get(slot).map(|s| s.path.display().to_string()),
+                "file": sources.file(slot),
                 "error": m.error,
                 "average": summary,
                 "worst": worst,
@@ -177,21 +201,21 @@ pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
         .collect();
     json!({
         "reference": {
-            "source": session.reference + 1,
-            "file": session.reference().map(|s| s.path.display().to_string()),
+            "source": sources.reference + 1,
+            "file": sources.file(sources.reference),
         },
         "region": metrics.roi.map(|r| json!({ "x": r.x, "y": r.y, "width": r.w, "height": r.h })),
         "frames_done": metrics.done,
         "frames_total": metrics.total,
-        "sources": sources,
+        "sources": results,
     })
 }
 
 /// Writes the metrics as CSV or JSON, by the file extension.
-pub fn save_metrics(metrics: &Metrics, session: &Session, path: &Path) -> Result<()> {
+pub fn save_metrics(metrics: &Metrics, sources: &ExportSources, path: &Path) -> Result<()> {
     let text = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("csv") => metrics_csv(metrics, session),
-        Some("json") => serde_json::to_string_pretty(&metrics_json(metrics, session))? + "\n",
+        Some("csv") => metrics_csv(metrics, sources),
+        Some("json") => serde_json::to_string_pretty(&metrics_json(metrics, sources))? + "\n",
         _ => bail!("metrics are exported as .csv or .json"),
     };
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
@@ -247,7 +271,7 @@ mod tests {
     fn r_22_metrics_export_with_infinite_psnr() {
         use nitpix_metrics::{Component, Psnr, Ssim};
 
-        use crate::metrics::{FrameMetrics, SlotMetrics};
+        use crate::job::{FrameMetrics, SlotMetrics};
 
         let c = |v: u16| Component {
             name: "Y",
@@ -270,8 +294,8 @@ mod tests {
             SlotMetrics::default(),
             SlotMetrics { frames: vec![Some(frame(&a)), None, Some(frame(&b))], ..Default::default() },
         ];
-        let session = Session::default();
-        let csv = metrics_csv(&metrics, &session);
+        let sources = ExportSources::of(&Session::default());
+        let csv = metrics_csv(&metrics, &sources);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(
             lines[0],
@@ -281,7 +305,7 @@ mod tests {
         assert!(lines[1].starts_with("0,,2,,inf,0,inf,0,1,1,,0.25,"), "{}", lines[1]);
         assert!(lines[2].starts_with("2,,2,,42.11"), "{}", lines[2]);
 
-        let json = metrics_json(&metrics, &session);
+        let json = metrics_json(&metrics, &sources);
         let source = &json["sources"][0];
         assert_eq!(source["frames"][0]["psnr"]["Y"], json!("inf"));
         assert_eq!(source["frames"][1]["frame"], json!(2));

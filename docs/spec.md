@@ -1,6 +1,6 @@
 # NitPix — Agent Spec
 
-Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-93)
+Nov 24, 2026 · @Anton · revised Nov 24, 2026 after review (see [decisions.md](decisions.md), D-01 to D-98)
 
 ## Overview
 
@@ -339,8 +339,8 @@ R-50 to R-52.
 ### M9 — Headless, sequences, export
 
 R-53 to R-56.
-- [CI] The command line reproduces the app's metric values on the metric pairs.
-- [CI] PNG and EXR sequences decode bit-exact; a changed file is reloaded; exported coded samples equal FFmpeg's decode.
+- [CI] The command line runs the app's metrics job and matches FFmpeg's PSNR and XPSNR on the metric pairs.
+- [CI] PNG and EXR sequences decode bit-exact; a changed file is detected once it is stable; exported coded samples equal FFmpeg's decode, and the display PNG the golden render.
 
 ## Testing and CI
 

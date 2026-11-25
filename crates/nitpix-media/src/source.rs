@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nitpix_core::{Frame, Timestamp};
+use nitpix_core::{Frame, Rational, Timestamp};
 #[cfg(target_os = "linux")]
 use nitpix_core::{FrameInfo, FrameStorage, HwHandle};
 use rsmpeg::avcodec::{AVCodecParameters, AVPacket};
@@ -48,11 +48,20 @@ pub struct OpenOptions {
     pub zero_copy: bool,
     /// Export quantizers and motion vectors with each frame (R-49). Decodes in software.
     pub codec_data: bool,
+    /// Frames per second of an image sequence (R-54); 24 if unset.
+    pub sequence_rate: Option<Rational>,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { hw: HwDecode::Auto, raw: None, cache_bytes: 512 << 20, zero_copy: false, codec_data: false }
+        Self {
+            hw: HwDecode::Auto,
+            raw: None,
+            cache_bytes: 512 << 20,
+            zero_copy: false,
+            codec_data: false,
+            sequence_rate: None,
+        }
     }
 }
 

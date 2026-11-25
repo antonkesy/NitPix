@@ -4,13 +4,17 @@
 
 mod app;
 mod bitstream;
+mod cli;
 mod codec_overlay;
 mod export;
+mod frame_export;
 mod info_panel;
 mod inspector;
+mod job;
 mod metric_map;
 mod metrics;
 mod raw_dialog;
+mod reload;
 mod scopes_ui;
 mod session;
 mod session_file;
@@ -28,7 +32,8 @@ use tracing_subscriber::EnvFilter;
 const USAGE: &str =
     "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|stacked|grid|split|diff] [--zoom <f>] [--pin x,y] [--loupe] [--overlay qp,mv] [--play] [--cycle-layouts] [--scopes histogram|waveform|parade|vectorscope|error] [--bitstream framesize|bitrate]
               [--session <file>] [--exit-after-frames <n> [--save-session <file>] [--screenshot[-window] <file.png>]
-              [--export-metrics <file.csv|json>]] [FILE...]   (up to four files)";
+              [--export-metrics <file.csv|json>] [--export-frames <folder>]] [FILE...]   (up to four files)
+       nitpix metrics --help   (metrics without a window)";
 
 fn parse_args() -> Result<app::Settings> {
     let mut args = std::env::args_os().skip(1);
@@ -50,6 +55,7 @@ fn parse_args() -> Result<app::Settings> {
         pin: None,
         loupe: false,
         bitstream: None,
+        export_frames: None,
         codec_overlay: codec_overlay::CodecOverlay::default(),
     };
     while let Some(arg) = args.next() {
@@ -82,6 +88,9 @@ fn parse_args() -> Result<app::Settings> {
             }
             Some("--screenshot-window") => {
                 settings.screenshot_window = Some(args.next().context("--screenshot-window needs a file")?.into());
+            }
+            Some("--export-frames") => {
+                settings.export_frames = Some(args.next().context("--export-frames needs a folder")?.into());
             }
             Some("--export-metrics") => {
                 settings.export_metrics = Some(args.next().context("--export-metrics needs a file")?.into());
@@ -142,7 +151,8 @@ fn main() -> Result<()> {
         .init();
     // Before any FFmpeg call: may re-execute with NITPIX_FFMPEG_DIR applied (D-02).
     loader::prepare().context("applying NITPIX_FFMPEG_DIR")?;
-    let settings = parse_args()?;
+    let headless = std::env::args_os().nth(1).is_some_and(|a| a == "metrics");
+    let settings = if headless { None } else { Some(parse_args()?) };
 
     let report = loader::report();
     report.log();
@@ -153,6 +163,11 @@ fn main() -> Result<()> {
             nitpix_media::ffmpeg::version::BUILD_AVCODEC_MAJOR
         );
     }
+    // `nitpix metrics …`: no window (R-53); exit code 1 when a source couldn't be compared.
+    let Some(settings) = settings else {
+        let complete = cli::metrics(std::env::args_os().skip(2))?;
+        std::process::exit(if complete { 0 } else { 1 });
+    };
     let ffmpeg = report.loaded.version.clone();
 
     let mut options = eframe::NativeOptions {

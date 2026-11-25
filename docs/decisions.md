@@ -599,3 +599,42 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - Per source, the 10 worst frames by a chosen metric are listed in the Metrics panel; a click seeks. Lowest first for qualities, highest first for FLIP, ΔE and CAMBI.
   - Ties keep frame order, and identical frames (PSNR ∞) count as the best.
   - The JSON export lists the 10 worst frames for every metric.
+
+### D-94 · Metrics from the command line · Default
+- **Decision:**
+  - `nitpix metrics REFERENCE DISTORTED… --out file.csv|json` runs the app's metrics job (`job.rs`, moved out of the UI) without a window. It writes the same CSV and JSON as the app's export and prints each source's averages.
+  - **Options:**
+    - `--metrics` picks the metrics (PSNR and SSIM always; MS-SSIM, FLIP and ΔE by default);
+    - `--vmaf-model`;
+    - `--roi`;
+    - `--offset` (frames per distorted file, D-14);
+    - `--software-decode`.
+  - **Exit code** 1 when a source couldn't be compared, or VMAF or XPSNR failed.
+  - **GPU:** the high-performance adapter, else the software one. `NITPIX_REQUIRE_SOFTWARE_ADAPTER=1` forces software, as for the GPU tests.
+
+### D-95 · Image sequences · Default
+- **Decision:**
+  - A directory, or a file name with a `%d` / `%04d` pattern, opens as one video source:
+    - a directory takes its PNG, TIFF and EXR files, ordered by the last number in the name;
+    - a pattern takes the files that match it.
+  - Each frame is read by the still loader when it is needed, keeping D-59's bit-depth rules. A frame of another size or layout is refused when it is reached.
+  - **Frame rate:** 24 fps unless set; a sequence's slot row has a "Rate" field that reopens it.
+  - The metrics job and `nitpix metrics` open sequences too: both use the same source type as the views.
+
+### D-96 · Reload on change · Default
+- **Decision:**
+  - A thread checks each source's modification time and size every second. For a sequence it checks the newest time and total size of its directory.
+  - A change is acted on once the new stamp has stayed the same for one more check, so a file being written isn't opened half-way.
+  - The slot is reopened in place, keeping its offset, alignment and color override; the top bar says so. No new dependency (no file-system notifications).
+
+### D-97 · Frame export · Default
+- **Decision:** Ctrl+F (or the top bar) asks for a folder and writes, for each source's shown frame or the metrics region of it:
+  - **`_display.png`:** the view shader's output at 1×, with the current channel, exposure and tone mapping. It is the golden-image path (N-04).
+  - **`_coded.y4m` / `_coded.png`:** the decoded samples, unchanged. YUV goes to Y4M with its range; NV12 and P010 are written in their planar layouts (D-59). RGB and 8/16-bit gray go to PNG. Others (10/12-bit gray, float) have no unchanged container and are skipped.
+  - **`_linear.exr`:** the working light, linear BT.2020 with 1.0 at reference white.
+  - The region applies to sources of the reference's size.
+  - The work runs on a thread (rule 5). Scripted runs (`--export-frames DIR` with `--exit-after-frames`) wait for it before closing.
+
+### D-98 · FFmpeg libraries are direct dependencies of the binary and its tests · Default
+- **Context:** DT_RUNPATH (D-44) only reaches a binary's direct dependencies. The binary's unit-test harness doesn't run the startup version check, so the linker dropped the unused FFmpeg libraries. libavcodec's own dependency on libswresample then couldn't be found.
+- **Decision:** the app's build script links every FFmpeg library with `--no-as-needed`, so the binary and its test harness both depend on all of them directly.

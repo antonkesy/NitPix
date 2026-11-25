@@ -35,6 +35,14 @@ fn main() {
                 rpath = format!("{rpath}:{dir}");
             }
             println!("cargo:rustc-link-arg-bins=-Wl,--enable-new-dtags,-rpath,{rpath}");
+            // DT_RUNPATH reaches direct dependencies only, so every FFmpeg library must be one.
+            // The app's startup version check makes them so; the test harness of the binary
+            // doesn't run it, and without this it can't load libavcodec's own libswresample.
+            println!("cargo:rustc-link-arg-bins=-Wl,--push-state,--no-as-needed");
+            for lib in ["avcodec", "avdevice", "avfilter", "avformat", "avutil", "swresample", "swscale"] {
+                println!("cargo:rustc-link-arg-bins=-l{lib}");
+            }
+            println!("cargo:rustc-link-arg-bins=-Wl,--pop-state");
         }
         ("windows", "msvc") => {
             for dll in FFMPEG_DLLS {

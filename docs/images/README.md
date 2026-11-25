@@ -11,6 +11,7 @@ ffmpeg -i reference.mp4 -c:v libx264 -crf 38 x264_crf38.mp4
 ffmpeg -i reference.mp4 -c:v libx265 -crf 36 x265_crf36.mp4
 ffmpeg -i reference.mp4 -c:v libsvtav1 -crf 52 av1_crf52.mp4
 nitpix --session hero.json --exit-after-frames 3600 --screenshot-window hero.png
+nitpix --session scopes.json --scopes parade --exit-after-frames 1500 --screenshot-window scopes.png
 ```
 
 The window was 1600×1150 for `hero` and `inspector` and 1600×1000 for the others. The images

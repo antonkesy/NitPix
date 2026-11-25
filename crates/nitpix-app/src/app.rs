@@ -12,11 +12,13 @@ use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 use crate::bitstream::{self, BitstreamKind};
 use crate::codec_overlay::{self, CodecOverlay};
 use crate::export;
+use crate::frame_export;
 use crate::info_panel;
 use crate::inspector::{self, InspectorState};
 use crate::metric_map::MapWorker;
 use crate::metrics::{self, Metrics};
 use crate::raw_dialog::{self, DialogResult, RawDialog};
+use crate::reload::Watcher;
 use crate::scopes_ui::ScopesPanel;
 use crate::session::{self, Layout, MAX_SLOTS, Session, SharedView, SplitKind};
 use crate::session_file::SessionFile;
@@ -46,6 +48,8 @@ pub struct Settings {
     pub pin: Option<[f32; 2]>,
     /// Start with the loupe on (R-46).
     pub loupe: bool,
+    /// With `exit_after_frames`: export the shown frames into this directory (R-56).
+    pub export_frames: Option<PathBuf>,
     /// Start with these codec overlays (R-49).
     pub codec_overlay: CodecOverlay,
     /// Open the Bitstream tab with this graph (R-48).
@@ -73,6 +77,7 @@ enum BottomTab {
 
 /// Where a screenshot was saved, or why not.
 type ScreenshotResult = Result<PathBuf, String>;
+type ExportResult = Result<(Vec<PathBuf>, Vec<String>), String>;
 
 /// What a file dialog is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +86,8 @@ enum FileKind {
     SaveSession,
     Screenshot,
     Metrics,
+    /// A directory for the shown frames (R-56).
+    Frames,
 }
 
 impl FileKind {
@@ -90,6 +97,7 @@ impl FileKind {
             FileKind::SaveSession => "Save session",
             FileKind::Screenshot => "Save screenshot (PNG)",
             FileKind::Metrics => "Export metrics (.csv or .json)",
+            FileKind::Frames => "Export the shown frames (a folder)",
         }
     }
 }
@@ -124,6 +132,10 @@ pub struct NitPixApp {
     graph_kind: metrics::Kind,
     scopes: ScopesPanel,
     metric_map: MapWorker,
+    /// Reopens sources whose files change (R-55).
+    reload: Watcher,
+    /// The slot ids the watcher was last given.
+    watched: Vec<u64>,
     bottom_tab: BottomTab,
     bitstream_kind: BitstreamKind,
     help: bool,
@@ -135,6 +147,8 @@ pub struct NitPixApp {
     /// The zoom the views last used, so zooming by key also works from "fit".
     view_zoom: Option<f32>,
     screenshots: (crossbeam_channel::Sender<ScreenshotResult>, crossbeam_channel::Receiver<ScreenshotResult>),
+    /// Finished frame exports: the files, and the sources without a frame.
+    exported: (crossbeam_channel::Sender<ExportResult>, crossbeam_channel::Receiver<ExportResult>),
 }
 
 impl NitPixApp {
@@ -168,6 +182,11 @@ impl NitPixApp {
         let kernels = gpu.as_ref().map(|g| Arc::new(metrics::Kernels::new(g)));
         Self {
             metric_map: MapWorker::new(kernels.clone(), &cc.egui_ctx),
+            reload: {
+                let ctx = cc.egui_ctx.clone();
+                Watcher::new(Duration::from_secs(1), move || ctx.request_repaint())
+            },
+            watched: Vec::new(),
             metrics: Metrics::new(kernels),
             graph_kind: metrics::Kind::PsnrY,
             scopes: {
@@ -189,6 +208,7 @@ impl NitPixApp {
             views_rect: egui::Rect::NOTHING,
             view_zoom: None,
             screenshots: crossbeam_channel::unbounded(),
+            exported: crossbeam_channel::unbounded(),
             gpu,
             adapter,
             ffmpeg,
@@ -249,6 +269,24 @@ impl NitPixApp {
         let Some(gpu) = self.gpu.clone() else { return };
         let options = self.options_fn();
         self.session.reopen_all(|old| options(old.raw), &gpu, ctx);
+    }
+
+    /// R-55: reopens the slots whose files changed, keeping their settings, and keeps the
+    /// watcher's list current.
+    fn reload_changed(&mut self, ctx: &egui::Context) {
+        let ids: Vec<u64> = self.session.slots.iter().map(|s| s.id).collect();
+        if ids != self.watched {
+            self.reload.watch(self.session.slots.iter().map(|s| (s.id, s.path.clone())).collect());
+            self.watched = ids;
+        }
+        let Some(gpu) = self.gpu.clone() else { return };
+        for id in self.reload.changed() {
+            let Some(index) = self.session.slots.iter().position(|s| s.id == id) else { continue };
+            let name = self.session.slots[index].name();
+            tracing::info!(slot = index + 1, %name, "file changed, reloading");
+            self.session.reopen(index, OpenOptions::clone, &gpu, ctx);
+            self.status = Some((format!("Reloaded {name}"), true, Instant::now()));
+        }
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
@@ -317,6 +355,7 @@ impl NitPixApp {
             Action::SaveSession => self.ask(FileKind::SaveSession),
             Action::Screenshot => self.ask(FileKind::Screenshot),
             Action::ExportMetrics => self.ask(FileKind::Metrics),
+            Action::ExportFrames => self.ask(FileKind::Frames),
         }
     }
 
@@ -328,6 +367,7 @@ impl NitPixApp {
             FileKind::OpenSession | FileKind::SaveSession => "nitpix-session.json".to_owned(),
             FileKind::Screenshot => format!("nitpix-frame{frame}.png"),
             FileKind::Metrics => "nitpix-metrics.csv".to_owned(),
+            FileKind::Frames => format!("nitpix-frames-{frame}"),
         };
         self.file_dialog = Some(FileDialog { kind, path: dir.join(name).display().to_string() });
     }
@@ -342,10 +382,21 @@ impl NitPixApp {
             FileKind::SaveSession => SessionFile::capture(&self.session, &self.metrics)
                 .save(&path)
                 .map(|()| format!("Saved {}", path.display())),
-            FileKind::Metrics => export::save_metrics(&self.metrics, &self.session, &path)
+            FileKind::Metrics => export::save_metrics(&self.metrics, &export::ExportSources::of(&self.session), &path)
                 .map(|()| format!("Exported the metrics to {}", path.display())),
             FileKind::Screenshot => {
                 self.screenshot(path, ctx);
+                return;
+            }
+            FileKind::Frames => {
+                let Some(gpu) = self.gpu.clone() else { return };
+                let (items, skipped) = self.frame_items();
+                let tx = self.exported.0.clone();
+                let ctx = ctx.clone();
+                frame_export::start(gpu, path, items, move |result| {
+                    let _ = tx.send(result.map(|files| (files, skipped)));
+                    ctx.request_repaint();
+                });
                 return;
             }
         };
@@ -359,6 +410,37 @@ impl NitPixApp {
         }
         let ok = result.is_ok();
         self.status = Some((result.unwrap_or_else(|e| e), ok, Instant::now()));
+    }
+
+    /// What frame export writes for each source (R-56), and the sources it can't export.
+    fn frame_items(&self) -> (Vec<frame_export::Item>, Vec<String>) {
+        let s = &self.session;
+        let (mut items, mut skipped) = (Vec::new(), Vec::new());
+        for (i, slot) in s.slots.iter().enumerate() {
+            let Some(shown) = &slot.shown else {
+                skipped.push(slot.name());
+                continue;
+            };
+            let number = shown.frame.meta.number;
+            let mut stem = slot.path.file_stem().map_or("source".into(), |s| s.to_string_lossy().into_owned());
+            // A sequence pattern's `%04d` doesn't belong in a file name.
+            if let Some(start) = stem.find('%')
+                && let Some(end) = stem[start..].find('d')
+            {
+                stem.replace_range(start..=start + end, "");
+            }
+            // The region is in reference pixels: it applies to sources of the reference's size.
+            let region = self.metrics.roi.filter(|_| slot.size() == s.reference_size());
+            items.push(frame_export::Item {
+                name: format!("{}_{stem}_frame{number}", i + 1),
+                frame: slot.inspectable().map(|f| f.frame.clone()),
+                display: shown.display.clone(),
+                settings: s.display_settings(i),
+                region,
+                rate: slot.info.as_ref().and_then(|info| info.video.avg_frame_rate),
+            });
+        }
+        (items, skipped)
     }
 
     /// Asks egui for a screenshot; the views' part is saved as PNG when it arrives (R-22).
@@ -503,6 +585,7 @@ impl NitPixApp {
                     ("Save session", FileKind::SaveSession, "Ctrl+S"),
                     ("Screenshot", FileKind::Screenshot, "F12"),
                     ("Export metrics", FileKind::Metrics, "Ctrl+E"),
+                    ("Export frames", FileKind::Frames, "Ctrl+F"),
                 ] {
                     if ui.button(label).on_hover_text(hint).clicked() {
                         self.ask(kind);
@@ -627,7 +710,7 @@ impl NitPixApp {
             if s.diff.swapped {
                 ui.label(format!("− {reference}"));
             }
-            ui.toggle_value(&mut s.diff.swapped, "⇄").on_hover_text("Swap the order (X)");
+            ui.toggle_value(&mut s.diff.swapped, "Swap").on_hover_text("Swap the order (X)");
         });
         ui.horizontal_wrapped(|ui| {
             for mode in DiffMode::ALL {
@@ -651,6 +734,7 @@ impl NitPixApp {
         }
         let mut close = None;
         let mut reseek = false;
+        let mut new_rate = None;
         for i in 0..s.slots.len() {
             ui.horizontal(|ui| {
                 if ui
@@ -701,6 +785,16 @@ impl NitPixApp {
                     if ui.small_button("Reset").clicked() {
                         slot.align = Default::default();
                     }
+                    // Image sequences play at a rate the user sets (R-54).
+                    if slot.info.as_ref().is_some_and(|info| info.container == "sequence") {
+                        let rate = slot.options.sequence_rate.map_or(24.0, |r| r.as_f64());
+                        let mut fps = rate;
+                        ui.label("Rate");
+                        let edit = ui.add(egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.1).suffix(" fps"));
+                        if edit.on_hover_text("Frames per second of the image sequence").changed() && fps != rate {
+                            new_rate = Some((i, fps));
+                        }
+                    }
                 });
                 let mut color = slot.color_override();
                 if color_override_ui(ui, i, &mut color) {
@@ -716,6 +810,11 @@ impl NitPixApp {
         }
         if reseek {
             s.seek(s.time);
+        }
+        if let (Some((i, fps)), Some(gpu)) = (new_rate, self.gpu.clone()) {
+            // Thousandths of a frame per second, so 23.976 stays exact enough.
+            let rate = nitpix_core::Rational::new((fps * 1000.0).round() as i64, 1000);
+            self.session.reopen(i, |old| OpenOptions { sequence_rate: rate, ..old.clone() }, &gpu, ui.ctx());
         }
     }
 
@@ -834,12 +933,23 @@ impl eframe::App for NitPixApp {
         while let Ok(result) = self.screenshots.1.try_recv() {
             self.report(result.map(|p| format!("Saved {}", p.display())));
         }
+        while let Ok(result) = self.exported.1.try_recv() {
+            self.report(result.map(|(files, skipped)| {
+                let dir = files.first().and_then(|f| f.parent()).map_or(String::new(), |d| d.display().to_string());
+                let mut text = format!("Exported {} files to {dir}", files.len());
+                if !skipped.is_empty() {
+                    text += &format!(" (no frame yet: {})", skipped.join(", "));
+                }
+                text
+            }));
+        }
         self.keyboard(&ctx);
         self.scripted();
         if let Some(wait) = self.session.update() {
             ctx.request_repaint_after(Duration::from_secs_f64(wait));
         }
 
+        self.reload_changed(&ctx);
         self.metrics.update(&self.session, &ctx);
 
         self.top_bar(ui);
@@ -920,6 +1030,13 @@ impl eframe::App for NitPixApp {
                 ctx.request_repaint();
             }
             Some(n) if self.frames == n => {
+                // Scripted runs export the frames before closing, so this waits for the GPU.
+                if let (Some(dir), Some(gpu)) = (self.settings.export_frames.take(), self.gpu.clone()) {
+                    let result = frame_export::export(&gpu, &dir, &self.frame_items().0)
+                        .map(|files| format!("Exported {} files to {}", files.len(), dir.display()))
+                        .map_err(|e| format!("{e:#}"));
+                    self.report(result);
+                }
                 for (kind, path) in [
                     (FileKind::SaveSession, self.settings.save_session.take()),
                     (FileKind::Metrics, self.settings.export_metrics.take()),

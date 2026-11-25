@@ -4,8 +4,8 @@
 
 **Compare up to four images or videos, pixel by pixel.**
 
-Synced views, a pixel inspector that shows the coded values, HDR-aware display,<br>
-and PSNR · SSIM · MS-SSIM · FLIP · VMAF for every frame, on the GPU.
+Synced views, a pixel inspector that shows the coded values, HDR-aware display, scopes and error maps,<br>
+and PSNR · SSIM · MS-SSIM · FLIP · ΔE · VMAF · XPSNR for every frame, in the app or from the command line.
 
 [![CI](https://github.com/antonkesy/NitPix/actions/workflows/ci.yml/badge.svg)](https://github.com/antonkesy/NitPix/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/antonkesy/NitPix?include_prereleases&sort=semver)](https://github.com/antonkesy/NitPix/releases)
@@ -21,11 +21,14 @@ and PSNR · SSIM · MS-SSIM · FLIP · VMAF for every frame, on the GPU.
 
 ## Highlights
 
-- **Compare four sources at once.** Single view (flip with <kbd>1</kbd>–<kbd>4</kbd>), side by side, 2×2 grid, a draggable vertical, horizontal or diagonal split, or a difference heat map. Zoom from 1/16× to 64× (pixel grid from 8×), pan and play in sync, loop an A–B range. Sources with different frame rates line up by timestamp; different resolutions are mapped onto the reference without resampling.
+- **Compare four sources at once.** Single view (flip with <kbd>1</kbd>–<kbd>4</kbd>), side by side, stacked, 2×2 grid, a draggable vertical, horizontal or diagonal split, or a difference view. Zoom from 1/16× to 64× (pixel grid from 8×) with a loupe for a closer look, pan and play in sync at 1/8× to 8×, loop an A–B range. Sources with different frame rates line up by timestamp; different resolutions are mapped onto the reference without resampling.
+- **See where it differs.** Difference as color, heat map, signed, squared or relative error, or as a per-pixel SSIM or FLIP map. Histogram, waveform, RGB/YCbCr parade, vectorscope and an error histogram of any frame or region, with mean, min, max and standard deviation.
 - **See the real samples.** The inspector shows each plane's code value at native bit depth (and which chroma sample a pixel uses), normalized values, linear RGB, luminance in cd/m², display RGB, the difference to the reference and a 5×5 or 9×9 neighbourhood. Pin a pixel and step through frames.
 - **Color done explicitly.** YUV 4:2:0 / 4:2:2 / 4:4:4 at 8–12 bit, NV12/P010, RGB(A) up to 16 bit, float EXR. BT.709 and BT.2020, PQ and HLG with tone mapping and an exposure slider, R/G/B/A/Y/U/V/luma channel views, per-source overrides for primaries, transfer, matrix and range. Nothing is converted without saying so.
-- **Metrics you can trust.** Per-frame PSNR, SSIM, MS-SSIM, FLIP (LDR and HDR) on the GPU, plus VMAF through libvmaf, each checked against its reference tool (see [Accuracy](#accuracy)). Average, min and max, a graph that seeks on click, a region of interest, and CSV or JSON export.
+- **Metrics you can trust.** Per-frame PSNR, SSIM, MS-SSIM, FLIP (LDR and HDR) and ΔE (CIEDE2000, or ITP for HDR) on the GPU, plus VMAF (default, NEG or 4K model), CAMBI banding and XPSNR through FFmpeg, each checked against its reference tool (see [Accuracy](#accuracy)). Average, min, max and the worst frames, a graph that seeks on click, a region of interest, and CSV or JSON export, also without a window (`nitpix metrics`).
+- **Look into the bitstream.** Frame sizes and bitrate per source with keyframes marked, the picture type of every frame, and QP and motion-vector overlays where the decoder exports them (H.264, VP9, MPEG-2).
 - **Fast decoding.** Hardware decoding (VAAPI, NVDEC, D3D11VA, D3D12VA) with software fallback; on Linux, VAAPI frames go to the GPU without a copy.
+- **Files as they come.** Videos, raw YUV, PNG/TIFF/EXR stills and image sequences (a folder or `shot_%04d.png`); a file that changes on disk is reloaded. Export each source's frame as shown (PNG), as coded (Y4M or 16-bit PNG) and as linear light (EXR).
 - **Sessions and shortcuts.** Save and reopen everything (sources, offsets, overrides, layout, view, metrics) as JSON; every view mode and playback action has a key (<kbd>F1</kbd> lists them).
 
 ## Screenshots
@@ -38,6 +41,14 @@ and PSNR · SSIM · MS-SSIM · FLIP · VMAF for every frame, on the GPU.
   <tr>
     <td><b>Difference heat map.</b> |reference − x264| per pixel, amplified 4×, with the per-frame metrics.</td>
     <td><b>Split view.</b> Reference against SVT-AV1 at 4× zoom, divided diagonally.</td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/flip_map.webp" alt="FLIP error map of the x264 encode in the magma colormap, with the metrics panel showing ΔE and the worst frames"></td>
+    <td><img src="docs/images/scopes.webp" alt="The reference with the YCbCr parade and per-channel statistics in the Scopes tab"></td>
+  </tr>
+  <tr>
+    <td><b>FLIP map.</b> Where NVIDIA's FLIP sees the x264 encode differ, per pixel, as its reference tool colors it.</td>
+    <td><b>Scopes.</b> Y/Cb/Cr parade of the frame with mean, min, max and standard deviation per channel.</td>
   </tr>
   <tr>
     <td colspan="2"><img src="docs/images/inspector.webp" alt="Side by side at 16× with the pixel grid and a pinned pixel; the inspector shows code values, linear light and the neighbourhood"></td>
@@ -59,7 +70,9 @@ Every metric is tested against the tool it is defined by, frame by frame, on the
 | SSIM | FFmpeg `ssim` | 6 × 10⁻⁷ |
 | MS-SSIM | libvmaf `float_ms_ssim` | 5 × 10⁻⁷ |
 | FLIP | NVIDIA's reference implementation | identical means (LDR 0.159693, HDR 0.283547) |
-| VMAF | libvmaf through FFmpeg | identical |
+| ΔE (CIEDE2000) | Sharma, Wu & Dalal's 34 test pairs | < 5 × 10⁻⁵ |
+| VMAF (default, NEG, 4K), CAMBI | libvmaf through FFmpeg | identical |
+| XPSNR | FFmpeg `xpsnr` | identical |
 
 Identical frames give PSNR ∞ (exported as `inf`); averages are computed from the mean MSE, as FFmpeg does.
 
@@ -81,6 +94,9 @@ nitpix reference.mkv encoded.mkv                    # compare two files side by 
 nitpix --layout grid a.mp4 b.mp4 c.mp4 d.mp4        # four in a grid
 nitpix --layout diff --zoom 4 ref.png test.png      # difference heat map at 4×
 nitpix --session comparison.json                    # reopen a saved session
+nitpix renders/ reference_%04d.exr                  # two image sequences (24 fps, adjustable)
+nitpix metrics ref.mkv a.mkv b.mkv --out m.json     # metrics without a window
+nitpix metrics ref.mkv a.mkv --metrics psnr,ssim,vmaf,cambi,xpsnr --vmaf-model neg --out m.csv
 ```
 
 Drop files onto the views to open them; raw `.yuv` files ask for size, pixel format and frame rate.
@@ -89,12 +105,14 @@ Drop files onto the views to open them; raw `.yuv` files ask for size, pixel for
 |---|---|
 | <kbd>Space</kbd> <kbd>←</kbd> <kbd>→</kbd> <kbd>Home</kbd> <kbd>End</kbd> | play / pause, step, jump |
 | <kbd>1</kbd>–<kbd>4</kbd>, <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>4</kbd> | show source n, make it the reference |
-| <kbd>S</kbd> <kbd>B</kbd> <kbd>G</kbd> <kbd>P</kbd> <kbd>D</kbd> | single, side by side, grid, split, difference |
+| <kbd>S</kbd> <kbd>B</kbd> <kbd>Shift</kbd>+<kbd>B</kbd> <kbd>G</kbd> <kbd>P</kbd> <kbd>D</kbd> | single, side by side, stacked, grid, split, difference |
+| <kbd>X</kbd> <kbd>M</kbd> (or hold <kbd>Alt</kbd>) | swap split sides or difference order, loupe |
+| <kbd>,</kbd> <kbd>.</kbd> <kbd>/</kbd> | slower, faster, normal speed |
 | <kbd>F</kbd> <kbd>N</kbd> <kbd>+</kbd> <kbd>−</kbd> | fit, 1:1, zoom |
 | <kbd>[</kbd> <kbd>]</kbd> <kbd>L</kbd> | loop A, loop B, loop on/off |
 | <kbd>C</kbd> <kbd>E</kbd> <kbd>T</kbd> | next channel, reset exposure, tone mapping |
 | <kbd>Ctrl</kbd>+drag | draw the metrics region |
-| <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>O</kbd> / <kbd>E</kbd>, <kbd>F12</kbd> | save / open session, export metrics, screenshot |
+| <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>O</kbd> / <kbd>E</kbd> / <kbd>F</kbd>, <kbd>F12</kbd> | save / open session, export metrics, export frames, screenshot |
 | <kbd>F1</kbd> | all shortcuts |
 
 ## Build from source
@@ -121,7 +139,7 @@ The [justfile](justfile) runs cargo through `scripts/with-libclang`, which finds
 
 ## Project status
 
-Early development, built milestone by milestone from the [spec](docs/spec.md): decoding and playback, multi-source comparison, still images, color and HDR, zero-copy on Linux, metrics and the difference view, and export, sessions and shortcuts are done. Still open: zero-copy on Windows and on NVIDIA under Linux, which wait for test hardware. Each [milestone note](docs/milestones/) says what was verified on which hardware; [decisions.md](docs/decisions.md) records the choices made along the way.
+Early development, built milestone by milestone from the [spec](docs/spec.md): decoding and playback, multi-source comparison, still images, color and HDR, zero-copy on Linux, metrics and the difference view, export, sessions and shortcuts, scopes and error maps, viewing aids and codec overlays, more metrics, and the command line, sequences, reload and frame export are done. Still open: zero-copy on Windows and on NVIDIA under Linux, which wait for test hardware. Each [milestone note](docs/milestones/) says what was verified on which hardware; [decisions.md](docs/decisions.md) records the choices made along the way.
 
 NitPix only analyses: it never generates or alters images. Variants to compare are made with other tools and opened as files.
 

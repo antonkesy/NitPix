@@ -59,17 +59,29 @@ pub fn read_r32f(ctx: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<f32>, 
 }
 
 fn read_bytes(ctx: &GpuContext, texture: &wgpu::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, Error> {
+    read_texture(&ctx.device, &ctx.queue, texture, bytes_per_pixel)
+}
+
+/// Reads a texture back as tightly packed rows of `bytes_per_pixel` (`Rgba8Unorm`: 4,
+/// `Rgba16Float`: 8, `R32Float`: 4), with a device and queue instead of a [`GpuContext`]. Waits
+/// for the GPU.
+pub fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    bytes_per_pixel: u32,
+) -> Result<Vec<u8>, Error> {
     let size = texture.size();
     let (width, height) = (size.width, size.height);
     let row_bytes = width * bytes_per_pixel;
     let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback buffer"),
         size: u64::from(padded_row_bytes) * u64::from(height),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -87,14 +99,14 @@ fn read_bytes(ctx: &GpuContext, texture: &wgpu::Texture, bytes_per_pixel: u32) -
         },
         size,
     );
-    let submission = ctx.queue.submit([encoder.finish()]);
+    let submission = queue.submit([encoder.finish()]);
 
     let (tx, rx) = mpsc::channel();
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
         // The receiver only goes away if this function already returned with an error.
         let _ = tx.send(result);
     });
-    ctx.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
+    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
     rx.recv()
         .map_err(|_| Error::Readback("map callback never ran".into()))?
         .map_err(|e| Error::Readback(e.to_string()))?;

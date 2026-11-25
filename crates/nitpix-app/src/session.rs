@@ -210,13 +210,25 @@ impl Session {
     /// Opens every file again with new options (decoding settings, R-13, R-49), keeping each
     /// source's offset, alignment and color override, the layout and the timeline position.
     pub fn reopen_all(&mut self, options: impl Fn(&OpenOptions) -> OpenOptions, gpu: &Gpu, ctx: &egui::Context) {
-        for slot in &mut self.slots {
-            let mut fresh = Slot::open(slot.path.clone(), options(&slot.options), gpu, ctx);
-            fresh.pending_offset = slot.timing.as_ref().map(SourceTiming::offset_frames).or(slot.pending_offset);
-            fresh.align = slot.align;
-            fresh.set_color_override(slot.color_override());
-            *slot = fresh;
+        for index in 0..self.slots.len() {
+            self.reopen(index, &options, gpu, ctx);
         }
+    }
+
+    /// Opens one slot's file again (see [`Session::reopen_all`]); also for a changed file (R-55).
+    pub fn reopen(
+        &mut self,
+        index: usize,
+        options: impl Fn(&OpenOptions) -> OpenOptions,
+        gpu: &Gpu,
+        ctx: &egui::Context,
+    ) {
+        let Some(slot) = self.slots.get_mut(index) else { return };
+        let mut fresh = Slot::open(slot.path.clone(), options(&slot.options), gpu, ctx);
+        fresh.pending_offset = slot.timing.as_ref().map(SourceTiming::offset_frames).or(slot.pending_offset);
+        fresh.align = slot.align;
+        fresh.set_color_override(slot.color_override());
+        *slot = fresh;
         self.pause();
         self.pending_time = Some(self.time);
     }

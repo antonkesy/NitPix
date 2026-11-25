@@ -41,6 +41,7 @@ pub enum Action {
     SaveSession,
     Screenshot,
     ExportMetrics,
+    ExportFrames,
 }
 
 pub struct Shortcut {
@@ -129,6 +130,7 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
             with(Modifiers::COMMAND, Key::S, "Ctrl+S", Action::SaveSession, "save the session"),
             key(Key::F12, "F12", Action::Screenshot, "save a screenshot of the views"),
             with(Modifiers::COMMAND, Key::E, "Ctrl+E", Action::ExportMetrics, "export the metrics"),
+            with(Modifiers::COMMAND, Key::F, "Ctrl+F", Action::ExportFrames, "export the shown frames"),
             key(Key::F1, "F1", Action::Help, "this help"),
             key(Key::H, "H", Action::Help, ""),
         ],

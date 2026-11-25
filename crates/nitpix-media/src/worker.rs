@@ -11,45 +11,54 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use nitpix_core::GpuHandle;
 
-use crate::{DecodedFrame, Error, FrameIndex, MediaInfo, OpenOptions, Source, Still, is_still_image};
+use crate::{
+    DecodedFrame, Error, FrameIndex, MediaInfo, OpenOptions, Sequence, Source, Still, is_sequence, is_still_image,
+};
 
-/// A video (FFmpeg) or a still image read with the `image` crate (R-01).
-enum AnySource {
+/// A video (FFmpeg), a still image read with the `image` crate (R-01) or a sequence of them
+/// (R-54).
+pub enum AnySource {
     Video(Source),
     Still(Still),
+    Sequence(Sequence),
 }
 
 impl AnySource {
-    fn open(path: &std::path::Path, options: OpenOptions) -> Result<Self, Error> {
-        if options.raw.is_none() && is_still_image(path) {
+    pub fn open(path: &std::path::Path, options: OpenOptions) -> Result<Self, Error> {
+        if options.raw.is_none() && is_sequence(path) {
+            Sequence::open(path, options.sequence_rate).map(Self::Sequence)
+        } else if options.raw.is_none() && is_still_image(path) {
             Still::open(path).map(Self::Still)
         } else {
             Source::open(path, options).map(Self::Video)
         }
     }
 
-    fn info(&self) -> &MediaInfo {
+    pub fn info(&self) -> &MediaInfo {
         match self {
             Self::Video(s) => s.info(),
             Self::Still(s) => s.info(),
+            Self::Sequence(s) => s.info(),
         }
     }
 
-    fn index(&self) -> &FrameIndex {
+    pub fn index(&self) -> &FrameIndex {
         match self {
             Self::Video(s) => s.index(),
             Self::Still(s) => s.index(),
+            Self::Sequence(s) => s.index(),
         }
     }
 
-    fn frame_count(&self) -> usize {
+    pub fn frame_count(&self) -> usize {
         self.index().len()
     }
 
-    fn frame(&mut self, number: usize) -> Result<DecodedFrame, Error> {
+    pub fn frame(&mut self, number: usize) -> Result<DecodedFrame, Error> {
         match self {
             Self::Video(s) => s.frame(number),
             Self::Still(s) => s.frame(number),
+            Self::Sequence(s) => s.frame(number),
         }
     }
 
@@ -63,6 +72,7 @@ impl AnySource {
         match self {
             Self::Video(s) => s.frame_cpu(number),
             Self::Still(s) => s.frame(number),
+            Self::Sequence(s) => s.frame(number),
         }
     }
 }
