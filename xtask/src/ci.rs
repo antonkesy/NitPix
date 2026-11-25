@@ -64,7 +64,8 @@ pub fn run(args: &[String]) -> Result<()> {
     step("fmt", &["fmt", "--all", "--check"])?;
     step("clippy", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
     step("build", &["build", "--workspace"])?;
-    if let Err(e) = step("test", &["test", "--workspace"]) {
+    // All test binaries run, so one CI run reports every failure.
+    if let Err(e) = step("test", &["test", "--workspace", "--no-fail-fast"]) {
         if !any_adapter {
             eprintln!(
                 "note: GPU tests need a software adapter (lavapipe: `vulkan-swrast` on Arch, \
