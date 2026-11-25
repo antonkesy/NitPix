@@ -1505,10 +1505,13 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui_plot",
+ "image",
  "nitpix-core",
  "nitpix-gpu",
  "nitpix-media",
  "nitpix-metrics",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "wgpu",
@@ -1518,6 +1521,7 @@ dependencies = [
 name = "nitpix-core"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "thiserror 2.0.21",
 ]
 

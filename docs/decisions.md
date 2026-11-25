@@ -478,3 +478,29 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
   - PPD is FLIP's default, 67.
   - Through this path (f16 working texture) NVIDIA's sample images give LDR 0.159671 and HDR 0.283547, within N-05.
 - **PSNR-RGB (R-18), superseding part of D-04:** for RGB sources, NitPix reports per-component PSNR (R, G, B and their average), as FFmpeg does. For YUV sources it reports PSNR on the coded Y, U and V, and no RGB PSNR. A YUV→RGB step would mix the codec's error with the rounding of a conversion the sources never went through; FLIP covers the visible RGB difference.
+
+## M5
+
+### D-79 · Session files · Default
+- **Decision:**
+  - A session is pretty-printed JSON with a format version (`nitpix_session: 1`); newer versions are refused with a message.
+  - **What it stores:** every source, with its absolute path, raw-video parameters, frame offset, alignment and color override. Also the reference, the active source, the layout, split and difference settings, zoom and center, the timeline position, loop A/B, display settings, the pinned pixel and the metric settings, including the region.
+  - Enum values are stored by their Rust variant names. Color descriptions and pixel formats get serde derives behind a `serde` feature of `nitpix-core`.
+  - A relative source path is taken relative to the session file, so hand-written sessions can sit next to their media.
+  - **Restoring:** sources open asynchronously, so offsets are applied when each source has opened, and the timeline position once all have. Metrics recompute from the same settings, so their values are identical.
+
+### D-80 · Export and file dialogs · Default
+- **Decision:**
+  - **Screenshot (R-22):** the views exactly as shown, with labels, outlines and the region, cut from a window screenshot and saved as PNG.
+  - **Metrics CSV:** one row per reference frame and compared source, with per-component PSNR, MSE and SSIM, the averages, MS-SSIM, FLIP and VMAF.
+  - **Metrics JSON:** the same per frame, plus each source's averages (PSNR from the mean MSE, D-24).
+  - +∞ is written as `inf` / `"inf"` (D-25), and values not computed are left empty / `null`.
+  - **File dialogs:** a path field with a suggested name. A native file dialog would need a new dependency (rule 7).
+  - **CLI for scripted checks:** `--session`, and with `--exit-after-frames` also `--save-session`, `--screenshot` and `--export-metrics`.
+
+### D-81 · Keyboard shortcuts · Default
+- **Decision:**
+  - One table (`shortcuts.rs`) drives both the key handling and the help overlay (F1 or H), so they can't disagree. A test checks that no key is bound twice and that every layout has a key.
+  - Letters switch layouts (S, B, G, P, D).
+  - 1–4 flips the single view; Shift+1–4 sets the reference.
+  - Ctrl+O, Ctrl+S, F12 and Ctrl+E open, save, take a screenshot and export the metrics.

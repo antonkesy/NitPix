@@ -9,11 +9,14 @@ use nitpix_core::{ColorRange, Matrix, Primaries, Transfer};
 use nitpix_gpu::view::{Channel, DiffMode, ViewRenderer};
 use nitpix_media::{HwDecode, OpenOptions, RawVideoOptions};
 
+use crate::export;
 use crate::info_panel;
 use crate::inspector::{self, InspectorState};
 use crate::metrics::{self, Metrics};
 use crate::raw_dialog::{self, DialogResult, RawDialog};
-use crate::session::{Layout, MAX_SLOTS, Session, SplitKind};
+use crate::session::{Layout, MAX_SLOTS, Session, SharedView, SplitKind};
+use crate::session_file::SessionFile;
+use crate::shortcuts::{self, Action};
 use crate::slot::{ColorOverride, Gpu};
 use crate::views::{self, Hover, ViewsState};
 
@@ -37,6 +40,42 @@ pub struct Settings {
     pub zoom: Option<f32>,
     /// Pin the inspector to this reference position (scripted inspector check).
     pub pin: Option<[f32; 2]>,
+    /// Open this session file at start (R-23).
+    pub session: Option<PathBuf>,
+    /// With `exit_after_frames`: save the session, a screenshot of the views and the metrics
+    /// just before closing (scripted checks of R-22 and R-23).
+    pub save_session: Option<PathBuf>,
+    pub screenshot: Option<PathBuf>,
+    pub export_metrics: Option<PathBuf>,
+}
+
+/// Where a screenshot was saved, or why not.
+type ScreenshotResult = Result<PathBuf, String>;
+
+/// What a file dialog is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    OpenSession,
+    SaveSession,
+    Screenshot,
+    Metrics,
+}
+
+impl FileKind {
+    fn title(self) -> &'static str {
+        match self {
+            FileKind::OpenSession => "Open session",
+            FileKind::SaveSession => "Save session",
+            FileKind::Screenshot => "Save screenshot (PNG)",
+            FileKind::Metrics => "Export metrics (.csv or .json)",
+        }
+    }
+}
+
+/// A path entry for opening or saving (no native file dialog dependency).
+struct FileDialog {
+    kind: FileKind,
+    path: String,
 }
 
 pub struct NitPixApp {
@@ -59,6 +98,15 @@ pub struct NitPixApp {
     started: Instant,
     metrics: Metrics,
     graph_kind: metrics::Kind,
+    help: bool,
+    file_dialog: Option<FileDialog>,
+    /// The last file operation's outcome, shown in the top bar for a while.
+    status: Option<(String, bool, Instant)>,
+    /// Where the views are on screen (points), for screenshots.
+    views_rect: egui::Rect,
+    /// The zoom the views last used, so zooming by key also works from "fit".
+    view_zoom: Option<f32>,
+    screenshots: (crossbeam_channel::Sender<ScreenshotResult>, crossbeam_channel::Receiver<ScreenshotResult>),
 }
 
 impl NitPixApp {
@@ -93,6 +141,12 @@ impl NitPixApp {
         Self {
             metrics: Metrics::new(kernels),
             graph_kind: metrics::Kind::PsnrY,
+            help: false,
+            file_dialog: None,
+            status: None,
+            views_rect: egui::Rect::NOTHING,
+            view_zoom: None,
+            screenshots: crossbeam_channel::unbounded(),
             gpu,
             adapter,
             ffmpeg,
@@ -148,31 +202,179 @@ impl NitPixApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        for action in ctx.input(shortcuts::pressed) {
+            self.act(action);
+        }
+    }
+
+    /// Carries out a shortcut's action (R-24).
+    fn act(&mut self, action: Action) {
         let s = &mut self.session;
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
-                s.toggle_play();
+        match action {
+            Action::PlayPause => s.toggle_play(),
+            Action::NextFrame => s.step(1),
+            Action::PreviousFrame => s.step(-1),
+            Action::Start => s.seek(s.range().0),
+            Action::End => s.seek(s.range().1),
+            Action::Flip(n) if n < s.slots.len() => s.active = n,
+            Action::Reference(n) if n < s.slots.len() => s.reference = n,
+            Action::Flip(_) | Action::Reference(_) => {}
+            Action::Layout(layout) => {
+                s.layout = layout;
+                self.settings.layout = None;
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                s.step(1);
+            Action::NextSplitKind => {
+                let i = SplitKind::ALL.iter().position(|k| *k == s.split.kind).unwrap_or(0);
+                s.split.kind = SplitKind::ALL[(i + 1) % SplitKind::ALL.len()];
             }
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                s.step(-1);
+            Action::Fit => s.view = SharedView::default(),
+            Action::Native => s.view.zoom = Some(1.0),
+            Action::ZoomIn | Action::ZoomOut => {
+                let factor = if action == Action::ZoomIn { 2.0 } else { 0.5 };
+                let zoom = s.view.zoom.or(self.view_zoom).unwrap_or(1.0) * factor;
+                s.view.zoom = Some(zoom.clamp(views::MIN_ZOOM, views::MAX_ZOOM));
             }
-            if i.key_pressed(egui::Key::Home) {
-                s.seek(s.range().0);
-            }
-            if i.key_pressed(egui::Key::End) {
-                s.seek(s.range().1);
-            }
-            // Flip between sources instantly (R-07).
-            let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4];
-            for (n, key) in keys.into_iter().enumerate() {
-                if i.key_pressed(key) && n < s.slots.len() {
-                    s.active = n;
+            Action::LoopA => s.loop_a = Some(s.time),
+            Action::LoopB => s.loop_b = Some(s.time),
+            Action::ToggleLoop => {
+                s.looping = !s.looping;
+                if s.playing {
+                    s.play();
                 }
             }
+            Action::ClearLoop => (s.loop_a, s.loop_b) = (None, None),
+            Action::NextChannel => {
+                let i = Channel::ALL.iter().position(|c| *c == s.display.channel).unwrap_or(0);
+                s.display.channel = Channel::ALL[(i + 1) % Channel::ALL.len()];
+            }
+            Action::ResetExposure => s.display.exposure_ev = 0.0,
+            Action::ToggleToneMap => s.display.tone_map = !s.display.tone_map,
+            Action::Unpin => s.pin = None,
+            Action::Help => self.help = !self.help,
+            Action::OpenSession => self.ask(FileKind::OpenSession),
+            Action::SaveSession => self.ask(FileKind::SaveSession),
+            Action::Screenshot => self.ask(FileKind::Screenshot),
+            Action::ExportMetrics => self.ask(FileKind::Metrics),
+        }
+    }
+
+    /// Opens the path dialog for `kind` with a suggested file name.
+    fn ask(&mut self, kind: FileKind) {
+        let dir = std::env::current_dir().unwrap_or_default();
+        let frame = self.session.reference_frame().unwrap_or(0);
+        let name = match kind {
+            FileKind::OpenSession | FileKind::SaveSession => "nitpix-session.json".to_owned(),
+            FileKind::Screenshot => format!("nitpix-frame{frame}.png"),
+            FileKind::Metrics => "nitpix-metrics.csv".to_owned(),
+        };
+        self.file_dialog = Some(FileDialog { kind, path: dir.join(name).display().to_string() });
+    }
+
+    /// Runs a file operation and shows its outcome.
+    fn file(&mut self, kind: FileKind, path: PathBuf, ctx: &egui::Context) {
+        let result = match kind {
+            FileKind::OpenSession => SessionFile::load(&path).map(|file| {
+                self.restore(file, ctx);
+                format!("Opened {}", path.display())
+            }),
+            FileKind::SaveSession => SessionFile::capture(&self.session, &self.metrics)
+                .save(&path)
+                .map(|()| format!("Saved {}", path.display())),
+            FileKind::Metrics => export::save_metrics(&self.metrics, &self.session, &path)
+                .map(|()| format!("Exported the metrics to {}", path.display())),
+            FileKind::Screenshot => {
+                self.screenshot(path, ctx);
+                return;
+            }
+        };
+        self.report(result.map_err(|e| format!("{e:#}")));
+    }
+
+    fn report(&mut self, result: Result<String, String>) {
+        match &result {
+            Ok(m) => tracing::info!("{m}"),
+            Err(e) => tracing::warn!("{e}"),
+        }
+        let ok = result.is_ok();
+        self.status = Some((result.unwrap_or_else(|e| e), ok, Instant::now()));
+    }
+
+    /// Asks egui for a screenshot; the views' part is saved as PNG when it arrives (R-22).
+    fn screenshot(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let rect = self.views_rect * ctx.pixels_per_point();
+        let (tx, repaint) = (self.screenshots.0.clone(), ctx.clone());
+        let callback = egui::ScreenshotCallback::new(move |image| {
+            let result = export::save_png(&image, rect, &path).map(|()| path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+            repaint.request_repaint();
         });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+    }
+
+    /// Replaces the session with a saved one (R-23). Offsets and the timeline position are
+    /// applied once the sources have opened.
+    fn restore(&mut self, file: SessionFile, ctx: &egui::Context) {
+        self.session = Session::default();
+        self.settings.layout = None;
+        for (i, source) in file.sources.iter().enumerate() {
+            self.open_with(i, source.path.clone(), source.raw_options(), ctx);
+            if let Some(slot) = self.session.slots.get_mut(i) {
+                slot.align = source.align();
+                slot.set_color_override(source.color_override());
+                slot.pending_offset = Some(source.offset_frames);
+            }
+        }
+        let s = &mut self.session;
+        s.reference = file.reference;
+        s.active = file.active;
+        // Checked on load, so these names are valid.
+        s.layout = file.layout().unwrap_or(s.layout);
+        s.split.kind = file.split_kind().unwrap_or(s.split.kind);
+        (s.split.position, s.split.a, s.split.b) = (file.split.position, file.split.a, file.split.b);
+        s.diff.other = file.difference.other;
+        s.diff.mode = file.diff_mode().unwrap_or(s.diff.mode);
+        s.diff.amplify = file.difference.amplify;
+        s.view = SharedView { zoom: file.view.zoom, center: file.view.center };
+        (s.loop_a, s.loop_b, s.looping) = (file.loop_a, file.loop_b, file.looping);
+        s.display.channel = file.channel().unwrap_or(s.display.channel);
+        s.display.exposure_ev = file.display.exposure_ev;
+        s.display.tone_map = file.display.tone_map;
+        s.pin = file.pin;
+        s.pending_time = Some(file.time);
+        let m = &mut self.metrics;
+        (m.enabled, m.vmaf, m.ms_ssim, m.flip) =
+            (file.metrics.enabled, file.metrics.vmaf, file.metrics.ms_ssim, file.metrics.flip);
+        m.roi = file.roi();
+    }
+
+    fn file_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.file_dialog.as_mut() else { return };
+        let mut done = None;
+        let mut open = true;
+        egui::Window::new(dialog.kind.title()).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let edit = ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(420.0));
+            edit.request_focus();
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                let verb = if dialog.kind == FileKind::OpenSession { "Open" } else { "Save" };
+                if ui.button(verb).clicked() || enter {
+                    done = Some(Some(PathBuf::from(dialog.path.trim())));
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(None);
+                }
+            });
+        });
+        if !open {
+            done = Some(None);
+        }
+        if let Some(choice) = done {
+            let kind = dialog.kind;
+            self.file_dialog = None;
+            if let Some(path) = choice.filter(|p| !p.as_os_str().is_empty()) {
+                self.file(kind, path, ctx);
+            }
+        }
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -223,6 +425,26 @@ impl NitPixApp {
                                 }
                             });
                     }
+                }
+                ui.separator();
+                for (label, kind, hint) in [
+                    ("Open session", FileKind::OpenSession, "Ctrl+O"),
+                    ("Save session", FileKind::SaveSession, "Ctrl+S"),
+                    ("Screenshot", FileKind::Screenshot, "F12"),
+                    ("Export metrics", FileKind::Metrics, "Ctrl+E"),
+                ] {
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        self.ask(kind);
+                    }
+                }
+                if ui.button("?").on_hover_text("Keyboard shortcuts (F1)").clicked() {
+                    self.help = !self.help;
+                }
+                if let Some((message, ok, at)) = &self.status
+                    && at.elapsed() < Duration::from_secs(8)
+                {
+                    let color = if *ok { ui.visuals().weak_text_color() } else { ui.visuals().warn_fg_color };
+                    ui.colored_label(color, message);
                 }
                 ui.separator();
                 if ui
@@ -489,6 +711,12 @@ impl eframe::App for NitPixApp {
             for (i, path) in std::mem::take(&mut self.settings.open).into_iter().take(MAX_SLOTS).enumerate() {
                 self.open(i, path, &ctx);
             }
+            if let Some(path) = self.settings.session.take() {
+                self.file(FileKind::OpenSession, path, &ctx);
+            }
+        }
+        while let Ok(result) = self.screenshots.1.try_recv() {
+            self.report(result.map(|p| format!("Saved {}", p.display())));
         }
         self.keyboard(&ctx);
         self.scripted();
@@ -507,12 +735,21 @@ impl eframe::App for NitPixApp {
             });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            self.views_rect = ui.available_rect_before_wrap();
             let output = views::show(ui, &mut self.session, &mut self.views, &mut self.metrics.roi);
+            self.view_zoom = output.zoom;
             self.hover = output.hover;
             if let Some((target, path)) = output.dropped {
                 self.open(target, path, &ctx);
             }
         });
+
+        self.file_dialog_ui(&ctx);
+        if self.help {
+            let mut open = true;
+            shortcuts::help(&ctx, &mut open);
+            self.help &= open;
+        }
 
         if let Some((dialog, target)) = self.raw_dialog.as_mut() {
             let target = *target;
@@ -531,7 +768,22 @@ impl eframe::App for NitPixApp {
             tracing::info!("first frame drawn");
         }
         match self.settings.exit_after_frames {
+            // The screenshot needs a frame or two to arrive before closing.
+            Some(n) if self.frames + 3 == n => {
+                if let Some(path) = self.settings.screenshot.take() {
+                    self.screenshot(path, &ctx);
+                }
+                ctx.request_repaint();
+            }
             Some(n) if self.frames == n => {
+                for (kind, path) in [
+                    (FileKind::SaveSession, self.settings.save_session.take()),
+                    (FileKind::Metrics, self.settings.export_metrics.take()),
+                ] {
+                    if let Some(path) = path {
+                        self.file(kind, path, &ctx);
+                    }
+                }
                 let seconds = self.started.elapsed().as_secs_f64();
                 for (i, slot) in self.session.slots.iter().enumerate() {
                     slot.log_stats(i, seconds);

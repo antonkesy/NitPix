@@ -10,7 +10,12 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[features]
+# Serialize color descriptions and pixel formats (session files, D-79).
+serde = ["dep:serde"]
 
 [lints]
 workspace = true

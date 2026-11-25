@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod export;
 mod info_panel;
 mod inspector;
 mod metrics;
 mod raw_dialog;
 mod session;
+mod session_file;
+mod shortcuts;
 mod slot;
 mod views;
 
@@ -20,7 +23,8 @@ use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
     "usage: nitpix [--software-decode] [--no-zero-copy] [--layout single|side|grid|split|diff] [--zoom <f>] [--pin x,y] [--play] [--cycle-layouts]
-              [--exit-after-frames <n>] [FILE...]   (up to four files)";
+              [--session <file>] [--exit-after-frames <n> [--save-session <file>] [--screenshot <file.png>]
+              [--export-metrics <file.csv|json>]] [FILE...]   (up to four files)";
 
 fn parse_args() -> Result<app::Settings> {
     let mut args = std::env::args_os().skip(1);
@@ -28,6 +32,10 @@ fn parse_args() -> Result<app::Settings> {
         exit_after_frames: None,
         software_decode: false,
         no_zero_copy: false,
+        session: None,
+        save_session: None,
+        screenshot: None,
+        export_metrics: None,
         open: Vec::new(),
         layout: None,
         play: false,
@@ -44,6 +52,16 @@ fn parse_args() -> Result<app::Settings> {
             }
             Some("--software-decode") => settings.software_decode = true,
             Some("--no-zero-copy") => settings.no_zero_copy = true,
+            Some("--session") => settings.session = Some(args.next().context("--session needs a file")?.into()),
+            Some("--save-session") => {
+                settings.save_session = Some(args.next().context("--save-session needs a file")?.into());
+            }
+            Some("--screenshot") => {
+                settings.screenshot = Some(args.next().context("--screenshot needs a file")?.into())
+            }
+            Some("--export-metrics") => {
+                settings.export_metrics = Some(args.next().context("--export-metrics needs a file")?.into());
+            }
             Some("--play") => settings.play = true,
             Some("--cycle-layouts") => settings.cycle_layouts = true,
             Some("--pin") => {

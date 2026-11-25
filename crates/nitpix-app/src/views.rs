@@ -224,6 +224,8 @@ pub struct ViewsOutput {
     pub hover: Option<Hover>,
     /// A file dropped on a cell: (slot index to open into, path).
     pub dropped: Option<(usize, std::path::PathBuf)>,
+    /// The zoom the views use (physical pixels per reference pixel), also when fitting.
+    pub zoom: Option<f32>,
 }
 
 pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, roi: &mut Option<Roi>) -> ViewsOutput {
@@ -233,6 +235,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, ro
     let reference = session.reference_size();
     let mut hover = None;
     let mut dropped = None;
+    let mut zoom = None;
 
     let drop = ui.ctx().input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
     let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -330,6 +333,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, ro
         }
         // Re-resolve after interaction so this frame draws the new view.
         let geom = ViewGeom::new(px_rect, &session.view, reference);
+        zoom.get_or_insert(geom.zoom);
 
         if let Some(p) = response.hover_pos() {
             let r = geom.reference_at(egui::pos2(p.x * ppp, p.y * ppp));
@@ -434,7 +438,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut ViewsState, ro
             badge(&painter, anchor.0, anchor.1, &label, slot.error.as_deref());
         }
     }
-    ViewsOutput { hover, dropped }
+    ViewsOutput { hover, dropped, zoom }
 }
 
 fn split_position(rect: egui::Rect, kind: SplitKind, p: egui::Pos2) -> f32 {

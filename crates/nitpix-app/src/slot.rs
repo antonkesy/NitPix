@@ -73,6 +73,8 @@ pub struct Slot {
     pub options: OpenOptions,
     /// Unique per opened file: tells the metrics job when a slot was reopened.
     pub id: u64,
+    /// A frame offset to apply once the source has opened (from a session file, R-23).
+    pub pending_offset: Option<i64>,
     pub info: Option<MediaInfo>,
     pub timing: Option<SourceTiming>,
     pub error: Option<String>,
@@ -111,6 +113,7 @@ impl Slot {
             path,
             options,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pending_offset: None,
             info: None,
             timing: None,
             error: None,
@@ -206,7 +209,11 @@ impl Slot {
             match event {
                 Event::Opened { info, index } => {
                     let duration = info.video.avg_frame_rate.map_or(1.0 / 25.0, |r| 1.0 / r.as_f64().max(1.0));
-                    self.timing = Some(index.timing(duration));
+                    let mut timing = index.timing(duration);
+                    if let Some(offset) = self.pending_offset.take() {
+                        timing.set_offset_frames(offset);
+                    }
+                    self.timing = Some(timing);
                     self.info = Some(*info);
                     opened = true;
                 }

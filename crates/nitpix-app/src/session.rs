@@ -129,6 +129,8 @@ pub struct Session {
     /// A pinned position in reference pixels: the inspector shows it instead of the hovered
     /// pixel, across frames and zoom (R-38).
     pub pin: Option<[f32; 2]>,
+    /// A timeline position to go to once every source has opened (from a session file).
+    pub pending_time: Option<f64>,
     /// Wall clock and timeline time when playback (re)started.
     clock: Option<(Instant, f64)>,
 }
@@ -149,6 +151,7 @@ impl Default for Session {
             looping: false,
             display: DisplayOptions::default(),
             diff: DiffView::default(),
+            pending_time: None,
             pin: None,
             clock: None,
         }
@@ -325,7 +328,14 @@ impl Session {
         for slot in &mut self.slots {
             opened |= slot.poll();
         }
-        if opened {
+        if opened
+            && let Some(t) = self.pending_time
+            && self.slots.iter().all(|s| s.timing.is_some() || s.error.is_some())
+        {
+            self.pending_time = None;
+            self.time = t;
+            self.seek(t);
+        } else if opened {
             // A slot just opened: show its frame for the current time (and restart playback so
             // it joins in).
             if self.playing { self.start_clock(self.time, self.range().1) } else { self.seek(self.time) }

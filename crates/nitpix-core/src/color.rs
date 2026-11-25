@@ -2,6 +2,7 @@
 //! guesses silently, a default is always applied as a named, logged step (rule 6, D-34).
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Primaries {
     #[default]
     Unspecified,
@@ -18,6 +19,7 @@ pub enum Primaries {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Transfer {
     #[default]
     Unspecified,
@@ -32,6 +34,7 @@ pub enum Transfer {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Matrix {
     #[default]
     Unspecified,
@@ -44,6 +47,7 @@ pub enum Matrix {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorRange {
     #[default]
     Unspecified,

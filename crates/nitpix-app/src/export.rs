@@ -1,0 +1,266 @@
+//! Export (R-22): the metrics per frame as CSV or JSON, and a PNG of the views as shown.
+//!
+//! PSNR of identical frames is +∞: CSV writes `inf`, JSON the string `"inf"` (D-25). Values that
+//! weren't computed are empty (CSV) or `null` (JSON).
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use eframe::egui;
+use serde_json::{Value, json};
+
+use crate::metrics::{Kind, Metrics, SlotMetrics};
+use crate::session::Session;
+
+/// A number for CSV: `inf` for infinity, empty when missing.
+fn csv_number(v: Option<f64>) -> String {
+    match v {
+        Some(v) if v.is_infinite() => "inf".into(),
+        Some(v) => format!("{v}"),
+        None => String::new(),
+    }
+}
+
+/// A number for JSON: the string `"inf"` for infinity, `null` when missing.
+fn json_number(v: Option<f64>) -> Value {
+    match v {
+        Some(v) if v.is_infinite() => Value::String("inf".into()),
+        Some(v) => json!(v),
+        None => Value::Null,
+    }
+}
+
+/// Quotes a CSV field if it needs it.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_owned() }
+}
+
+/// The component names of the compared frames (Y, U, V or R, G, B), from the first result.
+fn component_names(metrics: &Metrics) -> Vec<&'static str> {
+    metrics
+        .results
+        .iter()
+        .flat_map(|m| m.frames.iter().flatten())
+        .next()
+        .map(|f| f.psnr.components.iter().map(|c| c.name).collect())
+        .unwrap_or_default()
+}
+
+/// The compared sources: (slot, results), without the reference.
+fn compared<'a>(metrics: &'a Metrics, session: &Session) -> impl Iterator<Item = (usize, &'a SlotMetrics)> {
+    let reference = session.reference;
+    metrics.results.iter().enumerate().filter(move |(i, _)| *i != reference)
+}
+
+fn time_of(session: &Session, n: usize) -> Option<f64> {
+    session.reference().and_then(|s| s.timing.as_ref()).map(|t| t.time_of(n))
+}
+
+/// One row per reference frame and compared source.
+pub fn metrics_csv(metrics: &Metrics, session: &Session) -> String {
+    let names = component_names(metrics);
+    let mut out = String::from("frame,time_s,source,file");
+    for n in &names {
+        let _ = write!(out, ",psnr_{n},mse_{n}");
+    }
+    out += ",psnr_avg,mse_avg";
+    for n in &names {
+        let _ = write!(out, ",ssim_{n}");
+    }
+    out += ",ssim_all,ms_ssim,flip,vmaf\n";
+    for (slot, m) in compared(metrics, session) {
+        let file = session.slots.get(slot).map_or(String::new(), |s| s.path.display().to_string());
+        for n in 0..m.frames.len() {
+            let f = m.frames[n].as_ref();
+            let vmaf = Kind::Vmaf.value(m, n);
+            if f.is_none() && vmaf.is_none() {
+                continue;
+            }
+            let mut row = format!("{n},{},{},{}", csv_number(time_of(session, n)), slot + 1, csv_field(&file));
+            for i in 0..names.len() {
+                let c = f.and_then(|f| f.psnr.components.get(i));
+                let _ = write!(row, ",{},{}", csv_number(f.map(|f| f.psnr.psnr(i))), csv_number(c.map(|c| c.mse)));
+            }
+            let _ = write!(
+                row,
+                ",{},{}",
+                csv_number(f.map(|f| f.psnr.psnr_avg())),
+                csv_number(f.map(|f| f.psnr.mse_avg()))
+            );
+            for i in 0..names.len() {
+                let _ = write!(row, ",{}", csv_number(f.and_then(|f| f.ssim.components.get(i)).map(|c| c.ssim)));
+            }
+            let _ = writeln!(
+                row,
+                ",{},{},{},{}",
+                csv_number(f.map(|f| f.ssim.all())),
+                csv_number(f.and_then(|f| f.ms_ssim)),
+                csv_number(f.and_then(|f| f.flip)),
+                csv_number(vmaf)
+            );
+            out += &row;
+        }
+    }
+    out
+}
+
+/// Per compared source: averages (D-24) and every frame's values.
+pub fn metrics_json(metrics: &Metrics, session: &Session) -> Value {
+    let named = |names: &[&str], values: Vec<Option<f64>>, total: (&str, Option<f64>)| {
+        let mut map = serde_json::Map::new();
+        for (n, v) in names.iter().zip(values) {
+            map.insert((*n).to_owned(), json_number(v));
+        }
+        map.insert(total.0.to_owned(), json_number(total.1));
+        Value::Object(map)
+    };
+    let sources: Vec<Value> = compared(metrics, session)
+        .map(|(slot, m)| {
+            let summary: serde_json::Map<String, Value> = Kind::ALL
+                .iter()
+                .map(|k| (k.short().to_lowercase().replace([' ', '-'], "_"), json_number(k.summary(m).map(|s| s.0))))
+                .collect();
+            let frames: Vec<Value> = (0..m.frames.len())
+                .filter_map(|n| {
+                    let vmaf = Kind::Vmaf.value(m, n);
+                    let f = m.frames[n].as_ref();
+                    if f.is_none() && vmaf.is_none() {
+                        return None;
+                    }
+                    let names: Vec<&str> = f.map(|f| f.psnr.components.iter().map(|c| c.name).collect()).unwrap_or_default();
+                    Some(json!({
+                        "frame": n,
+                        "time_s": json_number(time_of(session, n)),
+                        "psnr": f.map(|f| named(&names, (0..names.len()).map(|i| Some(f.psnr.psnr(i))).collect(), ("avg", Some(f.psnr.psnr_avg())))),
+                        "mse": f.map(|f| named(&names, f.psnr.components.iter().map(|c| Some(c.mse)).collect(), ("avg", Some(f.psnr.mse_avg())))),
+                        "ssim": f.map(|f| named(&names, f.ssim.components.iter().map(|c| Some(c.ssim)).collect(), ("All", Some(f.ssim.all())))),
+                        "ms_ssim": json_number(f.and_then(|f| f.ms_ssim)),
+                        "flip": json_number(f.and_then(|f| f.flip)),
+                        "vmaf": json_number(vmaf),
+                    }))
+                })
+                .collect();
+            json!({
+                "source": slot + 1,
+                "file": session.slots.get(slot).map(|s| s.path.display().to_string()),
+                "error": m.error,
+                "average": summary,
+                "frames": frames,
+            })
+        })
+        .collect();
+    json!({
+        "reference": {
+            "source": session.reference + 1,
+            "file": session.reference().map(|s| s.path.display().to_string()),
+        },
+        "region": metrics.roi.map(|r| json!({ "x": r.x, "y": r.y, "width": r.w, "height": r.h })),
+        "frames_done": metrics.done,
+        "frames_total": metrics.total,
+        "sources": sources,
+    })
+}
+
+/// Writes the metrics as CSV or JSON, by the file extension.
+pub fn save_metrics(metrics: &Metrics, session: &Session, path: &Path) -> Result<()> {
+    let text = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("csv") => metrics_csv(metrics, session),
+        Some("json") => serde_json::to_string_pretty(&metrics_json(metrics, session))? + "\n",
+        _ => bail!("metrics are exported as .csv or .json"),
+    };
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Saves the part of a window screenshot inside `rect` (in physical pixels) as PNG.
+pub fn save_png(image: &egui::ColorImage, rect: egui::Rect, path: &Path) -> Result<()> {
+    let [w, h] = image.size;
+    let x0 = (rect.min.x.round().max(0.0) as usize).min(w);
+    let y0 = (rect.min.y.round().max(0.0) as usize).min(h);
+    let x1 = (rect.max.x.round().max(0.0) as usize).min(w);
+    let y1 = (rect.max.y.round().max(0.0) as usize).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        bail!("nothing to save: the views are empty");
+    }
+    let mut out = image::RgbaImage::new((x1 - x0) as u32, (y1 - y0) as u32);
+    for (y, row) in (y0..y1).enumerate() {
+        for (x, col) in (x0..x1).enumerate() {
+            let c = image.pixels[row * w + col];
+            out.put_pixel(x as u32, y as u32, image::Rgba([c.r(), c.g(), c.b(), 255]));
+        }
+    }
+    out.save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r_22_csv_and_json_numbers() {
+        assert_eq!(csv_number(Some(f64::INFINITY)), "inf");
+        assert_eq!(csv_number(None), "");
+        assert_eq!(csv_number(Some(30.5)), "30.5");
+        assert_eq!(json_number(Some(f64::INFINITY)), json!("inf"));
+        assert_eq!(json_number(None), Value::Null);
+        assert_eq!(csv_field("a,b \"c\""), "\"a,b \"\"c\"\"\"");
+    }
+
+    #[test]
+    fn r_22_png_crop() {
+        let mut image = egui::ColorImage::new([4, 3], vec![egui::Color32::BLACK; 12]);
+        image.pixels[4 + 1] = egui::Color32::from_rgb(10, 20, 30);
+        let path = std::env::temp_dir().join(format!("nitpix-export-test-{}.png", std::process::id()));
+        save_png(&image, egui::Rect::from_min_max(egui::pos2(1.0, 1.0), egui::pos2(3.0, 3.0)), &path).unwrap();
+        let png = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(png.dimensions(), (2, 2));
+        assert_eq!(png.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn r_22_metrics_export_with_infinite_psnr() {
+        use nitpix_metrics::{Component, Psnr, Ssim};
+
+        use crate::metrics::{FrameMetrics, SlotMetrics};
+
+        let c = |v: u16| Component {
+            name: "Y",
+            width: 8,
+            height: 8,
+            max: 255,
+            samples: vec![v; 64],
+            format: nitpix_core::PixelFormat::Gray8,
+        };
+        let (a, b) = ([c(10)], [c(12)]);
+        let frame = |d: &[Component]| FrameMetrics {
+            psnr: Psnr::compute(&a, d).unwrap(),
+            ssim: Ssim::compute(&a, d).unwrap(),
+            ms_ssim: None,
+            flip: Some(0.25),
+        };
+        let mut metrics = crate::metrics::Metrics::new(None);
+        metrics.results = vec![
+            SlotMetrics::default(),
+            SlotMetrics { frames: vec![Some(frame(&a)), None, Some(frame(&b))], ..Default::default() },
+        ];
+        let session = Session::default();
+        let csv = metrics_csv(&metrics, &session);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines[0],
+            "frame,time_s,source,file,psnr_Y,mse_Y,psnr_avg,mse_avg,ssim_Y,ssim_all,ms_ssim,flip,vmaf"
+        );
+        assert_eq!(lines.len(), 3, "frame 1 has no values: {csv}");
+        assert!(lines[1].starts_with("0,,2,,inf,0,inf,0,1,1,,0.25,"), "{}", lines[1]);
+        assert!(lines[2].starts_with("2,,2,,42.11"), "{}", lines[2]);
+
+        let json = metrics_json(&metrics, &session);
+        let source = &json["sources"][0];
+        assert_eq!(source["frames"][0]["psnr"]["Y"], json!("inf"));
+        assert_eq!(source["frames"][1]["frame"], json!(2));
+        assert_eq!(source["average"]["flip"], json!(0.25));
+        // The average PSNR comes from the mean MSE (D-24): finite although one frame is ∞.
+        assert!(source["average"]["psnr"].as_f64().unwrap().is_finite());
+    }
+}
