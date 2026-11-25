@@ -27,6 +27,12 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
+      # The runner's preinstalled SDKs leave too little disk for LLVM and the build.
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
