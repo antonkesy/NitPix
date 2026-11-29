@@ -1,0 +1,16 @@
+# LF everywhere, also in Windows checkouts: rustfmt (newline_style = "Unix"), taplo and the
+# golden data expect it (D-99).
+* text=auto eol=lf
+
+# Media and test data are never converted.
+*.png binary
+*.webp binary
+*.jpg binary
+*.tif binary
+*.exr binary
+*.avif binary
+*.mp4 binary
+*.mkv binary
+*.yuv binary
+*.y4m binary
+*.raw binary
