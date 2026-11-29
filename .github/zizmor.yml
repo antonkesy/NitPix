@@ -1,0 +1,6 @@
+# zizmor settings (`cargo xtask lint`, D-99).
+rules:
+  # The `$/` self-repository syntax isn't known to actionlint yet (1.7.12), which then can't check
+  # the local action's inputs. Back to `$/` once actionlint supports it.
+  self-repository:
+    disable: true

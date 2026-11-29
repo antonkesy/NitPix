@@ -1,0 +1,73 @@
+name: Install libclang 21
+description: >-
+  libclang and clang's builtin headers from the LLVM 21.1.8 release, checksum-verified, for the
+  FFmpeg bindings (bindgen 0.71 needs libclang 21 or older, D-43). The `path` output is the
+  LIBCLANG_PATH for the build steps. A shell step only, so no Node runtime is involved. Restore
+  a cache into `directory` first to skip the download.
+
+inputs:
+  directory:
+    description: Where to unpack.
+    required: true
+
+outputs:
+  path:
+    description: The directory holding libclang, for LIBCLANG_PATH.
+    value: ${{ steps.install.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install libclang 21
+      id: install
+      shell: bash
+      env:
+        DIR: ${{ inputs.directory }}
+      run: |
+        set -euo pipefail
+        version=21.1.8
+        case "$RUNNER_OS" in
+          # Digests as GitHub lists them for the release assets.
+          Linux)
+            name="LLVM-$version-Linux-X64"
+            sha256=b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b
+            lib=lib
+            library="$name/lib/libclang.so*"
+            ;;
+          Windows)
+            name="clang+llvm-$version-x86_64-pc-windows-msvc"
+            sha256=749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47
+            lib=bin
+            library="$name/bin/libclang.dll"
+            ;;
+          *)
+            echo "no LLVM build for $RUNNER_OS" >&2
+            exit 1
+            ;;
+        esac
+        # Git Bash on Windows: Unix paths for the tools, a Windows path for LIBCLANG_PATH.
+        if command -v cygpath >/dev/null; then
+          dir=$(cygpath -u "$DIR")
+          temp=$(cygpath -u "$RUNNER_TEMP")
+        else
+          dir=$DIR
+          temp=$RUNNER_TEMP
+        fi
+        if ls "$dir/$lib"/libclang* >/dev/null 2>&1; then
+          echo "libclang $version already in $DIR"
+        else
+          archive="$temp/$name.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/$name.tar.xz"
+          echo "$sha256  $archive" | sha256sum -c -
+          mkdir -p "$dir"
+          # bindgen needs libclang and clang's builtin headers, not the 1–2 GB rest.
+          tar -xJf "$archive" -C "$dir" --strip-components=1 --wildcards \
+            "$library" "$name/lib/clang/*/include/*"
+          rm "$archive"
+        fi
+        if command -v cygpath >/dev/null; then
+          echo "path=$(cygpath -w "$dir/$lib")" >> "$GITHUB_OUTPUT"
+        else
+          echo "path=$dir/$lib" >> "$GITHUB_OUTPUT"
+        fi

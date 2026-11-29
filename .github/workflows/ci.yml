@@ -60,23 +60,18 @@ jobs:
       - name: Install lavapipe
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-      - name: Cache LLVM
-        id: cache-llvm
+      # The FFmpeg bindings (bindgen 0.71) need libclang 21 or older (D-43); the runners' own LLVM
+      # may be newer, so pin one.
+      - name: Cache libclang
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/llvm
-          key: llvm-21.1.8-${{ runner.os }}
-      # The FFmpeg bindings (bindgen 0.71) need libclang 21 or older (D-43); the runners' own LLVM
-      # may be newer, so pin one.
-      - name: Install LLVM 21
-        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+          key: libclang-21.1.8-${{ runner.os }}
+      - name: Install libclang 21
+        id: libclang
+        uses: ./.github/actions/install-libclang
         with:
-          version: "21.1.8"
           directory: ${{ runner.temp }}/llvm
-          cached: ${{ steps.cache-llvm.outputs.cache-hit }}
-      - name: Point bindgen at LLVM 21
-        shell: bash
-        run: echo "LIBCLANG_PATH=$RUNNER_TEMP/llvm/$([ "$RUNNER_OS" = Windows ] && echo bin || echo lib)" >> "$GITHUB_ENV"
       - name: Install the check tools
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -98,6 +93,7 @@ jobs:
         shell: bash
         env:
           ARGS: ${{ matrix.args }}
+          LIBCLANG_PATH: ${{ steps.libclang.outputs.path }}
         run: |
           # shellcheck disable=SC2086 # ARGS is a list of flags, split on purpose.
           cargo xtask ci $ARGS

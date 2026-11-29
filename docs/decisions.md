@@ -247,6 +247,7 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 ### D-43 · libclang 21 or older for FFmpeg bindings · Accepted
 - **Context:** rsmpeg 0.18 requires rusty_ffmpeg 0.16.x, which generates its bindings with bindgen 0.71. With libclang 22 (Arch's current LLVM), bindgen 0.71 turns about 15 structs, `AVFormatContext` among them, into opaque placeholders, and rsmpeg then fails to compile. bindgen 0.73 fixes this (tested), but rsmpeg can't use it yet. CI runners ship older LLVM versions and are unaffected.
 - **Decision:** Builds need libclang 21 or older, selected through `LIBCLANG_PATH`. The Nix devShell sets it to nixpkgs' libclang 21. On Arch: `pacman -S clang21` and `LIBCLANG_PATH=/usr/lib/llvm21/lib`. `cargo xtask ci`, `win-test` and `win-deploy` check for libclang 22+ first and fail with that hint.
+  - **GitHub:** the workflows use `.github/actions/install-libclang`, a shell-only composite action. It takes libclang and clang's builtin headers out of the LLVM 21.1.8 release, checks the archive's SHA-256, and passes the directory to the build steps as `LIBCLANG_PATH`. It replaced KyleMayes/install-llvm-action, which still ran on the deprecated Node.js 20.
 - **Revisit:** when rsmpeg moves to a rusty_ffmpeg with bindgen ≥ 0.73.
 
 ### D-44 · The pinned FFmpeg build in practice · Default

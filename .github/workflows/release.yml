@@ -44,20 +44,19 @@ jobs:
           toolchain: stable
       # The FFmpeg bindings (bindgen 0.71) need libclang 21 or older (D-43); the runners' own LLVM
       # may be newer, so pin one.
-      - name: Install LLVM 21
-        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+      - name: Install libclang 21
+        id: libclang
+        uses: ./.github/actions/install-libclang
         with:
-          version: "21.1.8"
           directory: ${{ runner.temp }}/llvm
-      - name: Point bindgen at LLVM 21
-        shell: bash
-        run: echo "LIBCLANG_PATH=$RUNNER_TEMP/llvm/$([ "$RUNNER_OS" = Windows ] && echo bin || echo lib)" >> "$GITHUB_ENV"
       - name: Install cargo-about
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-about
       - name: cargo xtask package
         id: package
+        env:
+          LIBCLANG_PATH: ${{ steps.libclang.outputs.path }}
         run: cargo xtask package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
