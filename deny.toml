@@ -2,6 +2,8 @@
 
 [graph]
 all-features = false
+# The two platforms NitPix ships for; dependencies of other targets don't matter.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 [licenses]
 # Allowed licenses (spec "License", D-18). Add to this list only with a decision in docs/decisions.md.
@@ -23,6 +25,7 @@ confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
 [advisories]
+yanked = "deny"
 ignore = [
     # paste is unmaintained (not a vulnerability): a compile-time proc macro used by rsmpeg, so
     # none of it ships. Drop this once rsmpeg moves off it (D-48).

@@ -2,13 +2,16 @@ name: Release
 
 # A `v*` tag (e.g. v0.1.0, matching the workspace version) builds the Linux and Windows archives
 # with `cargo xtask package` and publishes them as a GitHub release (D-29, D-82).
+#
+# No caches here: a release builds from scratch, so nothing a CI run left behind can end up in
+# the archives (D-99).
 
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,39 +36,30 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Cache FFmpeg build
-        uses: actions/cache@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          path: .ffmpeg/downloads
-          key: ffmpeg-${{ runner.os }}-${{ hashFiles('xtask/src/ffmpeg.rs') }}
-      - name: Cache LLVM
-        id: cache-llvm
-        uses: actions/cache@v4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          path: ${{ runner.temp }}/llvm
-          key: llvm-21.1.8-${{ runner.os }}
+          toolchain: stable
       # The FFmpeg bindings (bindgen 0.71) need libclang 21 or older (D-43); the runners' own LLVM
       # may be newer, so pin one.
       - name: Install LLVM 21
-        uses: KyleMayes/install-llvm-action@v2
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
         with:
           version: "21.1.8"
           directory: ${{ runner.temp }}/llvm
-          cached: ${{ steps.cache-llvm.outputs.cache-hit }}
       - name: Point bindgen at LLVM 21
         shell: bash
-        run: echo "LIBCLANG_PATH=${{ runner.temp }}/llvm/$([ "$RUNNER_OS" = Windows ] && echo bin || echo lib)" >> "$GITHUB_ENV"
+        run: echo "LIBCLANG_PATH=$RUNNER_TEMP/llvm/$([ "$RUNNER_OS" = Windows ] && echo bin || echo lib)" >> "$GITHUB_ENV"
       - name: Install cargo-about
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-about
       - name: cargo xtask package
         id: package
         run: cargo xtask package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.name }}
           path: ${{ steps.package.outputs.archive }}
@@ -74,10 +68,17 @@ jobs:
   release:
     needs: package
     runs-on: ubuntu-latest
+    permissions:
+      # Creating the release and uploading its assets.
+      contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true

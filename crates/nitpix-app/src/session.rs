@@ -11,10 +11,10 @@ use nitpix_media::OpenOptions;
 
 use crate::slot::{Gpu, Slot};
 
-pub const MAX_SLOTS: usize = 4;
+pub(crate) const MAX_SLOTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
+pub(crate) enum Layout {
     /// One view showing the active slot; keys 1–4 flip between slots (R-07).
     Single,
     /// Slots 1 and 2 next to each other.
@@ -30,42 +30,42 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub const ALL: [Layout; 6] =
-        [Layout::Single, Layout::SideBySide, Layout::Stacked, Layout::Grid, Layout::Split, Layout::Difference];
+    pub(crate) const ALL: [Self; 6] =
+        [Self::Single, Self::SideBySide, Self::Stacked, Self::Grid, Self::Split, Self::Difference];
 
-    pub fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            Layout::Single => "Single",
-            Layout::SideBySide => "Side by side",
-            Layout::Stacked => "Stacked",
-            Layout::Grid => "2×2 grid",
-            Layout::Split => "Split",
-            Layout::Difference => "Difference",
+            Self::Single => "Single",
+            Self::SideBySide => "Side by side",
+            Self::Stacked => "Stacked",
+            Self::Grid => "2×2 grid",
+            Self::Split => "Split",
+            Self::Difference => "Difference",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SplitKind {
+pub(crate) enum SplitKind {
     Vertical,
     Horizontal,
     Diagonal,
 }
 
 impl SplitKind {
-    pub const ALL: [SplitKind; 3] = [SplitKind::Vertical, SplitKind::Horizontal, SplitKind::Diagonal];
+    pub(crate) const ALL: [Self; 3] = [Self::Vertical, Self::Horizontal, Self::Diagonal];
 
-    pub fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            SplitKind::Vertical => "Vertical",
-            SplitKind::Horizontal => "Horizontal",
-            SplitKind::Diagonal => "Diagonal",
+            Self::Vertical => "Vertical",
+            Self::Horizontal => "Horizontal",
+            Self::Diagonal => "Diagonal",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Split {
+pub(crate) struct Split {
     pub kind: SplitKind,
     /// Divider position across the view, 0..1.
     pub position: f32,
@@ -77,7 +77,7 @@ pub struct Split {
 
 /// Zoom and pan shared by every view, in reference pixels (R-08, R-40).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SharedView {
+pub(crate) struct SharedView {
     /// Screen (physical) pixels per reference pixel; `None` fits the reference into the view.
     pub zoom: Option<f32>,
     /// Reference pixel at the center of each view; `None` is the image center.
@@ -86,7 +86,7 @@ pub struct SharedView {
 
 /// How every view displays its sources (R-14, R-15).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DisplayOptions {
+pub(crate) struct DisplayOptions {
     pub channel: Channel,
     pub exposure_ev: f32,
     /// Tone map HDR (PQ/HLG) sources to the SDR display; SDR sources are never tone mapped.
@@ -101,7 +101,7 @@ impl Default for DisplayOptions {
 
 /// The difference view's settings (R-17).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DiffView {
+pub(crate) struct DiffView {
     /// The source compared with the reference.
     pub other: usize,
     pub mode: DiffMode,
@@ -117,14 +117,14 @@ impl Default for DiffView {
 }
 
 /// Playback speeds (R-47).
-pub const SPEEDS: [f64; 7] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+pub(crate) const SPEEDS: [f64; 7] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 
 /// Timeline time `elapsed` wall-clock seconds after `t0`, at `speed`.
 fn clock_time(t0: f64, elapsed: f64, speed: f64) -> f64 {
     t0 + elapsed * speed
 }
 
-pub struct Session {
+pub(crate) struct Session {
     pub slots: Vec<Slot>,
     /// The slot whose frames drive the timeline, frame stepping and the slider.
     pub reference: usize,
@@ -179,7 +179,7 @@ impl Default for Session {
 impl Session {
     /// Opens `path` into slot `index` (replacing what is there), or a new slot if `index` is
     /// past the end (R-04).
-    pub fn open(&mut self, index: usize, path: PathBuf, options: OpenOptions, gpu: &Gpu, ctx: &egui::Context) {
+    pub(crate) fn open(&mut self, index: usize, path: PathBuf, options: OpenOptions, gpu: &Gpu, ctx: &egui::Context) {
         let slot = Slot::open(path, options, gpu, ctx);
         let index = if index < self.slots.len() {
             self.slots[index] = slot;
@@ -209,14 +209,14 @@ impl Session {
 
     /// Opens every file again with new options (decoding settings, R-13, R-49), keeping each
     /// source's offset, alignment and color override, the layout and the timeline position.
-    pub fn reopen_all(&mut self, options: impl Fn(&OpenOptions) -> OpenOptions, gpu: &Gpu, ctx: &egui::Context) {
+    pub(crate) fn reopen_all(&mut self, options: impl Fn(&OpenOptions) -> OpenOptions, gpu: &Gpu, ctx: &egui::Context) {
         for index in 0..self.slots.len() {
             self.reopen(index, &options, gpu, ctx);
         }
     }
 
     /// Opens one slot's file again (see [`Session::reopen_all`]); also for a changed file (R-55).
-    pub fn reopen(
+    pub(crate) fn reopen(
         &mut self,
         index: usize,
         options: impl Fn(&OpenOptions) -> OpenOptions,
@@ -233,7 +233,7 @@ impl Session {
         self.pending_time = Some(self.time);
     }
 
-    pub fn close(&mut self, index: usize) {
+    pub(crate) fn close(&mut self, index: usize) {
         if index >= self.slots.len() {
             return;
         }
@@ -252,7 +252,7 @@ impl Session {
     }
 
     /// The display settings for slot `index`'s current frame.
-    pub fn display_settings(&self, index: usize) -> DisplaySettings {
+    pub(crate) fn display_settings(&self, index: usize) -> DisplaySettings {
         let slot = &self.slots[index];
         let hdr = slot.shown.as_ref().is_some_and(|s| s.display.conversion.is_hdr());
         DisplaySettings {
@@ -262,40 +262,40 @@ impl Session {
         }
     }
 
-    pub fn reference(&self) -> Option<&Slot> {
+    pub(crate) fn reference(&self) -> Option<&Slot> {
         self.slots.get(self.reference)
     }
 
     /// The source the difference view compares with the reference: the chosen one, else the
     /// first other source.
-    pub fn diff_other(&self) -> Option<usize> {
+    pub(crate) fn diff_other(&self) -> Option<usize> {
         let valid = |i: usize| i < self.slots.len() && i != self.reference;
         if valid(self.diff.other) { Some(self.diff.other) } else { (0..self.slots.len()).find(|&i| valid(i)) }
     }
 
     /// The difference view's (a, b): a − b is shown. The reference and the other source, or the
     /// other way round when swapped.
-    pub fn diff_pair(&self) -> Option<(usize, usize)> {
+    pub(crate) fn diff_pair(&self) -> Option<(usize, usize)> {
         let other = self.diff_other()?;
         Some(if self.diff.swapped { (other, self.reference) } else { (self.reference, other) })
     }
 
     /// The reference's frame size: the coordinate system of the shared view (R-40).
-    pub fn reference_size(&self) -> Option<[u32; 2]> {
+    pub(crate) fn reference_size(&self) -> Option<[u32; 2]> {
         self.reference().and_then(Slot::size).or_else(|| self.slots.iter().find_map(Slot::size))
     }
 
     /// The reference frame shown at the current time.
-    pub fn reference_frame(&self) -> Option<usize> {
+    pub(crate) fn reference_frame(&self) -> Option<usize> {
         self.reference()?.timing.as_ref().map(|t| t.frame_at(self.time))
     }
 
-    pub fn reference_frame_count(&self) -> usize {
-        self.reference().and_then(|s| s.timing.as_ref()).map_or(0, |t| t.len())
+    pub(crate) fn reference_frame_count(&self) -> usize {
+        self.reference().and_then(|s| s.timing.as_ref()).map_or(0, SourceTiming::len)
     }
 
     /// Shows every slot's frame for timeline time `t` and stops playback.
-    pub fn seek(&mut self, t: f64) {
+    pub(crate) fn seek(&mut self, t: f64) {
         self.playing = false;
         self.clock = None;
         self.time = t.max(0.0).min(self.end());
@@ -307,26 +307,26 @@ impl Session {
     }
 
     /// Jumps to reference frame `n`.
-    pub fn seek_frame(&mut self, n: usize) {
+    pub(crate) fn seek_frame(&mut self, n: usize) {
         if let Some(t) = self.reference().and_then(|s| s.timing.as_ref()).map(|timing| timing.time_of(n)) {
             self.seek(t);
         }
     }
 
     /// Steps the reference by `delta` frames; the others follow by timestamp.
-    pub fn step(&mut self, delta: isize) {
+    pub(crate) fn step(&mut self, delta: isize) {
         let Some(current) = self.reference_frame() else { return };
         let last = self.reference_frame_count().saturating_sub(1);
         self.seek_frame(current.saturating_add_signed(delta).min(last));
     }
 
     /// End of the timeline: the start of the reference's last frame.
-    pub fn end(&self) -> f64 {
-        self.reference().and_then(|s| s.timing.as_ref()).map_or(0.0, |t| t.end())
+    pub(crate) fn end(&self) -> f64 {
+        self.reference().and_then(|s| s.timing.as_ref()).map_or(0.0, SourceTiming::end)
     }
 
     /// The playback range: A–B when looping with markers set, else the whole timeline.
-    pub fn range(&self) -> (f64, f64) {
+    pub(crate) fn range(&self) -> (f64, f64) {
         let end = self.end();
         if !self.looping {
             return (0.0, end);
@@ -336,12 +336,12 @@ impl Session {
         (a.min(b), a.max(b))
     }
 
-    pub fn speed(&self) -> f64 {
+    pub(crate) const fn speed(&self) -> f64 {
         self.speed
     }
 
     /// Changes the playback speed; playback continues from the current time.
-    pub fn set_speed(&mut self, speed: f64) {
+    pub(crate) fn set_speed(&mut self, speed: f64) {
         self.speed = speed.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
         if self.clock.is_some() {
             self.clock = Some((Instant::now(), self.time));
@@ -349,16 +349,16 @@ impl Session {
     }
 
     /// The next speed in `SPEEDS` up (`step` 1) or down (−1).
-    pub fn step_speed(&mut self, step: isize) {
+    pub(crate) fn step_speed(&mut self, step: isize) {
         let i = SPEEDS.iter().position(|&s| s >= self.speed).unwrap_or(SPEEDS.len() - 1);
         self.set_speed(SPEEDS[i.saturating_add_signed(step).min(SPEEDS.len() - 1)]);
     }
 
-    pub fn toggle_play(&mut self) {
+    pub(crate) fn toggle_play(&mut self) {
         if self.playing { self.pause() } else { self.play() }
     }
 
-    pub fn pause(&mut self) {
+    pub(crate) fn pause(&mut self) {
         if self.playing {
             self.playing = false;
             self.clock = None;
@@ -371,7 +371,7 @@ impl Session {
     }
 
     /// Plays all slots in sync from the current time (R-11).
-    pub fn play(&mut self) {
+    pub(crate) fn play(&mut self) {
         let (start, end) = self.range();
         if end <= start && !self.looping && self.end() == 0.0 {
             return;
@@ -392,7 +392,7 @@ impl Session {
     }
 
     /// Advances the clock and shows due frames. Returns seconds until the next frame is due.
-    pub fn update(&mut self) -> Option<f64> {
+    pub(crate) fn update(&mut self) -> Option<f64> {
         let mut opened = false;
         for slot in &mut self.slots {
             opened |= slot.poll();
@@ -445,6 +445,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     #[test]

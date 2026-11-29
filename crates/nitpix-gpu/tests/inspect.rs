@@ -4,6 +4,8 @@
 //! The frame is FFmpeg's own decode of `hevc_420p10_pq.mkv` frame 5 (`testdata/*.frame5.raw`),
 //! tagged as the file is: BT.2020 primaries and matrix, PQ, limited range.
 
+#![expect(clippy::expect_used, clippy::panic, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 
 use nitpix_core::{
@@ -56,9 +58,9 @@ fn reference_nits(y: u32, u: u32, v: u32) -> [f64; 3] {
     })
 }
 
-fn int(s: &Sample) -> u32 {
+fn int(s: Sample) -> u32 {
     match s {
-        Sample::Int(v) => *v,
+        Sample::Int(v) => v,
         Sample::Float(_) => panic!("integer sample expected"),
     }
 }
@@ -66,14 +68,14 @@ fn int(s: &Sample) -> u32 {
 #[test]
 fn r_38_inspector_fields_on_a_pq_frame() {
     let frame = pq_frame();
-    let conversion = DisplayConversion::for_frame(frame.format, &frame.color);
+    let conversion = DisplayConversion::for_frame(frame.format, frame.color);
     assert!(!conversion.transfer_assumed && !conversion.primaries_assumed);
     let settings = DisplaySettings { tone_map_peak: Some(1000.0 / 203.0), ..Default::default() };
     let mut checked = 0;
     for y in (0..H).step_by(11) {
         for x in (0..W).step_by(13) {
-            let i = inspect(&frame, &conversion, &settings, x, y).unwrap();
-            let (yy, u, v) = (int(&i.samples[0].values[0]), int(&i.samples[1].values[0]), int(&i.samples[2].values[0]));
+            let i = inspect(&frame, conversion, &settings, x, y).unwrap();
+            let (yy, u, v) = (int(i.samples[0].values[0]), int(i.samples[1].values[0]), int(i.samples[2].values[0]));
             // Raw planes: the chroma sample used is the co-sited one.
             assert_eq!((i.samples[1].x, i.samples[1].y), (x / 2, y / 2));
             assert!((i.normalized[0][0] - yy as f32 / 1023.0).abs() < 1e-6);
@@ -104,7 +106,7 @@ fn r_38_inspection_does_not_depend_on_frame_or_zoom_state() {
     // A pinned pixel is a position; inspecting it twice (e.g. after stepping back to the same
     // frame) gives the same answer.
     let frame = pq_frame();
-    let conversion = DisplayConversion::for_frame(frame.format, &frame.color);
+    let conversion = DisplayConversion::for_frame(frame.format, frame.color);
     let settings = DisplaySettings::default();
-    assert_eq!(inspect(&frame, &conversion, &settings, 100, 50), inspect(&frame, &conversion, &settings, 100, 50));
+    assert_eq!(inspect(&frame, conversion, &settings, 100, 50), inspect(&frame, conversion, &settings, 100, 50));
 }

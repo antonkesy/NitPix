@@ -7,9 +7,12 @@ use nitpix_core::{Frame, PlaneSample, Sample};
 use crate::display::{DisplayConversion, reference as display_reference};
 use crate::view::{DisplaySettings, reference as view_reference};
 
+/// Everything the inspector shows about one pixel (R-38).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inspection {
+    /// Column of the pixel.
     pub x: u32,
+    /// Row of the pixel.
     pub y: u32,
     /// Raw samples per plane at native bit depth, with the chroma sample used.
     pub samples: Vec<PlaneSample>,
@@ -21,13 +24,15 @@ pub struct Inspection {
     pub nits: f32,
     /// What the view shows for this pixel, 0..255 (before checkerboard and grid).
     pub display: [u8; 3],
+    /// Alpha, 1.0 for formats without it.
     pub alpha: f32,
 }
 
 /// Inspects pixel (x, y) of `frame`, converted with `conversion` and shown with `settings`.
+#[must_use]
 pub fn inspect(
     frame: &Frame,
-    conversion: &DisplayConversion,
+    conversion: DisplayConversion,
     settings: &DisplaySettings,
     x: u32,
     y: u32,
@@ -46,7 +51,7 @@ pub fn inspect(
                 .collect()
         })
         .collect();
-    let color = display_reference::pixel(frame, conversion, x as usize, y as usize);
+    let color = display_reference::pixel(frame, conversion, x as usize, y as usize)?;
     let w = conversion.luminance_weights();
     let luminance = w[0] * color.linear[0] + w[1] * color.linear[1] + w[2] * color.linear[2];
     let working = [color.working[0], color.working[1], color.working[2], color.alpha];
@@ -58,13 +63,14 @@ pub fn inspect(
         normalized,
         linear: color.linear,
         nits: luminance * white_nits(conversion.transfer),
-        display: display.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+        display: display.map(nitpix_core::colorimetry::unit_to_u8),
         alpha: color.alpha,
     })
 }
 
 /// Raw values of `plane` (first component) around (x, y) in a `size` × `size` grid, in that
 /// plane's own coordinates; `None` outside the plane (R-38).
+#[must_use]
 pub fn neighbourhood(frame: &Frame, plane: usize, x: u32, y: u32, size: u32) -> Vec<Vec<Option<Sample>>> {
     let layout = frame.format.planes()[plane];
     let (cx, cy) = (i64::from(x >> layout.shift_x), i64::from(y >> layout.shift_y));
@@ -74,12 +80,12 @@ pub fn neighbourhood(frame: &Frame, plane: usize, x: u32, y: u32, size: u32) -> 
         .map(|py| {
             (cx - half..=cx + half)
                 .map(|px| {
-                    if px < 0 || py < 0 || px >= i64::from(pw) || py >= i64::from(ph) {
+                    let (px, py) = (u32::try_from(px).ok()?, u32::try_from(py).ok()?);
+                    if px >= pw || py >= ph {
                         return None;
                     }
                     // A pixel whose sample in this plane is (px, py).
-                    let (fx, fy) = ((px as u32) << layout.shift_x, (py as u32) << layout.shift_y);
-                    frame.samples_at(fx, fy).map(|s| s[plane].values[0])
+                    frame.samples_at(px << layout.shift_x, py << layout.shift_y).map(|s| s[plane].values[0])
                 })
                 .collect()
         })
@@ -88,6 +94,9 @@ pub fn neighbourhood(frame: &Frame, plane: usize, x: u32, y: u32, size: u32) -> 
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
     use nitpix_core::{ColorInfo, FrameInfo, FrameStorage, PixelFormat, Plane, Rational, Timestamp};
 
@@ -112,8 +121,8 @@ mod tests {
     #[test]
     fn r_38_normalized_and_nits() {
         let frame = gray_ramp();
-        let conversion = DisplayConversion::for_frame(frame.format, &frame.color);
-        let i = inspect(&frame, &conversion, &DisplaySettings::default(), 3, 2).unwrap();
+        let conversion = DisplayConversion::for_frame(frame.format, frame.color);
+        let i = inspect(&frame, conversion, &DisplaySettings::default(), 3, 2).unwrap();
         assert_eq!(i.samples[0].values, vec![Sample::Int(11)]);
         assert!((i.normalized[0][0] - 11.0 / 255.0).abs() < 1e-6);
         // Gray 11 is below limited-range black (16): clamped to 0 light.

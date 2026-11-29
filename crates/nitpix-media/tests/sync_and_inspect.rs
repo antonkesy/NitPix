@@ -1,6 +1,8 @@
 //! R-12: sources with different frame rates stay aligned by timestamp.
 //! R-10: the samples the inspector shows are exactly FFmpeg's decoded values (8 and 10 bit).
 
+#![expect(clippy::expect_used, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 
 use nitpix_core::{PixelFormat, Sample};

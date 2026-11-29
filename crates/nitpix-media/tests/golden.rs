@@ -6,6 +6,8 @@
 //!
 //! `NITPIX_UPDATE_GOLDEN=1 cargo test -p nitpix-media --test golden` rewrites the PNGs.
 
+#![expect(clippy::expect_used, clippy::panic, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -47,7 +49,7 @@ fn decode(clip: &str) -> (DisplayTexture, [u32; 2]) {
     let ctx = context();
     let mut source = Source::open(&testdata(clip), OpenOptions { hw: HwDecode::Off, ..Default::default() }).unwrap();
     let frame = source.frame(5).unwrap().frame;
-    let display = DisplayConverter::new(&ctx.device, &ctx.queue).convert(&frame, &frame.color).unwrap();
+    let display = DisplayConverter::new(&ctx.device, &ctx.queue).convert(&frame, frame.color).unwrap();
     (display, [frame.width, frame.height])
 }
 
@@ -58,7 +60,7 @@ fn render(clip: &str, scale: f32, size: [u32; 2], tone_map_peak: Option<f32>) ->
     draw(&display, None, None, layer(scale, src_size, display_settings, None), size)
 }
 
-fn layer(scale: f32, src_size: [u32; 2], display: DisplaySettings, difference: Option<Difference>) -> ViewLayer {
+const fn layer(scale: f32, src_size: [u32; 2], display: DisplaySettings, difference: Option<Difference>) -> ViewLayer {
     ViewLayer { scale, offset: [0.0, 0.0], src_size, clip: None, grid: false, display, difference }
 }
 
@@ -84,8 +86,8 @@ fn draw(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let view = target.create_view(&Default::default());
-    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("golden"),
@@ -116,7 +118,7 @@ fn check_within(name: &str, size: [u32; 2], pixels: Vec<u8>, max_abs_error: u8) 
     let golden =
         image::open(&path).unwrap_or_else(|e| panic!("{}: {e} (NITPIX_UPDATE_GOLDEN=1 creates it)", path.display()));
     let golden = golden.to_rgba8();
-    assert_eq!(golden.dimensions(), (size[0], size[1]), "{name}: size");
+    assert_eq!(golden.dimensions(), <(u32, u32)>::from(size), "{name}: size");
     let mut worst = 0;
     let mut differing = 0;
     for (a, b) in pixels.iter().zip(golden.as_raw()) {
@@ -164,8 +166,10 @@ fn r_44_flip_map() {
     let ctx = context();
     let ((a, size), (b, _)) = (decode("h264_420p8_bframes.mp4"), decode(ENCODED));
     let flip = FlipKernels::new(&ctx.device, &ctx.queue);
-    let (ra, rb) =
-        (flip.from_working(&a.working_view, size[0], size[1]), flip.from_working(&b.working_view, size[0], size[1]));
+    let (ra, rb) = (
+        flip.rgb_from_working(&a.working_view, size[0], size[1]),
+        flip.rgb_from_working(&b.working_view, size[0], size[1]),
+    );
     let map = flip.map(&ra, &rb, nitpix_metrics::flip::default_ppd(), None);
     let difference = Some(Difference { mode: DiffMode::FlipMap, amplify: 1.0 });
     let pixels = draw(&a, Some(&b), Some(&map), layer(1.0, size, DisplaySettings::default(), difference), size);

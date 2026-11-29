@@ -2,15 +2,17 @@
 //! HDR, from the display path's working textures. CPU reference:
 //! [`nitpix_metrics::delta_e::mean_delta_e`].
 
-use std::sync::mpsc;
-
 use nitpix_core::Primaries;
 use nitpix_core::colorimetry::{HDR_WHITE_NITS, Mat3, rgb_to_xyz};
 use nitpix_metrics::delta_e::{DeltaEKind, working_to_709};
 use wgpu::util::DeviceExt;
 
+use crate::context::Error;
+use crate::readback::read_buffer;
 use crate::scratch::Scratch;
 
+/// The ΔE kernel and its buffers.
+#[derive(Debug)]
 pub struct DeltaEKernels {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -21,6 +23,8 @@ pub struct DeltaEKernels {
 const GROUP: u32 = 16;
 
 impl DeltaEKernels {
+    /// Builds the kernel on `device`.
+    #[must_use]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("delta e"),
@@ -31,7 +35,7 @@ impl DeltaEKernels {
             layout: None,
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
         Self { device: device.clone(), queue: queue.clone(), pipeline, scratch: Scratch::new(device) }
@@ -39,6 +43,10 @@ impl DeltaEKernels {
 
     /// The mean ΔE of two `width` × `height` working textures (`crate::display`). Waits for the
     /// GPU: call it off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] when the results can't be read back (e.g. the device was lost).
     pub fn mean(
         &self,
         reference: &wgpu::TextureView,
@@ -46,7 +54,7 @@ impl DeltaEKernels {
         width: u32,
         height: u32,
         kind: DeltaEKind,
-    ) -> f64 {
+    ) -> Result<f64, Error> {
         let groups = (width.div_ceil(GROUP), height.div_ceil(GROUP));
         let count = u64::from(groups.0 * groups.1);
         let mut scratch = self.scratch.lock();
@@ -67,32 +75,20 @@ impl DeltaEKernels {
                 wgpu::BindGroupEntry { binding: 3, resource: partials.as_entire_binding() },
             ],
         });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
         encoder.copy_buffer_to_buffer(&partials, 0, &readback, 0, count * 4);
         self.queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::channel();
-        readback.slice(..count * 4).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv().expect("map callback ran").expect("mapping ΔE results");
-        let sum: f64 = readback
-            .slice(..count * 4)
-            .get_mapped_range()
-            .expect("mapped above")
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| f64::from(f32::from_le_bytes(*w)))
-            .sum();
-        readback.unmap();
-        sum / (f64::from(width) * f64::from(height))
+        let bytes = read_buffer(&self.device, &readback, count * 4)?;
+        // Held until the results are read: no other call may use these buffers before.
+        drop(scratch);
+        let sum: f64 = bytes.as_chunks::<4>().0.iter().map(|w| f64::from(f32::from_le_bytes(*w))).sum();
+        Ok(sum / (f64::from(width) * f64::from(height)))
     }
 }
 

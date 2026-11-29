@@ -29,33 +29,40 @@ pub enum HwDecode {
 /// A hardware decoding API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HwApi {
+    /// VA-API (Linux).
     Vaapi,
+    /// NVDEC through CUDA.
     Cuda,
+    /// Direct3D 11 Video Acceleration (Windows).
     D3d11va,
+    /// Direct3D 12 Video Acceleration (Windows).
     D3d12va,
 }
 
 impl HwApi {
     /// Tried in this order by [`HwDecode::Auto`].
-    pub fn candidates() -> &'static [HwApi] {
-        if cfg!(windows) { &[HwApi::D3d12va, HwApi::D3d11va, HwApi::Cuda] } else { &[HwApi::Vaapi, HwApi::Cuda] }
+    #[must_use]
+    pub const fn candidates() -> &'static [Self] {
+        if cfg!(windows) { &[Self::D3d12va, Self::D3d11va, Self::Cuda] } else { &[Self::Vaapi, Self::Cuda] }
     }
 
-    pub fn name(self) -> &'static str {
+    /// Name for the UI and logs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
-            HwApi::Vaapi => "VAAPI",
-            HwApi::Cuda => "NVDEC (CUDA)",
-            HwApi::D3d11va => "D3D11VA",
-            HwApi::D3d12va => "D3D12VA",
+            Self::Vaapi => "VAAPI",
+            Self::Cuda => "NVDEC (CUDA)",
+            Self::D3d11va => "D3D11VA",
+            Self::D3d12va => "D3D12VA",
         }
     }
 
-    fn device_type(self) -> ffi::AVHWDeviceType {
+    const fn device_type(self) -> ffi::AVHWDeviceType {
         match self {
-            HwApi::Vaapi => ffi::AV_HWDEVICE_TYPE_VAAPI,
-            HwApi::Cuda => ffi::AV_HWDEVICE_TYPE_CUDA,
-            HwApi::D3d11va => ffi::AV_HWDEVICE_TYPE_D3D11VA,
-            HwApi::D3d12va => ffi::AV_HWDEVICE_TYPE_D3D12VA,
+            Self::Vaapi => ffi::AV_HWDEVICE_TYPE_VAAPI,
+            Self::Cuda => ffi::AV_HWDEVICE_TYPE_CUDA,
+            Self::D3d11va => ffi::AV_HWDEVICE_TYPE_D3D11VA,
+            Self::D3d12va => ffi::AV_HWDEVICE_TYPE_D3D12VA,
         }
     }
 
@@ -63,17 +70,17 @@ impl HwApi {
         Self::all().into_iter().find(|api| api.device_type() == t)
     }
 
-    fn all() -> [HwApi; 4] {
-        [HwApi::Vaapi, HwApi::Cuda, HwApi::D3d11va, HwApi::D3d12va]
+    const fn all() -> [Self; 4] {
+        [Self::Vaapi, Self::Cuda, Self::D3d11va, Self::D3d12va]
     }
 
     /// The pixel format of this API's hardware frames.
-    fn pixel_format(self) -> ffi::AVPixelFormat {
+    const fn pixel_format(self) -> ffi::AVPixelFormat {
         match self {
-            HwApi::Vaapi => ffi::AV_PIX_FMT_VAAPI,
-            HwApi::Cuda => ffi::AV_PIX_FMT_CUDA,
-            HwApi::D3d11va => ffi::AV_PIX_FMT_D3D11,
-            HwApi::D3d12va => ffi::AV_PIX_FMT_D3D12,
+            Self::Vaapi => ffi::AV_PIX_FMT_VAAPI,
+            Self::Cuda => ffi::AV_PIX_FMT_CUDA,
+            Self::D3d11va => ffi::AV_PIX_FMT_D3D11,
+            Self::D3d12va => ffi::AV_PIX_FMT_D3D12,
         }
     }
 }
@@ -87,22 +94,29 @@ impl fmt::Display for HwApi {
 /// Bytes copied from hardware frames to the CPU since start (the M3a zero-copy check).
 static DOWNLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes copied from hardware frames to the CPU so far.
 pub fn downloaded_bytes() -> u64 {
     DOWNLOADED_BYTES.load(Ordering::Relaxed)
 }
 
 /// A decoded frame: in CPU memory, or exported from a VAAPI surface as DMA-BUFs (M3a).
+#[derive(Debug)]
 pub enum Received {
+    /// A frame in CPU memory.
     Cpu(AVFrame),
+    /// A VAAPI surface exported as DMA-BUFs.
     #[cfg(target_os = "linux")]
     DmaBuf {
         /// Timestamps, color tags and side data; its surface is kept alive by `dmabuf`.
         props: AVFrame,
+        /// The planes.
         dmabuf: nitpix_core::hw::DmaBufFrame,
+        /// NV12 or P010.
         format: nitpix_core::PixelFormat,
     },
 }
 
+/// A video decoder, in software or on a hardware device.
 pub struct Decoder {
     ctx: AVCodecContext,
     codec_name: String,
@@ -114,9 +128,23 @@ pub struct Decoder {
     zero_copy: bool,
 }
 
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder")
+            .field("codec_name", &self.codec_name)
+            .field("device", &self.device)
+            .field("zero_copy", &self.zero_copy)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Decoder {
     /// `codec_data`: export quantizers and motion vectors with each frame (R-49); only software
     /// decoders do, so the caller passes `HwDecode::Off` with it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] when there is no decoder for the codec or it can't be opened.
     pub fn open(codecpar: &AVCodecParameters, hw: HwDecode, codec_data: bool) -> Result<Self, Error> {
         let codec = AVCodec::find_decoder(codecpar.codec_id)
             .ok_or_else(|| Error::Decode(format!("no decoder for codec id {}", codecpar.codec_id)))?;
@@ -125,15 +153,13 @@ impl Decoder {
         let new_context = || -> Result<AVCodecContext, Error> {
             let mut ctx = AVCodecContext::new(&codec);
             ctx.apply_codecpar(codecpar).map_err(|e| Error::Decode(format!("codec parameters: {e}")))?;
-            // SAFETY: plain field writes on a context that isn't opened yet.
-            unsafe {
-                let raw = ctx.as_mut_ptr();
-                (*raw).thread_count = 0; // auto
-                (*raw).get_format = Some(get_format);
-                if codec_data {
-                    (*raw).export_side_data |=
-                        (ffi::AV_CODEC_EXPORT_DATA_MVS | ffi::AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS) as i32;
-                }
+            // SAFETY: the context is valid and not opened yet, so plain field writes are fine.
+            let raw = unsafe { &mut *ctx.as_mut_ptr() };
+            raw.thread_count = 0; // auto
+            raw.get_format = Some(get_format);
+            if codec_data {
+                raw.export_side_data |=
+                    super::c_flag(ffi::AV_CODEC_EXPORT_DATA_MVS | ffi::AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS);
             }
             Ok(ctx)
         };
@@ -174,40 +200,54 @@ impl Decoder {
         self.zero_copy = on && cfg!(target_os = "linux") && self.device == Some(HwApi::Vaapi);
     }
 
-    pub fn zero_copy(&self) -> bool {
+    /// Whether VAAPI frames are exported as DMA-BUFs.
+    #[must_use]
+    pub const fn zero_copy(&self) -> bool {
         self.zero_copy
     }
 
+    /// FFmpeg's decoder name, e.g. `hevc`.
+    #[must_use]
     pub fn codec_name(&self) -> &str {
         &self.codec_name
     }
 
     /// The hardware API actually decoding: `None` for software, and also before the first frame
     /// when it isn't known yet whether the hardware accepted the stream.
-    pub fn active_hw(&self) -> Option<HwApi> {
+    #[must_use]
+    pub const fn active_hw(&self) -> Option<HwApi> {
         match self.last_frame_hw {
             Some(true) => self.device,
             _ => None,
         }
     }
 
-    pub fn has_device(&self) -> bool {
+    /// Whether a hardware device is attached.
+    #[must_use]
+    pub const fn has_device(&self) -> bool {
         self.device.is_some()
     }
 
     /// Feeds a packet (or `None` to drain). Returns `false` if the decoder is full and frames
     /// must be received first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] when the decoder rejects the packet.
     pub fn send(&mut self, packet: Option<&AVPacket>) -> Result<bool, Error> {
         match self.ctx.send_packet(packet) {
-            Ok(()) => Ok(true),
-            Err(RsmpegError::DecoderFullError) => Ok(false),
             // Draining twice is harmless.
-            Err(RsmpegError::DecoderFlushedError) => Ok(true),
+            Ok(()) | Err(RsmpegError::DecoderFlushedError) => Ok(true),
+            Err(RsmpegError::DecoderFullError) => Ok(false),
             Err(e) => Err(Error::Decode(format!("{}: {e}", self.codec_name))),
         }
     }
 
     /// The next decoded frame, or `None` if more input is needed or the decoder is drained.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] when decoding fails or a hardware frame can't be downloaded or exported.
     pub fn receive(&mut self) -> Result<Option<Received>, Error> {
         let frame = match self.ctx.receive_frame() {
             Ok(frame) => frame,
@@ -219,7 +259,7 @@ impl Decoder {
             match (is_hw, self.device) {
                 (true, Some(api)) => tracing::info!(%api, codec = %self.codec_name, "decoding on the GPU"),
                 (false, Some(api)) => {
-                    tracing::info!(%api, codec = %self.codec_name, "hardware can't decode this stream, using software")
+                    tracing::info!(%api, codec = %self.codec_name, "hardware can't decode this stream, using software");
                 }
                 _ => {}
             }
@@ -264,14 +304,13 @@ pub(crate) fn download(frame: &AVFrame) -> Result<AVFrame, Error> {
     Ok(cpu)
 }
 
-// bindgen types FFmpeg's enum constants as u32 on Linux and i32 on Windows.
-#[allow(clippy::unnecessary_cast)]
 fn supports_device(codec: &AVCodec, api: HwApi) -> bool {
     if api == HwApi::Vaapi && !vaapi_libraries_present() {
         return false;
     }
     (0..).map_while(|i| codec.hw_config(i)).any(|c| {
-        c.device_type == api.device_type() && c.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
+        c.device_type == api.device_type()
+            && c.methods & super::c_flag(ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0
     })
 }
 
@@ -302,7 +341,7 @@ fn vaapi_libraries_present() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn vaapi_libraries_present() -> bool {
+const fn vaapi_libraries_present() -> bool {
     false
 }
 
@@ -312,25 +351,30 @@ unsafe extern "C" fn get_format(
     ctx: *mut ffi::AVCodecContext,
     formats: *const ffi::AVPixelFormat,
 ) -> ffi::AVPixelFormat {
-    // SAFETY: FFmpeg calls this with a valid context and a list terminated by AV_PIX_FMT_NONE.
-    unsafe {
-        let wanted = device_api(ctx).map(HwApi::pixel_format);
-        let mut first_software = ffi::AV_PIX_FMT_NONE;
-        let mut p = formats;
-        while *p != ffi::AV_PIX_FMT_NONE {
-            if Some(*p) == wanted {
-                return *p;
-            }
-            let desc = ffi::av_pix_fmt_desc_get(*p);
-            if first_software == ffi::AV_PIX_FMT_NONE
-                && !desc.is_null()
-                && (*desc).flags & ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 == 0
-            {
-                first_software = *p;
-            }
-            p = p.add(1);
+    // SAFETY: FFmpeg calls this with a valid context.
+    let wanted = unsafe { device_api(ctx) }.map(HwApi::pixel_format);
+    let mut first_software = ffi::AV_PIX_FMT_NONE;
+    let mut p = formats;
+    loop {
+        // SAFETY: `p` is in the list, which FFmpeg terminates with AV_PIX_FMT_NONE.
+        let format = unsafe { *p };
+        if format == ffi::AV_PIX_FMT_NONE {
+            return first_software;
         }
-        first_software
+        if Some(format) == wanted {
+            return format;
+        }
+        // SAFETY: av_pix_fmt_desc_get takes any value and returns a static descriptor or NULL.
+        let desc = unsafe { ffi::av_pix_fmt_desc_get(format) };
+        // SAFETY: NULL or a static descriptor.
+        let desc = unsafe { desc.as_ref() };
+        if first_software == ffi::AV_PIX_FMT_NONE
+            && desc.is_some_and(|d| d.flags & u64::from(ffi::AV_PIX_FMT_FLAG_HWACCEL) == 0)
+        {
+            first_software = format;
+        }
+        // SAFETY: `format` wasn't the terminator, so the list goes on.
+        p = unsafe { p.add(1) };
     }
 }
 
@@ -338,36 +382,35 @@ unsafe extern "C" fn get_format(
 ///
 /// # Safety
 /// `ctx` must be a valid codec context.
+#[expect(clippy::cast_ptr_alignment, reason = "FFmpeg allocates buffer data with av_malloc, aligned for any type")]
 unsafe fn device_api(ctx: *const ffi::AVCodecContext) -> Option<HwApi> {
-    // SAFETY: per the caller; hw_device_ctx, when set, is an AVBufferRef wrapping an
-    // AVHWDeviceContext.
-    unsafe {
-        let device = (*ctx).hw_device_ctx;
-        if device.is_null() {
-            return None;
-        }
-        let device = (*device).data as *const ffi::AVHWDeviceContext;
-        HwApi::from_device_type((*device).type_)
-    }
+    // SAFETY: per the caller.
+    let buffer = unsafe { (*ctx).hw_device_ctx };
+    // SAFETY: hw_device_ctx is NULL or a valid AVBufferRef.
+    let buffer = unsafe { buffer.as_ref() }?;
+    // SAFETY: the buffer of a hw_device_ctx wraps an AVHWDeviceContext.
+    let device = unsafe { &*buffer.data.cast::<ffi::AVHWDeviceContext>() };
+    HwApi::from_device_type(device.type_)
 }
 
 /// FFmpeg's one-letter picture type: I, P, B, …
 pub(crate) fn picture_type(t: ffi::AVPictureType) -> char {
     // SAFETY: av_get_picture_type_char accepts any value and returns a plain char.
-    char::from(unsafe { ffi::av_get_picture_type_char(t) } as u8)
+    char::from(unsafe { ffi::av_get_picture_type_char(t) }.cast_unsigned())
 }
 
 /// The quantizers and motion vectors a decoder exported with a frame (R-49), if any.
+#[expect(clippy::cast_ptr_alignment, reason = "FFmpeg allocates side data with av_malloc, aligned for any type")]
 pub(crate) fn codec_data(frame: &ffi::AVFrame) -> Option<nitpix_core::CodecData> {
     use nitpix_core::{CodecData, MotionVector, QpBlock, QpMap, QpScale};
     let side_data = |kind| {
         // SAFETY: the frame is valid; the result is NULL or side data owned by the frame.
         let sd = unsafe { ffi::av_frame_get_side_data(frame, kind) };
-        // SAFETY: non-NULL side data has `size` valid bytes at `data`.
-        (!sd.is_null()).then(|| unsafe { ((*sd).data, (*sd).size) })
+        // SAFETY: NULL or valid side data, with `size` valid bytes at `data`.
+        unsafe { sd.as_ref() }.map(|sd| (sd.data, sd.size))
     };
     let qp = side_data(ffi::AV_FRAME_DATA_VIDEO_ENC_PARAMS).and_then(|(data, size)| {
-        if size < std::mem::size_of::<ffi::AVVideoEncParams>() {
+        if size < size_of::<ffi::AVVideoEncParams>() {
             return None;
         }
         // SAFETY: side data of this type is an AVVideoEncParams (FFmpeg aligns side data).
@@ -381,16 +424,18 @@ pub(crate) fn codec_data(frame: &ffi::AVFrame) -> Option<nitpix_core::CodecData>
         let blocks = (0..par.nb_blocks as usize)
             .filter_map(|i| {
                 let offset = par.blocks_offset + i * par.block_size;
-                if offset + std::mem::size_of::<ffi::AVVideoBlockParams>() > size {
+                if offset + size_of::<ffi::AVVideoBlockParams>() > size {
                     return None;
                 }
                 // SAFETY: in bounds (checked above); as av_video_enc_params_block computes it.
-                let b = unsafe { std::ptr::read_unaligned(data.add(offset) as *const ffi::AVVideoBlockParams) };
+                let block = unsafe { data.add(offset) };
+                // SAFETY: an AVVideoBlockParams lies there, maybe unaligned.
+                let b = unsafe { std::ptr::read_unaligned(block.cast::<ffi::AVVideoBlockParams>()) };
                 Some(QpBlock {
-                    x: b.src_x.max(0) as u32,
-                    y: b.src_y.max(0) as u32,
-                    w: b.w.max(0) as u32,
-                    h: b.h.max(0) as u32,
+                    x: super::dim(b.src_x),
+                    y: super::dim(b.src_y),
+                    w: super::dim(b.w),
+                    h: super::dim(b.h),
                     qp: par.qp + b.delta_qp,
                 })
             })
@@ -398,11 +443,13 @@ pub(crate) fn codec_data(frame: &ffi::AVFrame) -> Option<nitpix_core::CodecData>
         Some(QpMap { scale, frame_qp: par.qp, blocks })
     });
     let motion = side_data(ffi::AV_FRAME_DATA_MOTION_VECTORS).map(|(data, size)| {
-        let n = size / std::mem::size_of::<ffi::AVMotionVector>();
+        let n = size / size_of::<ffi::AVMotionVector>();
         (0..n)
             .map(|i| {
-                // SAFETY: the side data is an array of `n` AVMotionVector.
-                let mv = unsafe { std::ptr::read_unaligned((data as *const ffi::AVMotionVector).add(i)) };
+                // SAFETY: the side data is an array of `n` AVMotionVector, so entry `i` is in it.
+                let entry = unsafe { data.add(i * size_of::<ffi::AVMotionVector>()) };
+                // SAFETY: an AVMotionVector lies there, maybe unaligned.
+                let mv = unsafe { std::ptr::read_unaligned(entry.cast::<ffi::AVMotionVector>()) };
                 let scale = f32::from(mv.motion_scale.max(1));
                 let dst = [f32::from(mv.dst_x), f32::from(mv.dst_y)];
                 MotionVector {
@@ -421,14 +468,19 @@ pub(crate) fn codec_data(frame: &ffi::AVFrame) -> Option<nitpix_core::CodecData>
 
 /// Names of the side data attached to a frame (R-37).
 pub(crate) fn side_data_names(frame: &ffi::AVFrame) -> Vec<String> {
-    (0..frame.nb_side_data as usize)
-        .map(|i| {
-            // SAFETY: side_data has nb_side_data valid entries; av_frame_side_data_name returns a
-            // static string or NULL.
-            unsafe {
-                let sd = *frame.side_data.add(i);
-                cstr_or(ffi::av_frame_side_data_name((*sd).type_), "unknown")
-            }
+    let n = usize::try_from(frame.nb_side_data).unwrap_or(0);
+    if frame.side_data.is_null() || n == 0 {
+        return Vec::new();
+    }
+    // SAFETY: side_data has nb_side_data valid entries.
+    let entries = unsafe { std::slice::from_raw_parts(frame.side_data, n) };
+    entries
+        .iter()
+        .map(|&sd| {
+            // SAFETY: each entry points to valid side data.
+            let kind = unsafe { (*sd).type_ };
+            // SAFETY: av_frame_side_data_name returns a static string or NULL.
+            cstr_or(unsafe { ffi::av_frame_side_data_name(kind) }, "unknown")
         })
         .collect()
 }

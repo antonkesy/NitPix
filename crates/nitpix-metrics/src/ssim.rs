@@ -4,19 +4,30 @@
 
 use crate::{Component, MetricError, check_pair, weights};
 
+/// SSIM of one frame pair, per component.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ssim {
+    /// One entry per component, in component order.
     pub components: Vec<ComponentSsim>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// SSIM of one component.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ComponentSsim {
+    /// Component name (Y, U, V or R, G, B).
     pub name: &'static str,
+    /// Mean SSIM over the windows.
     pub ssim: f64,
+    /// Share of all samples (FFmpeg's plane weight).
     pub weight: f64,
 }
 
 impl Ssim {
+    /// The SSIM of a frame pair.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_pair`].
     pub fn compute(reference: &[Component], distorted: &[Component]) -> Result<Self, MetricError> {
         check_pair(reference, distorted)?;
         let components = reference
@@ -29,29 +40,29 @@ impl Ssim {
     }
 
     /// FFmpeg's "All": the components weighted by their share of samples.
+    #[must_use]
     pub fn all(&self) -> f64 {
         self.components.iter().map(|c| c.ssim * c.weight).sum()
     }
 
     /// `-10 · log10(1 - ssim)`.
+    #[must_use]
     pub fn db(ssim: f64) -> f64 {
         -10.0 * (1.0 - ssim).log10()
     }
 
     /// The mean over frames of each component. `None` for no frames.
-    pub fn mean(frames: &[Ssim]) -> Option<Ssim> {
+    #[must_use]
+    pub fn mean(frames: &[Self]) -> Option<Self> {
         let first = frames.first()?;
         let n = frames.len() as f64;
         let components = first
             .components
             .iter()
             .enumerate()
-            .map(|(i, c)| ComponentSsim {
-                ssim: frames.iter().map(|f| f.components[i].ssim).sum::<f64>() / n,
-                ..c.clone()
-            })
+            .map(|(i, c)| ComponentSsim { ssim: frames.iter().map(|f| f.components[i].ssim).sum::<f64>() / n, ..*c })
             .collect();
-        Some(Ssim { components })
+        Some(Self { components })
     }
 }
 
@@ -61,8 +72,8 @@ struct BlockSums([i64; 4]);
 
 impl std::ops::Add for BlockSums {
     type Output = Self;
-    fn add(self, o: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i] + o.0[i]))
+    fn add(self, rhs: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] + rhs.0[i]))
     }
 }
 
@@ -129,7 +140,7 @@ mod tests {
     #[test]
     fn r_18_noise_lowers_ssim() {
         let a = comp(32, 16, |x, y| ((x * 7 + y * 13) % 200) as u16);
-        let b = comp(32, 16, |x, y| ((x * 7 + y * 13) % 200 + (x * y) % 9) as u16);
+        let b = comp(32, 16, |x, y| u16::try_from((x * 7 + y * 13) % 200 + (x * y) % 9).unwrap());
         let s = Ssim::compute(&[a], &[b]).unwrap().all();
         assert!(s > 0.0 && s < 1.0, "{s}");
     }

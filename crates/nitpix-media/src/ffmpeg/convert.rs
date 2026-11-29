@@ -15,7 +15,7 @@ use crate::Error;
 
 /// The NitPix format for an FFmpeg pixel format. The `yuvj*` formats are full-range variants of
 /// the same layout, so they also return the range they imply.
-pub(crate) fn pixel_format(fmt: ffi::AVPixelFormat) -> Option<(PixelFormat, Option<ColorRange>)> {
+pub(crate) const fn pixel_format(fmt: ffi::AVPixelFormat) -> Option<(PixelFormat, Option<ColorRange>)> {
     use PixelFormat as P;
     let full = Some(ColorRange::Full);
     Some(match fmt {
@@ -48,7 +48,7 @@ pub(crate) fn pixel_format(fmt: ffi::AVPixelFormat) -> Option<(PixelFormat, Opti
 }
 
 /// The FFmpeg pixel format with the same layout as `format` (for raw video input).
-pub(crate) fn av_pixel_format(format: PixelFormat) -> ffi::AVPixelFormat {
+pub(crate) const fn av_pixel_format(format: PixelFormat) -> ffi::AVPixelFormat {
     use PixelFormat as P;
     match format {
         P::Gray8 => ffi::AV_PIX_FMT_GRAY8,
@@ -75,7 +75,7 @@ pub(crate) fn av_pixel_format(format: PixelFormat) -> ffi::AVPixelFormat {
     }
 }
 
-pub(crate) fn primaries(p: ffi::AVColorPrimaries) -> Primaries {
+pub(crate) const fn primaries(p: ffi::AVColorPrimaries) -> Primaries {
     match p {
         ffi::AVCOL_PRI_BT709 => Primaries::Bt709,
         ffi::AVCOL_PRI_BT470BG => Primaries::Bt601_625,
@@ -87,7 +87,7 @@ pub(crate) fn primaries(p: ffi::AVColorPrimaries) -> Primaries {
     }
 }
 
-pub(crate) fn transfer(t: ffi::AVColorTransferCharacteristic) -> Transfer {
+pub(crate) const fn transfer(t: ffi::AVColorTransferCharacteristic) -> Transfer {
     match t {
         // BT.601 and BT.2020 (10/12-bit) specify the same curve as BT.709.
         ffi::AVCOL_TRC_BT709 | ffi::AVCOL_TRC_SMPTE170M | ffi::AVCOL_TRC_BT2020_10 | ffi::AVCOL_TRC_BT2020_12 => {
@@ -102,7 +102,7 @@ pub(crate) fn transfer(t: ffi::AVColorTransferCharacteristic) -> Transfer {
     }
 }
 
-pub(crate) fn matrix(m: ffi::AVColorSpace) -> Matrix {
+pub(crate) const fn matrix(m: ffi::AVColorSpace) -> Matrix {
     match m {
         ffi::AVCOL_SPC_RGB => Matrix::Identity,
         ffi::AVCOL_SPC_BT709 => Matrix::Bt709,
@@ -113,7 +113,7 @@ pub(crate) fn matrix(m: ffi::AVColorSpace) -> Matrix {
     }
 }
 
-pub(crate) fn range(r: ffi::AVColorRange) -> ColorRange {
+pub(crate) const fn range(r: ffi::AVColorRange) -> ColorRange {
     match r {
         ffi::AVCOL_RANGE_MPEG => ColorRange::Limited,
         ffi::AVCOL_RANGE_JPEG => ColorRange::Full,
@@ -121,7 +121,7 @@ pub(crate) fn range(r: ffi::AVColorRange) -> ColorRange {
     }
 }
 
-pub(crate) fn chroma_location(c: ffi::AVChromaLocation) -> ChromaLocation {
+pub(crate) const fn chroma_location(c: ffi::AVChromaLocation) -> ChromaLocation {
     match c {
         ffi::AVCHROMA_LOC_LEFT => ChromaLocation::Left,
         ffi::AVCHROMA_LOC_CENTER => ChromaLocation::Center,
@@ -155,7 +155,7 @@ pub(crate) fn cstr_or(ptr: *const std::os::raw::c_char, default: &str) -> String
 pub(crate) fn to_frame(av: &ffi::AVFrame, pts: Timestamp) -> Result<Frame, Error> {
     let (format, implied_range) =
         pixel_format(av.format).ok_or_else(|| Error::UnsupportedPixelFormat(pixel_format_name(av.format)))?;
-    let (width, height) = (av.width as u32, av.height as u32);
+    let (width, height) = (super::dim(av.width), super::dim(av.height));
     let mut color = frame_color(av);
     if let Some(r) = implied_range {
         color.range = r;
@@ -165,17 +165,20 @@ pub(crate) fn to_frame(av: &ffi::AVFrame, pts: Timestamp) -> Result<Frame, Error
     for i in 0..format.planes().len() {
         let (_, rows) = format.plane_size(i, width, height).unwrap_or_default();
         let row_bytes = format.min_stride(i, width).unwrap_or_default();
-        let linesize = av.linesize[i];
-        if av.data[i].is_null() || linesize < row_bytes as i32 {
-            return Err(Error::Decode(format!("plane {i} of a {format} frame has linesize {linesize}")));
+        let linesize = usize::try_from(av.linesize[i]).unwrap_or(0);
+        if av.data[i].is_null() || linesize < row_bytes {
+            return Err(Error::Decode(format!("plane {i} of a {format} frame has linesize {}", av.linesize[i])));
         }
-        let mut data = Vec::with_capacity(row_bytes * rows as usize);
-        for y in 0..rows as usize {
-            // SAFETY: for a decoded frame of this format and size, FFmpeg guarantees data[i] points
-            // to `rows` rows of `linesize` bytes (linesize >= row_bytes was checked above, and
-            // decoders never use negative linesizes).
-            let row = unsafe { std::slice::from_raw_parts(av.data[i].add(y * linesize as usize), row_bytes) };
-            data.extend_from_slice(row);
+        let rows = rows as usize;
+        // The last row needs only its own bytes.
+        let len = rows.checked_sub(1).map_or(0, |last| last * linesize + row_bytes);
+        // SAFETY: for a decoded frame of this format and size, FFmpeg guarantees data[i] points
+        // to `rows` rows of `linesize` bytes (linesize >= row_bytes was checked above, and
+        // decoders never use negative linesizes).
+        let plane = unsafe { std::slice::from_raw_parts(av.data[i], len) };
+        let mut data = Vec::with_capacity(row_bytes * rows);
+        for y in 0..rows {
+            data.extend_from_slice(&plane[y * linesize..y * linesize + row_bytes]);
         }
         planes.push(Plane::new(data, row_bytes));
     }
@@ -183,7 +186,7 @@ pub(crate) fn to_frame(av: &ffi::AVFrame, pts: Timestamp) -> Result<Frame, Error
     Ok(Frame::new(pts, info, FrameStorage::Cpu(planes))?)
 }
 
-pub(crate) fn frame_color(av: &ffi::AVFrame) -> ColorInfo {
+pub(crate) const fn frame_color(av: &ffi::AVFrame) -> ColorInfo {
     ColorInfo {
         primaries: primaries(av.color_primaries),
         transfer: transfer(av.color_trc),

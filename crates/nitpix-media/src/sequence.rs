@@ -10,9 +10,10 @@ use crate::info::MediaInfo;
 use crate::{DecodedFrame, Error, FrameIndex, Still, is_still_image};
 
 /// Frames per second when the user hasn't set one.
-pub const DEFAULT_RATE: (i64, i64) = (24, 1);
+pub(crate) const DEFAULT_RATE: (i64, i64) = (24, 1);
 
 /// Whether `path` names a sequence: a directory, or a file name with a `%d`-style pattern.
+#[must_use]
 pub fn is_sequence(path: &Path) -> bool {
     path.is_dir() || pattern(path).is_some()
 }
@@ -20,28 +21,27 @@ pub fn is_sequence(path: &Path) -> bool {
 /// The prefix, digit count (0 for any) and suffix of a `name_%04d.ext` file name.
 fn pattern(path: &Path) -> Option<(String, usize, String)> {
     let name = path.file_name()?.to_str()?;
-    let start = name.find('%')?;
-    let rest = &name[start + 1..];
-    let end = rest.find('d')?;
-    let width = &rest[..end];
+    let (prefix, rest) = name.split_once('%')?;
+    let (width, suffix) = rest.split_once('d')?;
     if !width.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
     let digits = width.trim_start_matches('0').parse().unwrap_or(0);
-    Some((name[..start].to_owned(), digits, rest[end + 1..].to_owned()))
+    Some((prefix.to_owned(), digits, suffix.to_owned()))
 }
 
 /// A file name's frame number, or `None` if the file isn't part of the sequence.
 type FrameNumber = Box<dyn Fn(&str) -> Option<u64>>;
 
 /// The files of a sequence in order: by the number in the name, then by name.
-pub fn files(path: &Path) -> Result<Vec<PathBuf>, Error> {
+pub(crate) fn files(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let open_err = |message: String| Error::Open { path: path.to_owned(), message };
     let (dir, matches): (PathBuf, FrameNumber) = if path.is_dir() {
         (path.to_owned(), Box::new(|name: &str| Some(last_number(name).unwrap_or(0))))
     } else {
         let (prefix, digits, suffix) = pattern(path).ok_or_else(|| open_err("not a sequence".into()))?;
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
+        let dir =
+            path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_owned);
         (
             dir,
             Box::new(move |name: &str| {
@@ -74,6 +74,8 @@ fn last_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Numbered still images opened as one video source (D-95).
+#[derive(Debug)]
 pub struct Sequence {
     files: Vec<PathBuf>,
     info: MediaInfo,
@@ -83,14 +85,21 @@ pub struct Sequence {
 }
 
 impl Sequence {
+    /// Opens a directory or `%d` pattern at `rate` frames per second (24 if `None`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Open`] when there are no images, the rate is zero or the first image can't be
+    /// read.
     pub fn open(path: &Path, rate: Option<Rational>) -> Result<Self, Error> {
         let files = files(path)?;
-        let rate = rate.unwrap_or_else(|| Rational::new(DEFAULT_RATE.0, DEFAULT_RATE.1).expect("non-zero"));
+        let rate = rate.unwrap_or(Rational { num: DEFAULT_RATE.0, den: DEFAULT_RATE.1 });
         let first = Still::open(&files[0])?;
-        let time_base = Rational::new(rate.den, rate.num).expect("non-zero rate");
+        let time_base = Rational::new(rate.den, rate.num)
+            .ok_or_else(|| Error::Open { path: path.to_owned(), message: "the frame rate is zero".into() })?;
         let n = files.len();
         let mut info = first.info().clone();
-        info.path = path.to_owned();
+        path.clone_into(&mut info.path);
         info.file_size = Some(files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum());
         info.container = "sequence".into();
         info.container_long = format!("image sequence, {n} files");
@@ -101,21 +110,31 @@ impl Sequence {
         info.video.frame_count = n;
         info.video.duration_secs = info.duration_secs;
         // Every frame is a keyframe; pts counts frames.
-        let index = FrameIndex::from_decoded((0..n as i64).map(|i| (i, true)).collect(), time_base);
+        let index = FrameIndex::from_decoded((0..).take(n).map(|i| (i, true)).collect(), time_base);
         let mut first = first.frame(0)?;
         first.frame.pts = Timestamp::new(0, time_base);
         first.meta.pts = first.frame.pts;
         Ok(Self { files, info, index, first })
     }
 
-    pub fn info(&self) -> &MediaInfo {
+    /// What the source is, as for a video file.
+    #[must_use]
+    pub const fn info(&self) -> &MediaInfo {
         &self.info
     }
 
-    pub fn index(&self) -> &FrameIndex {
+    /// One entry per file; every frame is a keyframe.
+    #[must_use]
+    pub const fn index(&self) -> &FrameIndex {
         &self.index
     }
 
+    /// Reads frame `number` (file `number` in order).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FrameOutOfRange`], or [`Error::Open`] when the file can't be read or differs from
+    /// the first in size or layout.
     pub fn frame(&self, number: usize) -> Result<DecodedFrame, Error> {
         let count = self.files.len();
         let path = self.files.get(number).ok_or(Error::FrameOutOfRange { number, count })?;
@@ -133,7 +152,10 @@ impl Sequence {
                 ),
             });
         }
-        let pts = Timestamp::new(number as i64, self.info.video.time_base);
+        let pts = Timestamp::new(
+            i64::try_from(number).ok().ok_or(Error::FrameOutOfRange { number, count })?,
+            self.info.video.time_base,
+        );
         frame.frame.pts = pts;
         frame.meta.pts = pts;
         frame.meta.number = number;

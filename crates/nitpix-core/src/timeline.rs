@@ -23,40 +23,51 @@ const EPSILON: f64 = 1e-9;
 impl SourceTiming {
     /// `times` in seconds from the first frame, sorted. `frame_duration` converts frame offsets
     /// to time (1 / nominal frame rate).
-    pub fn new(times: Vec<f64>, frame_duration: f64) -> Self {
+    #[must_use]
+    pub const fn new(times: Vec<f64>, frame_duration: f64) -> Self {
         Self { times, offset: 0.0, offset_frames: 0, frame_duration }
     }
 
-    pub fn len(&self) -> usize {
+    /// Number of frames.
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.times.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Whether the source has no frames.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.times.is_empty()
     }
 
-    pub fn offset_frames(&self) -> i64 {
+    /// The offset in frames.
+    #[must_use]
+    pub const fn offset_frames(&self) -> i64 {
         self.offset_frames
     }
 
+    /// Shifts the source by `frames` frames (positive: later content is shown earlier).
     pub fn set_offset_frames(&mut self, frames: i64) {
         self.offset_frames = frames;
         self.offset = frames as f64 * self.frame_duration;
     }
 
     /// When frame `n` is shown on the timeline.
+    #[must_use]
     pub fn time_of(&self, n: usize) -> f64 {
         self.times[n.min(self.times.len() - 1)] - self.offset
     }
 
     /// The frame shown at timeline time `t`: the last frame starting at or before it. Before
     /// the first frame the first frame is shown; after the end, the last one.
+    #[must_use]
     pub fn frame_at(&self, t: f64) -> usize {
         let local = t + self.offset + EPSILON;
         self.times.partition_point(|&s| s <= local).saturating_sub(1)
     }
 
     /// Timeline time of the end of the source (start of its last frame).
+    #[must_use]
     pub fn end(&self) -> f64 {
         self.time_of(self.times.len().saturating_sub(1))
     }
@@ -79,7 +90,7 @@ mod tests {
         let t = 0.1; // 24 fps: frame 2 starts at 0.0833; 30 fps: frame 3 starts at 0.1
         assert_eq!((a.frame_at(t), b.frame_at(t)), (2, 3));
         for step in 0..200 {
-            let t = step as f64 * 0.0123;
+            let t = f64::from(step) * 0.0123;
             for s in [&a, &b] {
                 let n = s.frame_at(t);
                 assert!(s.time_of(n) <= t + EPSILON, "frame {n} starts after {t}");

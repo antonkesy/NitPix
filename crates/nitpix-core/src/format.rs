@@ -9,31 +9,51 @@
 
 use std::fmt;
 
+/// A frame's sample layout; see the module docs for the byte conventions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PixelFormat {
+    /// 8-bit gray.
     Gray8,
+    /// 10-bit gray, LSB-aligned in `u16`.
     Gray10,
+    /// 12-bit gray, LSB-aligned in `u16`.
     Gray12,
+    /// 16-bit gray.
     Gray16,
+    /// 8-bit planar 4:2:0.
     Yuv420P8,
+    /// 8-bit planar 4:2:2.
     Yuv422P8,
+    /// 8-bit planar 4:4:4.
     Yuv444P8,
+    /// 10-bit planar 4:2:0, LSB-aligned in `u16`.
     Yuv420P10,
+    /// 10-bit planar 4:2:2, LSB-aligned in `u16`.
     Yuv422P10,
+    /// 10-bit planar 4:4:4, LSB-aligned in `u16`.
     Yuv444P10,
+    /// 12-bit planar 4:2:0, LSB-aligned in `u16`.
     Yuv420P12,
+    /// 12-bit planar 4:2:2, LSB-aligned in `u16`.
     Yuv422P12,
+    /// 12-bit planar 4:4:4, LSB-aligned in `u16`.
     Yuv444P12,
     /// 8-bit 4:2:0, Y plane plus interleaved UV plane.
     Nv12,
     /// 10-bit 4:2:0, Y plane plus interleaved UV plane, MSB-aligned in `u16`.
     P010,
+    /// 8-bit packed RGB.
     Rgb8,
+    /// 8-bit packed RGBA.
     Rgba8,
+    /// 16-bit packed RGB.
     Rgb16,
+    /// 16-bit packed RGBA.
     Rgba16,
+    /// Half-float packed RGBA.
     Rgba16F,
+    /// Single-float packed RGBA.
     Rgba32F,
 }
 
@@ -42,9 +62,18 @@ pub enum PixelFormat {
 pub struct PlaneLayout {
     /// Interleaved components per sample position (1 for Y, 2 for NV12's UV, 4 for RGBA).
     pub components: u8,
-    /// log2 of the horizontal and vertical subsampling of this plane.
+    /// log2 of the horizontal subsampling of this plane.
     pub shift_x: u8,
+    /// log2 of the vertical subsampling of this plane.
     pub shift_y: u8,
+}
+
+impl PlaneLayout {
+    /// Size in samples of this plane of a frame `width × height` pixels.
+    #[must_use]
+    pub const fn size(self, width: u32, height: u32) -> (u32, u32) {
+        (width.div_ceil(1 << self.shift_x), height.div_ceil(1 << self.shift_y))
+    }
 }
 
 const LUMA: PlaneLayout = PlaneLayout { components: 1, shift_x: 0, shift_y: 0 };
@@ -56,7 +85,8 @@ const fn packed(components: u8) -> PlaneLayout {
 }
 
 impl PixelFormat {
-    pub const ALL: [PixelFormat; 21] = [
+    /// Every format, in declaration order.
+    pub const ALL: [Self; 21] = [
         Self::Gray8,
         Self::Gray10,
         Self::Gray12,
@@ -81,8 +111,12 @@ impl PixelFormat {
     ];
 
     /// Significant bits per component.
-    pub fn bit_depth(self) -> u8 {
-        use PixelFormat::*;
+    #[must_use]
+    pub const fn bit_depth(self) -> u8 {
+        use PixelFormat::{
+            Gray8, Gray10, Gray12, Gray16, Nv12, P010, Rgb8, Rgb16, Rgba8, Rgba16, Rgba16F, Rgba32F, Yuv420P8,
+            Yuv420P10, Yuv420P12, Yuv422P8, Yuv422P10, Yuv422P12, Yuv444P8, Yuv444P10, Yuv444P12,
+        };
         match self {
             Gray8 | Yuv420P8 | Yuv422P8 | Yuv444P8 | Nv12 | Rgb8 | Rgba8 => 8,
             Gray10 | Yuv420P10 | Yuv422P10 | Yuv444P10 | P010 => 10,
@@ -93,7 +127,8 @@ impl PixelFormat {
     }
 
     /// Bytes used to store one component.
-    pub fn sample_bytes(self) -> usize {
+    #[must_use]
+    pub const fn sample_bytes(self) -> usize {
         match self {
             Self::Rgba32F => 4,
             f if f.bit_depth() > 8 => 2,
@@ -101,12 +136,18 @@ impl PixelFormat {
         }
     }
 
-    pub fn is_float(self) -> bool {
+    /// Whether samples are floating point.
+    #[must_use]
+    pub const fn is_float(self) -> bool {
         matches!(self, Self::Rgba16F | Self::Rgba32F)
     }
 
-    pub fn is_yuv(self) -> bool {
-        use PixelFormat::*;
+    /// Whether the format is Y′CbCr (planar or semi-planar).
+    #[must_use]
+    pub const fn is_yuv(self) -> bool {
+        use PixelFormat::{
+            Nv12, P010, Yuv420P8, Yuv420P10, Yuv420P12, Yuv422P8, Yuv422P10, Yuv422P12, Yuv444P8, Yuv444P10, Yuv444P12,
+        };
         matches!(
             self,
             Yuv420P8
@@ -123,13 +164,19 @@ impl PixelFormat {
         )
     }
 
-    pub fn has_alpha(self) -> bool {
+    /// Whether the format has an alpha channel.
+    #[must_use]
+    pub const fn has_alpha(self) -> bool {
         matches!(self, Self::Rgba8 | Self::Rgba16 | Self::Rgba16F | Self::Rgba32F)
     }
 
     /// Layout of each plane, in plane order (Y, U, V / Y, UV / packed RGB(A) / gray).
-    pub fn planes(self) -> &'static [PlaneLayout] {
-        use PixelFormat::*;
+    #[must_use]
+    pub const fn planes(self) -> &'static [PlaneLayout] {
+        use PixelFormat::{
+            Gray8, Gray10, Gray12, Gray16, Nv12, P010, Rgb8, Rgb16, Rgba8, Rgba16, Rgba16F, Rgba32F, Yuv420P8,
+            Yuv420P10, Yuv420P12, Yuv422P8, Yuv422P10, Yuv422P12, Yuv444P8, Yuv444P10, Yuv444P12,
+        };
         const P420: [PlaneLayout; 3] = [LUMA, chroma(1, 1, 1), chroma(1, 1, 1)];
         const P422: [PlaneLayout; 3] = [LUMA, chroma(1, 1, 0), chroma(1, 1, 0)];
         const P444: [PlaneLayout; 3] = [LUMA, chroma(1, 0, 0), chroma(1, 0, 0)];
@@ -150,14 +197,13 @@ impl PixelFormat {
 
     /// Size of `plane` in sample positions for a `width` × `height` frame. Subsampled planes
     /// round up, as FFmpeg does for odd sizes.
+    #[must_use]
     pub fn plane_size(self, plane: usize, width: u32, height: u32) -> Option<(u32, u32)> {
-        let layout = self.planes().get(plane)?;
-        let w = width.div_ceil(1 << layout.shift_x);
-        let h = height.div_ceil(1 << layout.shift_y);
-        Some((w, h))
+        Some(self.planes().get(plane)?.size(width, height))
     }
 
     /// Smallest valid stride in bytes for `plane` of a frame `width` pixels wide.
+    #[must_use]
     pub fn min_stride(self, plane: usize, width: u32) -> Option<usize> {
         let layout = self.planes().get(plane)?;
         let (w, _) = self.plane_size(plane, width, 1)?;

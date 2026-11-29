@@ -10,7 +10,7 @@ pub mod delta_e;
 pub mod display;
 pub mod flip;
 pub mod inspect;
-#[allow(unsafe_code)]
+#[cfg_attr(target_os = "linux", expect(unsafe_code, reason = "DMA-BUF import through wgpu-hal (D-15)"))]
 pub mod interop;
 pub mod maps;
 pub mod metrics;

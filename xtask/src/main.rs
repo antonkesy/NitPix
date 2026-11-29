@@ -1,6 +1,7 @@
 //! `cargo xtask`: build and test automation for NitPix.
 //!
 //! - `ci`: the GitHub CI checks, run locally.
+//! - `lint`: the static checks of `ci` alone (formatting, clippy, rustdoc, MSRV, repository).
 //! - `fetch-ffmpeg`: download the pinned FFmpeg build into `.ffmpeg/`.
 //! - `gen-testdata`: regenerate the test corpus in `testdata/`.
 //! - `win-test`: cross-build the test suite for Windows, run it on the Windows test machine over
@@ -9,11 +10,15 @@
 //!
 //! `win-test` and `win-deploy` read the machine from `.cargo/xtask.toml` (see `.cargo/xtask.toml.example`).
 
+#![forbid(unsafe_code)]
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "xtask reports its progress on the terminal")]
+
 mod ci;
 mod config;
 mod ffmpeg;
 mod flip_images;
 mod gen_testdata;
+mod lint;
 mod package;
 mod remote;
 mod tools;
@@ -26,11 +31,19 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
-  ci [--no-deny] [--any-adapter] [--windows] [--cross | --no-cross]
-      Run the CI checks locally: fmt, clippy -D warnings, build, test (GPU tests
-      on the software adapter unless --any-adapter) and cargo deny. On Linux,
-      clippy also runs for Windows through cargo-xwin when it's installed
-      (--cross requires it, --no-cross skips it). --windows also runs win-test.
+  ci [--no-deny] [--any-adapter] [--coverage] [--windows] [--cross | --no-cross]
+     [lint options]
+      Run the CI checks locally: lint, build, test (GPU tests on the software
+      adapter unless --any-adapter; through cargo-llvm-cov with --coverage,
+      writing <target>/llvm-cov/lcov.info) and cargo deny. On Linux, clippy also
+      runs for Windows through cargo-xwin when it's installed (--cross requires
+      it, --no-cross skips it). --windows also runs win-test.
+  lint [--no-repo-checks] [--msrv | --no-msrv]
+      The static checks: cargo fmt, clippy -D warnings (workspace, and
+      nitpix-core without features), rustdoc -D warnings, cargo check with the
+      MSRV toolchain when rustup has it (--msrv requires it), and the repository
+      checks: typos, taplo, cargo-shear, shellcheck, the justfile format,
+      actionlint, zizmor, and nixfmt/statix/deadnix when installed.
   fetch-ffmpeg [--target windows|linux]
       Download the pinned FFmpeg build (checksum-verified) into .ffmpeg/host,
       or .ffmpeg/win64 for cross builds. Builds find .ffmpeg/host through
@@ -63,6 +76,7 @@ fn main() -> Result<()> {
     let rest: Vec<String> = args.collect();
     match command.as_deref() {
         Some("ci") => ci::run(&rest),
+        Some("lint") => lint::run(&rest),
         Some("fetch-ffmpeg") => ffmpeg::run(&rest),
         Some("fetch-flip-images") => flip_images::run(&rest),
         Some("package") => package::run(&rest),

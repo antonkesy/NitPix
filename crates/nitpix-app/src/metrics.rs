@@ -11,7 +11,7 @@ use nitpix_media::{OpenOptions, VmafOptions};
 use nitpix_metrics::Psnr;
 
 use crate::job::{JobEvent, JobSettings, JobSource, run};
-pub use crate::job::{Kernels, Roi, SlotMetrics};
+pub(crate) use crate::job::{Kernels, Roi, SlotMetrics};
 use crate::session::Session;
 
 struct Job {
@@ -25,7 +25,8 @@ impl Drop for Job {
     }
 }
 
-pub struct Metrics {
+#[expect(clippy::struct_excessive_bools, reason = "one switch per metric")]
+pub(crate) struct Metrics {
     pub enabled: bool,
     pub vmaf: bool,
     /// MS-SSIM and FLIP cost most of the GPU time; they can be switched off.
@@ -48,7 +49,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn new(kernels: Option<Arc<Kernels>>) -> Self {
+    pub(crate) fn new(kernels: Option<Arc<Kernels>>) -> Self {
         Self {
             enabled: true,
             vmaf: false,
@@ -68,12 +69,12 @@ impl Metrics {
         }
     }
 
-    pub fn running(&self) -> bool {
+    pub(crate) const fn running(&self) -> bool {
         self.job.is_some() && self.done < self.total
     }
 
     /// Starts, restarts or stops the job to match the session, and takes in new results.
-    pub fn update(&mut self, session: &Session, ctx: &egui::Context) {
+    pub(crate) fn update(&mut self, session: &Session, ctx: &egui::Context) {
         let ready = session.slots.len() >= 2 && session.slots.iter().all(|s| s.timing.is_some());
         let key = (self.enabled && ready && self.kernels.is_some()).then(|| JobSettings {
             reference: session.reference,
@@ -99,7 +100,7 @@ impl Metrics {
                 for r in &mut self.results {
                     r.frames = vec![None; self.total];
                 }
-                self.job = Some(start(session, key, kernels.clone(), ctx.clone()));
+                self.job = Some(start(session, key, Arc::clone(kernels), ctx.clone()));
             }
             self.key = key;
         }
@@ -115,36 +116,41 @@ fn start(session: &Session, key: &JobSettings, kernels: Arc<Kernels>, ctx: egui:
         .slots
         .iter()
         .enumerate()
-        .map(|(slot, s)| JobSource {
-            slot,
-            path: s.path.clone(),
-            // The copy path: metrics need the decoded samples on the CPU.
-            options: OpenOptions { zero_copy: false, ..s.options.clone() },
-            timing: s.timing.clone().expect("checked by the caller"),
-            color: s.color_override(),
+        // The caller checked that every slot has its timing.
+        .filter_map(|(slot, s)| {
+            Some(JobSource {
+                slot,
+                path: s.path.clone(),
+                // The copy path: metrics need the decoded samples on the CPU.
+                options: OpenOptions { zero_copy: false, ..s.options },
+                timing: s.timing.clone()?,
+                color: s.color_override(),
+            })
         })
         .collect();
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, events) = unbounded();
-    let (key, stop) = (key.clone(), cancel.clone());
-    std::thread::Builder::new()
-        .name("metrics".into())
-        .spawn(move || {
-            let send = |e| {
-                let _ = tx.send(e);
-                ctx.request_repaint();
-            };
-            if let Err(message) = run(&sources, &key, &kernels, &stop, &send) {
-                tracing::warn!("metrics: {message}");
-            }
-        })
-        .expect("spawning the metrics thread");
+    let (key, stop) = (key.clone(), Arc::clone(&cancel));
+    // If no thread starts, `tx` is dropped with the closure and the job ends with no results.
+    let spawned = std::thread::Builder::new().name("metrics".into()).spawn(move || {
+        let send = |e| {
+            // The panel stops listening when the job is dropped.
+            drop(tx.send(e));
+            ctx.request_repaint();
+        };
+        if let Err(message) = run(&sources, &key, &kernels, &stop, &send) {
+            tracing::warn!("metrics: {message}");
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!("starting the metrics thread: {e}");
+    }
     Job { cancel, events }
 }
 
 /// The frame metric values the panel and graph show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub(crate) enum Kind {
     PsnrY,
     PsnrAvg,
     Ssim,
@@ -157,77 +163,77 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
-        Kind::PsnrY,
-        Kind::PsnrAvg,
-        Kind::Ssim,
-        Kind::MsSsim,
-        Kind::Flip,
-        Kind::DeltaE,
-        Kind::Vmaf,
-        Kind::Cambi,
-        Kind::Xpsnr,
+    pub(crate) const ALL: [Self; 9] = [
+        Self::PsnrY,
+        Self::PsnrAvg,
+        Self::Ssim,
+        Self::MsSsim,
+        Self::Flip,
+        Self::DeltaE,
+        Self::Vmaf,
+        Self::Cambi,
+        Self::Xpsnr,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            Kind::PsnrY => "PSNR (first component)",
-            Kind::PsnrAvg => "PSNR (all components)",
-            Kind::Ssim => "SSIM (All)",
-            Kind::MsSsim => "MS-SSIM",
-            Kind::Flip => "FLIP (mean, lower is better)",
-            Kind::DeltaE => "ΔE (CIEDE2000, or ITP for HDR; lower is better)",
-            Kind::Vmaf => "VMAF",
-            Kind::Cambi => "CAMBI (banding, lower is better)",
-            Kind::Xpsnr => "XPSNR (first component)",
+            Self::PsnrY => "PSNR (first component)",
+            Self::PsnrAvg => "PSNR (all components)",
+            Self::Ssim => "SSIM (All)",
+            Self::MsSsim => "MS-SSIM",
+            Self::Flip => "FLIP (mean, lower is better)",
+            Self::DeltaE => "ΔE (CIEDE2000, or ITP for HDR; lower is better)",
+            Self::Vmaf => "VMAF",
+            Self::Cambi => "CAMBI (banding, lower is better)",
+            Self::Xpsnr => "XPSNR (first component)",
         }
     }
 
     /// The name in exported files.
-    pub fn key(self) -> &'static str {
+    pub(crate) const fn key(self) -> &'static str {
         match self {
-            Kind::PsnrY => "psnr",
-            Kind::PsnrAvg => "psnr_avg",
-            Kind::Ssim => "ssim",
-            Kind::MsSsim => "ms_ssim",
-            Kind::Flip => "flip",
-            Kind::DeltaE => "delta_e",
-            Kind::Vmaf => "vmaf",
-            Kind::Cambi => "cambi",
-            Kind::Xpsnr => "xpsnr",
+            Self::PsnrY => "psnr",
+            Self::PsnrAvg => "psnr_avg",
+            Self::Ssim => "ssim",
+            Self::MsSsim => "ms_ssim",
+            Self::Flip => "flip",
+            Self::DeltaE => "delta_e",
+            Self::Vmaf => "vmaf",
+            Self::Cambi => "cambi",
+            Self::Xpsnr => "xpsnr",
         }
     }
 
-    pub fn short(self) -> &'static str {
+    pub(crate) const fn short(self) -> &'static str {
         match self {
-            Kind::PsnrY => "PSNR",
-            Kind::PsnrAvg => "PSNR avg",
-            Kind::Ssim => "SSIM",
-            Kind::MsSsim => "MS-SSIM",
-            Kind::Flip => "FLIP",
-            Kind::DeltaE => "ΔE",
-            Kind::Vmaf => "VMAF",
-            Kind::Cambi => "CAMBI",
-            Kind::Xpsnr => "XPSNR",
+            Self::PsnrY => "PSNR",
+            Self::PsnrAvg => "PSNR avg",
+            Self::Ssim => "SSIM",
+            Self::MsSsim => "MS-SSIM",
+            Self::Flip => "FLIP",
+            Self::DeltaE => "ΔE",
+            Self::Vmaf => "VMAF",
+            Self::Cambi => "CAMBI",
+            Self::Xpsnr => "XPSNR",
         }
     }
 
     /// The value for reference frame `n`, if computed.
-    pub fn value(self, m: &SlotMetrics, n: usize) -> Option<f64> {
+    pub(crate) fn value(self, m: &SlotMetrics, n: usize) -> Option<f64> {
         match self {
-            Kind::Vmaf => m.vmaf.as_ref()?.as_ref().ok()?.frames.get(n).copied(),
-            Kind::Cambi => m.vmaf.as_ref()?.as_ref().ok()?.cambi.as_ref()?.get(n).copied(),
-            Kind::Xpsnr => m.xpsnr.as_ref()?.as_ref().ok()?.get(n).map(|f| f.planes[0]),
+            Self::Vmaf => m.vmaf.as_ref()?.as_ref().ok()?.frames.get(n).copied(),
+            Self::Cambi => m.vmaf.as_ref()?.as_ref().ok()?.cambi.as_ref()?.get(n).copied(),
+            Self::Xpsnr => m.xpsnr.as_ref()?.as_ref().ok()?.get(n).map(|f| f.planes[0]),
             _ => {
                 let f = m.frames.get(n)?.as_ref()?;
                 match self {
-                    Kind::PsnrY => Some(f.psnr.psnr(0)),
-                    Kind::PsnrAvg => Some(f.psnr.psnr_avg()),
-                    Kind::Ssim => Some(f.ssim.all()),
-                    Kind::MsSsim => f.ms_ssim,
-                    Kind::Flip => f.flip,
-                    Kind::DeltaE => f.delta_e.map(|d| d.1),
-                    Kind::Vmaf | Kind::Cambi | Kind::Xpsnr => unreachable!(),
+                    Self::PsnrY => Some(f.psnr.psnr(0)),
+                    Self::PsnrAvg => Some(f.psnr.psnr_avg()),
+                    Self::Ssim => Some(f.ssim.all()),
+                    Self::MsSsim => f.ms_ssim,
+                    Self::Flip => f.flip,
+                    Self::DeltaE => f.delta_e.map(|d| d.1),
+                    Self::Vmaf | Self::Cambi | Self::Xpsnr => unreachable!(),
                 }
             }
         }
@@ -235,7 +241,7 @@ impl Kind {
 
     /// Average, min and max over the computed frames. PSNR averages come from the mean MSE
     /// (D-24); min and max are per frame.
-    pub fn summary(self, m: &SlotMetrics) -> Option<(f64, f64, f64)> {
+    pub(crate) fn summary(self, m: &SlotMetrics) -> Option<(f64, f64, f64)> {
         let values: Vec<f64> = (0..m.frames.len().max(self.vmaf_len(m))).filter_map(|n| self.value(m, n)).collect();
         if values.is_empty() {
             return None;
@@ -244,22 +250,22 @@ impl Kind {
         let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let psnr: Vec<Psnr> = m.frames.iter().flatten().map(|f| f.psnr.clone()).collect();
         let mean = match self {
-            Kind::PsnrY => Psnr::mean(&psnr)?.psnr(0),
-            Kind::PsnrAvg => Psnr::mean(&psnr)?.psnr_avg(),
-            Kind::Vmaf => m.vmaf.as_ref()?.as_ref().ok()?.mean,
+            Self::PsnrY => Psnr::mean(&psnr)?.psnr(0),
+            Self::PsnrAvg => Psnr::mean(&psnr)?.psnr_avg(),
+            Self::Vmaf => m.vmaf.as_ref()?.as_ref().ok()?.mean,
             _ => values.iter().sum::<f64>() / values.len() as f64,
         };
         Some((mean, min, max))
     }
 
     /// FLIP, ΔE and CAMBI are errors (lower is better); the others are qualities.
-    pub fn higher_is_better(self) -> bool {
-        !matches!(self, Kind::Flip | Kind::DeltaE | Kind::Cambi)
+    pub(crate) const fn higher_is_better(self) -> bool {
+        !matches!(self, Self::Flip | Self::DeltaE | Self::Cambi)
     }
 
     /// The `count` worst frames as (reference frame, value), worst first (R-50). Ties keep frame
     /// order; frames without a value are left out.
-    pub fn worst(self, m: &SlotMetrics, count: usize) -> Vec<(usize, f64)> {
+    pub(crate) fn worst(self, m: &SlotMetrics, count: usize) -> Vec<(usize, f64)> {
         let mut values: Vec<(usize, f64)> = (0..m.frames.len().max(self.vmaf_len(m)))
             .filter_map(|n| self.value(m, n).filter(|v| !v.is_nan()).map(|v| (n, v)))
             .collect();
@@ -273,35 +279,36 @@ impl Kind {
     }
 
     /// How many frames a metric computed at the end of the job has.
-    fn vmaf_len(self, m: &SlotMetrics) -> usize {
+    const fn vmaf_len(self, m: &SlotMetrics) -> usize {
         match (self, &m.vmaf, &m.xpsnr) {
-            (Kind::Vmaf | Kind::Cambi, Some(Ok(v)), _) => v.frames.len(),
-            (Kind::Xpsnr, _, Some(Ok(x))) => x.len(),
+            (Self::Vmaf | Self::Cambi, Some(Ok(v)), _) => v.frames.len(),
+            (Self::Xpsnr, _, Some(Ok(x))) => x.len(),
             _ => 0,
         }
     }
 
     /// The value as shown: dB with two decimals, scores with four (VMAF two), "∞" for
     /// identical frames (D-25).
-    pub fn format(self, v: f64) -> String {
+    pub(crate) fn format(self, v: f64) -> String {
         if v.is_infinite() {
             return "∞".into();
         }
         match self {
-            Kind::PsnrY | Kind::PsnrAvg | Kind::Xpsnr => format!("{v:.2} dB"),
-            Kind::Vmaf => format!("{v:.2}"),
-            Kind::DeltaE | Kind::Cambi => format!("{v:.3}"),
+            Self::PsnrY | Self::PsnrAvg | Self::Xpsnr => format!("{v:.2} dB"),
+            Self::Vmaf => format!("{v:.2}"),
+            Self::DeltaE | Self::Cambi => format!("{v:.3}"),
             _ => format!("{v:.4}"),
         }
     }
 }
 
 /// Frames listed as the worst per source (R-50).
-pub const WORST: usize = 10;
+pub(crate) const WORST: usize = 10;
 
 /// The Metrics section of the side panel: switches, region, progress, per-source values and the
 /// worst frames. Returns a reference frame to go to.
-pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) -> Option<usize> {
+#[expect(clippy::too_many_lines, reason = "the panel's sections top to bottom")]
+pub(crate) fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) -> Option<usize> {
     if metrics.kernels.is_none() {
         ui.weak("Metrics need a GPU device.");
         return None;
@@ -404,19 +411,16 @@ pub fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) -> 
                     ui.label("");
                     ui.label("");
                 } else {
-                    let current = frame.and_then(|n| kind.value(m, n)).map_or("…".into(), |v| kind.format(v));
+                    let current = frame.and_then(|n| kind.value(m, n)).map_or_else(|| "…".into(), |v| kind.format(v));
                     ui.monospace(current);
-                    match kind.summary(m) {
-                        Some((mean, min, max)) => {
-                            ui.monospace(kind.format(mean));
-                            ui.monospace(kind.format(min));
-                            ui.monospace(kind.format(max));
-                        }
-                        None => {
-                            ui.label("");
-                            ui.label("");
-                            ui.label("");
-                        }
+                    if let Some((mean, min, max)) = kind.summary(m) {
+                        ui.monospace(kind.format(mean));
+                        ui.monospace(kind.format(min));
+                        ui.monospace(kind.format(max));
+                    } else {
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
                     }
                 }
                 ui.end_row();
@@ -477,7 +481,7 @@ fn roi_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Session) {
 }
 
 /// R-20: the per-frame graph of one metric for every source; a click seeks there.
-pub fn graph_ui(ui: &mut egui::Ui, metrics: &Metrics, session: &mut Session, kind: &mut Kind) {
+pub(crate) fn graph_ui(ui: &mut egui::Ui, metrics: &Metrics, session: &mut Session, kind: &mut Kind) {
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("graph metric").selected_text(kind.label()).show_ui(ui, |ui| {
             for k in Kind::ALL {
@@ -499,7 +503,7 @@ pub fn graph_ui(ui: &mut egui::Ui, metrics: &Metrics, session: &mut Session, kin
             let len = m.frames.len().max(kind.vmaf_len(m));
             let points =
                 (0..len).filter_map(|n| kind.value(m, n).filter(|v| v.is_finite()).map(|v| [n as f64, v])).collect();
-            (format!("{} {}", i + 1, session.slots.get(i).map_or(String::new(), |s| s.name())), points)
+            (format!("{} {}", i + 1, session.slots.get(i).map_or(String::new(), super::slot::Slot::name)), points)
         })
         .collect();
     let response = egui_plot::Plot::new("metric graph")
@@ -517,12 +521,12 @@ pub fn graph_ui(ui: &mut egui::Ui, metrics: &Metrics, session: &mut Session, kin
         });
     if let Some(point) = response.inner {
         let last = session.reference_frame_count().saturating_sub(1);
-        session.seek_frame((point.x.round().max(0.0) as usize).min(last));
+        session.seek_frame(crate::numeric::round_clamped(point.x, last));
     }
 }
 
 /// Logs each source's averages, for scripted checks.
-pub fn log_summary(metrics: &Metrics, session: &Session) {
+pub(crate) fn log_summary(metrics: &Metrics, session: &Session) {
     for (i, m) in metrics.results.iter().enumerate() {
         if i == session.reference {
             continue;

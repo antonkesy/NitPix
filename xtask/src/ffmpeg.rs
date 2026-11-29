@@ -20,9 +20,9 @@ use crate::tools::{require, run as run_cmd, workspace_root};
 const LAYOUT: &str = "3";
 
 /// BtbN's month-end autobuilds are kept long-term; dailies disappear after about two weeks.
-pub const RELEASE: &str = "autobuild-2026-10-31-12-59";
-pub const BUILD: &str = "ffmpeg-n8.1.3-27-g8dca1586f4";
-pub const VERSION: &str = "8.1.3";
+pub(crate) const RELEASE: &str = "autobuild-2026-10-31-12-59";
+pub(crate) const BUILD: &str = "ffmpeg-n8.1.3-27-g8dca1586f4";
+pub(crate) const VERSION: &str = "8.1.3";
 
 struct Pin {
     suffix: &'static str,
@@ -39,17 +39,17 @@ const WIN64: Pin = Pin {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Platform {
+pub(crate) enum Platform {
     Linux64,
     Win64,
 }
 
 impl Platform {
-    pub fn host() -> Self {
+    pub(crate) const fn host() -> Self {
         if cfg!(windows) { Self::Win64 } else { Self::Linux64 }
     }
 
-    fn pin(self) -> &'static Pin {
+    const fn pin(self) -> &'static Pin {
         match self {
             Self::Linux64 => &LINUX64,
             Self::Win64 => &WIN64,
@@ -58,7 +58,7 @@ impl Platform {
 }
 
 /// Where the build for `platform` lives when fetched for `as_host` (host builds go to `host/`).
-pub fn install_dir(platform: Platform, as_host: bool) -> PathBuf {
+pub(crate) fn install_dir(platform: Platform, as_host: bool) -> PathBuf {
     let root = workspace_root().join(".ffmpeg");
     match (as_host, platform) {
         (true, _) => root.join("host"),
@@ -67,7 +67,7 @@ pub fn install_dir(platform: Platform, as_host: bool) -> PathBuf {
     }
 }
 
-pub fn run(args: &[String]) -> Result<()> {
+pub(crate) fn run(args: &[String]) -> Result<()> {
     let platform = match args {
         [] => Platform::host(),
         [flag, target] if flag == "--target" && target == "windows" => Platform::Win64,
@@ -80,7 +80,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 /// Downloads and unpacks the build unless the stamp file says it is already there.
-pub fn fetch(platform: Platform, as_host: bool) -> Result<PathBuf> {
+pub(crate) fn fetch(platform: Platform, as_host: bool) -> Result<PathBuf> {
     let pin = platform.pin();
     let file = format!("{BUILD}-{}", pin.suffix);
     let dest = install_dir(platform, as_host);
@@ -116,7 +116,7 @@ pub fn fetch(platform: Platform, as_host: bool) -> Result<PathBuf> {
         std::fs::remove_dir_all(&unpack)?;
     }
     std::fs::create_dir_all(&unpack)?;
-    if file.ends_with(".zip") && !cfg!(windows) {
+    if Path::new(&file).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && !cfg!(windows) {
         // GNU tar can't read zip; Windows' tar.exe (bsdtar) can.
         require("unzip", "install unzip")?;
         run_cmd(Command::new("unzip").arg("-q").arg(&archive).arg("-d").arg(&unpack))?;

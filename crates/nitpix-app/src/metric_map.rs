@@ -46,14 +46,14 @@ struct Key {
 
 impl Key {
     /// The same map for other frames: kept on screen while the new one is computed.
-    fn same_pair(&self, other: &Key) -> bool {
+    fn same_pair(&self, other: &Self) -> bool {
         self.mode == other.mode && self.a.id == other.a.id && self.b.id == other.b.id
     }
 }
 
 type Outcome = (Key, Result<MetricMap, String>);
 
-pub struct MapWorker {
+pub(crate) struct MapWorker {
     requests: Option<Sender<Key>>,
     results: Receiver<Outcome>,
     /// The map last asked for.
@@ -63,36 +63,38 @@ pub struct MapWorker {
 }
 
 /// What the difference view draws.
-pub struct ShownMap {
+pub(crate) struct ShownMap {
     pub map: Option<Arc<MetricMap>>,
     /// "Computing…" or why there is no map.
     pub note: Option<String>,
 }
 
 impl MapWorker {
-    pub fn new(kernels: Option<Arc<Kernels>>, ctx: &egui::Context) -> Self {
+    pub(crate) fn new(kernels: Option<Arc<Kernels>>, ctx: &egui::Context) -> Self {
         let (results_tx, results) = unbounded();
-        let requests = kernels.map(|kernels| {
+        let requests = kernels.and_then(|kernels| {
             let (tx, rx) = unbounded();
             let ctx = ctx.clone();
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("metric map".into())
                 .spawn(move || work(&rx, &results_tx, &kernels, &ctx))
-                .expect("spawning the metric map thread");
-            tx
+                .inspect_err(|e| tracing::error!("starting the metric map thread: {e}"));
+            // Without the thread, maps are unavailable as without a GPU.
+            spawned.ok().map(|_| tx)
         });
         Self { requests, results, wanted: None, current: None }
     }
 
     /// Asks for the map the views need now, takes in finished ones and says what to draw.
-    pub fn update(&mut self, session: &Session) -> Option<ShownMap> {
+    pub(crate) fn update(&mut self, session: &Session) -> Option<ShownMap> {
         while let Ok((key, result)) = self.results.try_recv() {
             self.current = Some((key, result.map(Arc::new)));
         }
         let wanted = wanted(session);
         if wanted != self.wanted {
             if let (Some(key), Some(tx)) = (&wanted, &self.requests) {
-                let _ = tx.send(key.clone());
+                // The thread only ends with this worker.
+                drop(tx.send(key.clone()));
             }
             self.wanted = wanted;
         }
@@ -102,12 +104,13 @@ impl MapWorker {
         }
         Some(match &self.current {
             Some((key, result)) if key == wanted => match result {
-                Ok(map) => ShownMap { map: Some(map.clone()), note: None },
+                Ok(map) => ShownMap { map: Some(Arc::clone(map)), note: None },
                 Err(e) => ShownMap { map: None, note: Some(e.clone()) },
             },
-            Some((key, Ok(map))) if key.same_pair(wanted) => {
-                ShownMap { map: Some(map.clone()), note: Some(format!("Map of frame {}, computing…", key.a.frame)) }
-            }
+            Some((key, Ok(map))) if key.same_pair(wanted) => ShownMap {
+                map: Some(Arc::clone(map)),
+                note: Some(format!("Map of frame {}, computing…", key.a.frame)),
+            },
             _ => ShownMap { map: None, note: Some("Computing the map…".to_owned()) },
         })
     }
@@ -123,7 +126,7 @@ fn wanted(session: &Session) -> Option<Key> {
         Some(Side {
             id: slot.id,
             path: slot.path.clone(),
-            options: OpenOptions { zero_copy: false, ..slot.options.clone() },
+            options: OpenOptions { zero_copy: false, ..slot.options },
             color: slot.color_override(),
             frame: slot.shown.as_ref()?.frame.meta.number,
         })
@@ -142,10 +145,12 @@ fn work(requests: &Receiver<Key>, results: &Sender<Outcome>, kernels: &Kernels, 
         }
         let mut frame = |side: &Side| -> Result<nitpix_core::Frame, String> {
             if sources.get(&side.id).is_none_or(|(p, _)| *p != side.path) {
-                let source = Source::open(&side.path, side.options.clone()).map_err(|e| e.to_string())?;
+                let source = Source::open(&side.path, side.options).map_err(|e| e.to_string())?;
                 sources.insert(side.id, (side.path.clone(), source));
             }
-            let (_, source) = sources.get_mut(&side.id).expect("inserted above");
+            let Some((_, source)) = sources.get_mut(&side.id) else {
+                return Err("the source was closed".into());
+            };
             source.frame(side.frame).map(|f| f.frame).map_err(|e| e.to_string())
         };
         let result = (|| -> Result<MetricMap, String> {
@@ -153,26 +158,27 @@ fn work(requests: &Receiver<Key>, results: &Sender<Outcome>, kernels: &Kernels, 
             if (a.width, a.height) != (b.width, b.height) {
                 return Err("The map needs equal sizes".to_owned());
             }
-            match key.mode {
-                DiffMode::SsimMap => {
-                    let ca = components(&a).map_err(|e| e.to_string())?;
-                    let cb = components(&b).map_err(|e| e.to_string())?;
-                    let (ga, gb) = (kernels.metrics.upload(&ca), kernels.metrics.upload(&cb));
-                    kernels.metrics.ssim_map(&ga, &gb).map_err(|e| e.to_string())
-                }
-                _ => {
-                    // As the metrics job: the display path's linear light, in BT.709 (D-78).
-                    let linear = |f: &nitpix_core::Frame, color: &ColorOverride| {
-                        let display = converter
-                            .convert(f, &color.apply(f.color))
-                            .ok_or_else(|| "This format can't be shown".to_owned())?;
-                        let rgb = kernels.flip.from_working(&display.working_view, f.width, f.height);
-                        Ok::<_, String>((rgb, display.conversion.is_hdr()))
-                    };
-                    let ((ra, hdr), (rb, _)) = (linear(&a, &key.a.color)?, linear(&b, &key.b.color)?);
-                    let exposures = hdr.then(|| Exposures::of(&kernels.flip.download(&ra)));
-                    Ok(kernels.flip.map(&ra, &rb, flip::default_ppd(), exposures))
-                }
+            if key.mode == DiffMode::SsimMap {
+                let ca = components(&a).map_err(|e| e.to_string())?;
+                let cb = components(&b).map_err(|e| e.to_string())?;
+                let (ga, gb) = (kernels.metrics.upload(&ca), kernels.metrics.upload(&cb));
+                kernels.metrics.ssim_map(&ga, &gb).map_err(|e| e.to_string())
+            } else {
+                // As the metrics job: the display path's linear light, in BT.709 (D-78).
+                let linear = |f: &nitpix_core::Frame, color: &ColorOverride| {
+                    let display = converter
+                        .convert(f, color.apply(f.color))
+                        .ok_or_else(|| "This format can't be shown".to_owned())?;
+                    let rgb = kernels.flip.rgb_from_working(&display.working_view, f.width, f.height);
+                    Ok::<_, String>((rgb, display.conversion.is_hdr()))
+                };
+                let ((ra, hdr), (rb, _)) = (linear(&a, &key.a.color)?, linear(&b, &key.b.color)?);
+                let exposures = if hdr {
+                    Some(Exposures::of(&kernels.flip.download(&ra).map_err(|e| e.to_string())?))
+                } else {
+                    None
+                };
+                Ok(kernels.flip.map(&ra, &rb, flip::default_ppd(), exposures))
             }
         })();
         if results.send((key, result)).is_err() {

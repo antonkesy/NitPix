@@ -32,11 +32,11 @@ const FORMATS: &[(PixelFormat, &str)] = &[
     (PixelFormat::Rgba16, "rgba64le"),
 ];
 
-pub fn is_raw(path: &Path) -> bool {
+pub(crate) fn is_raw(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| RAW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-pub struct RawDialog {
+pub(crate) struct RawDialog {
     pub path: PathBuf,
     width: u32,
     height: u32,
@@ -45,14 +45,14 @@ pub struct RawDialog {
     fps_den: i64,
 }
 
-pub enum DialogResult {
+pub(crate) enum DialogResult {
     Open(PathBuf, RawVideoOptions),
     Cancel,
 }
 
 impl RawDialog {
     /// Pre-fills the fields from the file name, e.g. `clip_1920x1080_yuv420p10le_25.yuv`.
-    pub fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         let guess = guess(&path);
         Self {
             width: guess.width.unwrap_or(1920),
@@ -64,7 +64,7 @@ impl RawDialog {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context) -> Option<DialogResult> {
+    pub(crate) fn ui(&mut self, ctx: &egui::Context) -> Option<DialogResult> {
         let mut result = None;
         egui::Window::new("Open raw video").collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(self.path.display().to_string());
@@ -95,12 +95,15 @@ impl RawDialog {
                 ui.label(format!("{frames:.2} frames in the file at this size"));
             }
             ui.horizontal(|ui| {
-                if ui.button("Open").clicked() {
+                // The rate fields keep the denominator at 1 or more.
+                if ui.button("Open").clicked()
+                    && let Some(frame_rate) = Rational::new(self.fps_num, self.fps_den)
+                {
                     let options = RawVideoOptions {
                         width: self.width,
                         height: self.height,
                         pixel_format: self.format,
-                        frame_rate: Rational::new(self.fps_num, self.fps_den).expect("den >= 1"),
+                        frame_rate,
                     };
                     result = Some(DialogResult::Open(self.path.clone(), options));
                 }

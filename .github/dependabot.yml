@@ -1,0 +1,23 @@
+# Monthly update PRs: GitHub Actions (keeps the commit pins in the workflows current) and Cargo.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # A week for a bad release to be noticed and yanked first.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    # A week for a bad release to be noticed and yanked first.
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]

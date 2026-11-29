@@ -2,7 +2,7 @@
 //! shows (R-38). Same math, same order of operations, in f32.
 
 use nitpix_core::colorimetry::linearize;
-use nitpix_core::{Frame, PixelFormat, f16_to_f32};
+use nitpix_core::{Frame, PixelFormat, Plane, f16_to_f32};
 
 use super::DisplayConversion;
 
@@ -17,12 +17,14 @@ pub struct PixelColor {
     pub linear: [f32; 3],
     /// Relative linear light in BT.2020: what the `working` texture holds.
     pub working: [f32; 3],
+    /// Alpha, 1.0 for formats without it.
     pub alpha: f32,
 }
 
-/// Converts pixel (x, y) like `to_working.wgsl`.
-pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) -> PixelColor {
-    let planes = frame.cpu_planes().expect("CPU frame");
+/// Converts pixel (x, y) like `to_working.wgsl`; `None` for frames without CPU planes.
+#[must_use]
+pub fn pixel(frame: &Frame, conversion: DisplayConversion, x: usize, y: usize) -> Option<PixelColor> {
+    let planes = frame.cpu_planes()?;
     let format = frame.format;
     let (sx, sy) = format.planes().get(1).map_or((0, 0), |c| (c.shift_x, c.shift_y));
     let msb_shift = if format == PixelFormat::P010 { 6 } else { 0 };
@@ -51,7 +53,7 @@ pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) 
     let (cx, cy) = (x >> sx, y >> sy);
     let (encoded, alpha, codes) = match format {
         PixelFormat::Rgba16F | PixelFormat::Rgba32F => {
-            let c = float_rgba(frame, x, y);
+            let c = float_rgba(frame.format, &planes[0], x, y);
             ([c[0], c[1], c[2]], c[3], c)
         }
         PixelFormat::Rgb8 | PixelFormat::Rgba8 | PixelFormat::Rgb16 | PixelFormat::Rgba16 => {
@@ -75,14 +77,13 @@ pub fn pixel(frame: &Frame, conversion: &DisplayConversion, x: usize, y: usize) 
     };
     let linear = linearize(conversion.transfer, encoded, conversion.luminance_weights());
     let working = conversion.to_working().apply(linear);
-    PixelColor { codes, encoded, linear, working, alpha }
+    Some(PixelColor { codes, encoded, linear, working, alpha })
 }
 
-fn float_rgba(frame: &Frame, x: usize, y: usize) -> [f32; 4] {
-    let plane = &frame.cpu_planes().unwrap()[0];
+fn float_rgba(format: PixelFormat, plane: &Plane, x: usize, y: usize) -> [f32; 4] {
     let d = plane.data();
     let base = y * plane.stride();
-    match frame.format {
+    match format {
         PixelFormat::Rgba16F => std::array::from_fn(|i| {
             let o = base + (x * 4 + i) * 2;
             f16_to_f32(u16::from_le_bytes([d[o], d[o + 1]]))

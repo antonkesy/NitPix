@@ -4,6 +4,8 @@
 //! default QP offsets (I < P < B); no vectors in I frames, past references in P frames and
 //! future ones in B frames (D-89).
 
+#![expect(clippy::expect_used, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 
 use nitpix_core::QpScale;
@@ -32,7 +34,7 @@ fn r_49_h264_qp_and_motion_vectors() {
 
         let qp = data.qp.as_ref().expect("H.264 exports QP");
         assert_eq!(qp.scale, QpScale::H264);
-        assert_eq!(qp.blocks.len() as u32, mb_cols * mb_rows, "frame {n}: one QP per macroblock");
+        assert_eq!(qp.blocks.len(), (mb_cols * mb_rows) as usize, "frame {n}: one QP per macroblock");
         let mut covered = vec![false; (mb_cols * mb_rows) as usize];
         for b in &qp.blocks {
             assert_eq!((b.w, b.h), (16, 16));

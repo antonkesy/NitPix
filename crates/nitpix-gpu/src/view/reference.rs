@@ -1,10 +1,19 @@
 //! CPU reference for `shaders/view.wgsl` (rule 9).
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::while_float,
+    reason = "mirrors the shader's i32 and f32 arithmetic step for step"
+)]
+
 use nitpix_core::colorimetry::{srgb_eotf, srgb_oetf, tone_map};
 
 use super::{Channel, DiffMode, DisplaySettings, ViewLayer, working_to_display};
 
 /// A source's two textures as the view shader sees them, one `[f32; 4]` per pixel.
+#[derive(Debug)]
 pub struct Textures<'a> {
     /// Relative linear BT.2020 light and alpha.
     pub working: &'a [[f32; 4]],
@@ -40,11 +49,17 @@ pub fn display(working: [f32; 4], codes: [f32; 4], settings: &DisplaySettings) -
 }
 
 /// A metric map as the view shader sees it (see `crate::maps::MetricMap`).
+#[derive(Debug)]
 pub struct MapValues<'a> {
+    /// `width × height` values, row by row.
     pub values: &'a [f32],
+    /// Width in values.
     pub width: u32,
+    /// Height in values.
     pub height: u32,
+    /// Source pixels per map value.
     pub scale: f32,
+    /// Source position of the first value's center.
     pub offset: f32,
 }
 
@@ -60,6 +75,7 @@ impl MapValues<'_> {
 }
 
 /// Blue for negative, black for zero, red for positive, for −1..1.
+#[must_use]
 pub fn diverging(v: f32) -> [f32; 3] {
     [v.clamp(0.0, 1.0), 0.0, (-v).clamp(0.0, 1.0)]
 }
@@ -79,6 +95,7 @@ fn texel_difference(a: [f32; 3], b: [f32; 3], mode: DiffMode) -> [f32; 3] {
 }
 
 /// Black, red, yellow, white for 0..1.
+#[must_use]
 pub fn heat(v: f32) -> [f32; 3] {
     let t = v.clamp(0.0, 1.0) * 3.0;
     [t.clamp(0.0, 1.0), (t - 1.0).clamp(0.0, 1.0), (t - 2.0).clamp(0.0, 1.0)]
@@ -86,10 +103,11 @@ pub fn heat(v: f32) -> [f32; 3] {
 
 /// The color the view shader writes at framebuffer pixel center `pos`, or `None` where it
 /// discards. `other` is the second source of a difference layer.
+#[must_use]
 pub fn shade(
-    textures: &Textures,
-    other: Option<&Textures>,
-    map: Option<&MapValues>,
+    textures: &Textures<'_>,
+    other: Option<&Textures<'_>>,
+    map: Option<&MapValues<'_>>,
     layer: &ViewLayer,
     pos: [f32; 2],
     srgb_target: bool,
@@ -199,6 +217,9 @@ fn finish(color: &mut [f32; 4], layer: &ViewLayer, pos: [f32; 2], src: [f32; 2],
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
     use crate::view::HalfPlane;
 
@@ -256,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "a channel view repeats the same value exactly")]
     fn r_14_channels() {
         let px = [[0.2, 0.5, 0.8, 0.25]; 4];
         let codes = [[0.1, 0.3, 0.7, 0.25]; 4];
@@ -269,6 +291,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "the composited result is opaque exactly")]
     fn r_01_alpha_over_checkerboard() {
         let half = [[1.0, 1.0, 1.0, 0.5]; 1];
         let t = Textures { working: &half, codes: &half };

@@ -34,6 +34,7 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 
 ### D-17 · Pre-approved dependencies · Accepted (`libloading` superseded by D-71)
 - **Update (D-71):** `libloading` was only for plugins and is no longer pre-approved.
+- **Update (D-99):** the code-quality tools (cargo-shear, cargo-llvm-cov, typos, taplo, shellcheck, actionlint, zizmor, nixfmt, statix, deadnix) are pre-approved too.
 - **Context:** The architecture already relies on crates the stack table didn't list, so rule 7 would have stopped work for an approval each time.
 - **Decision:** Pre-approved: `ash`, `windows`, `bytemuck`, `criterion` (dev), `toml` (xtask), `libloading` (M9), and the tools `cargo-deny` and `cargo-about`. Anything else still needs asking.
 
@@ -638,3 +639,27 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
 ### D-98 · FFmpeg libraries are direct dependencies of the binary and its tests · Default
 - **Context:** DT_RUNPATH (D-44) only reaches a binary's direct dependencies. The binary's unit-test harness doesn't run the startup version check, so the linker dropped the unused FFmpeg libraries. libavcodec's own dependency on libswresample then couldn't be found.
 - **Decision:** the app's build script links every FFmpeg library with `--no-as-needed`, so the binary and its test harness both depend on all of them directly.
+
+## Code quality
+
+### D-99 · Strict lints and code-quality checks · Default
+- **Context:** CI ran rustfmt, clippy's default lints and cargo-deny. Nothing checked docs, TOML, scripts, workflows, spelling, unused dependencies, the MSRV or coverage, and nothing kept unwraps and panics out of the app.
+- **Decision:** `cargo xtask lint` (and `just lint`) runs every static check; `cargo xtask ci` runs it first.
+  - **Rust lints** are set once in the workspace `Cargo.toml` (`[workspace.lints]`) and `clippy.toml`:
+    - clippy's `pedantic`, `nursery` and `cargo` groups, the extra rustc lints (`unreachable_pub`, `missing_docs`, `missing_debug_implementations`, `rust_2018_idioms`, …), the rustdoc lints, and about 50 restriction lints picked one by one;
+    - the safety lints are `deny`; the rest `warn`, and CI denies every warning;
+    - allowed workspace-wide, each with its reason in `Cargo.toml`: `suboptimal_flops`, `cast_precision_loss`, `redundant_pub_crate`, `multiple_crate_versions`, `many_single_char_names` and `similar_names`.
+  - **No `unwrap`, `expect` or `panic!` outside tests.** Failures become errors (`?`, `let … else`); a poisoned lock is taken over; a thread that can't be started is reported as an error. Test code may panic: `clippy.toml` allows it in `#[test]` functions, and integration-test helpers say so in one file-level `#![expect]`.
+  - **Suppressions are `#[expect(…, reason = "…")]`**, never a bare `#[allow]`, on the smallest item. The exceptions are inner `#![allow]`s where the lint differs between toolchains or test files (float compares in tests, the shared GPU test helpers).
+  - **Casts:**
+    - lossy casts use `TryFrom` or a helper that states the bound once (`nitpix_core::colorimetry::unit_to_u8`, `nitpix-app/src/numeric.rs`, `c_flag` and `dim` in `nitpix-media::ffmpeg`);
+    - code that mirrors a shader's integer arithmetic (the CPU references, rule 9) expects the cast lints with that reason.
+  - **Unsafe:** one operation per `unsafe` block, each with its own `// SAFETY:` comment (D-15).
+  - **Other checks:**
+    - rustdoc with `-D warnings`;
+    - clippy on nitpix-core alone (without `serde`);
+    - `cargo check` with the `rust-version` toolchain (GitHub installs it; locally it runs when rustup has it);
+    - typos, taplo (TOML format, sorted dependency tables), cargo-shear, shellcheck (`scripts/`), `just --fmt`, actionlint and zizmor (workflow security: pinned actions, read-only permissions, no caches in the release workflow);
+    - nixfmt, statix and deadnix on `flake.nix` when installed.
+  - **Coverage:** `cargo xtask ci --coverage` runs the tests through cargo-llvm-cov and writes `lcov.info`; GitHub uploads it as an artifact. `just coverage` writes an HTML report. There is no threshold.
+  - **Tools:** cargo-shear, cargo-llvm-cov, typos, taplo, shellcheck, actionlint, zizmor, nixfmt, statix and deadnix join the pre-approved tools (D-17). The Nix devShell has them all; GitHub installs them with `taiki-e/install-action`. Dependabot keeps the pinned actions and the Cargo dependencies current.

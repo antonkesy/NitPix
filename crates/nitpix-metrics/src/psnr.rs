@@ -6,19 +6,29 @@ use crate::{Component, MetricError, check_pair, weights};
 /// Squared-error statistics of one frame pair, per component.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Psnr {
+    /// One entry per component, in component order.
     pub components: Vec<ComponentMse>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Squared-error statistics of one component.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ComponentMse {
+    /// Component name (Y, U, V or R, G, B).
     pub name: &'static str,
+    /// Mean squared error in code values.
     pub mse: f64,
+    /// Largest code value.
     pub max: u32,
     /// Share of all samples (FFmpeg's plane weight).
     pub weight: f64,
 }
 
 impl Psnr {
+    /// The statistics of a frame pair.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_pair`].
     pub fn compute(reference: &[Component], distorted: &[Component]) -> Result<Self, MetricError> {
         check_pair(reference, distorted)?;
         let weights = weights(reference);
@@ -43,17 +53,20 @@ impl Psnr {
     }
 
     /// PSNR of component `i` in dB; +∞ for identical samples (D-25).
+    #[must_use]
     pub fn psnr(&self, i: usize) -> f64 {
         let c = &self.components[i];
         psnr(c.mse, f64::from(c.max))
     }
 
     /// MSE over all samples: the components' MSE weighted by their share of samples.
+    #[must_use]
     pub fn mse_avg(&self) -> f64 {
         self.components.iter().map(|c| c.mse * c.weight).sum()
     }
 
     /// PSNR over all samples, with the peak weighted the same way.
+    #[must_use]
     pub fn psnr_avg(&self) -> f64 {
         let max: f64 = self.components.iter().map(|c| f64::from(c.max) * c.weight).sum();
         psnr(self.mse_avg(), max)
@@ -61,35 +74,37 @@ impl Psnr {
 
     /// The average over frames: from the mean MSE, as FFmpeg computes it, not the mean of the
     /// per-frame PSNR (D-24). `None` for no frames.
-    pub fn mean(frames: &[Psnr]) -> Option<Psnr> {
+    #[must_use]
+    pub fn mean(frames: &[Self]) -> Option<Self> {
         let first = frames.first()?;
         let n = frames.len() as f64;
         let components = first
             .components
             .iter()
             .enumerate()
-            .map(|(i, c)| ComponentMse {
-                mse: frames.iter().map(|f| f.components[i].mse).sum::<f64>() / n,
-                ..c.clone()
-            })
+            .map(|(i, c)| ComponentMse { mse: frames.iter().map(|f| f.components[i].mse).sum::<f64>() / n, ..*c })
             .collect();
-        Some(Psnr { components })
+        Some(Self { components })
     }
 }
 
 /// `10 · log10(max² / mse)`.
+#[must_use]
 pub fn psnr(mse: f64, max: f64) -> f64 {
     if mse == 0.0 { f64::INFINITY } else { 10.0 * (max * max / mse).log10() }
 }
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     fn comp(name: &'static str, samples: Vec<u16>, max: u32) -> Component {
         Component {
             name,
-            width: samples.len() as u32,
+            width: u32::try_from(samples.len()).unwrap(),
             height: 1,
             max,
             samples,

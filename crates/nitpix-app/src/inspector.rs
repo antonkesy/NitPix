@@ -6,11 +6,12 @@ use eframe::egui;
 use nitpix_core::{PixelFormat, PlaneSample, Sample};
 use nitpix_gpu::inspect::{Inspection, inspect, neighbourhood};
 
+use crate::numeric::floor_u32;
 use crate::session::Session;
 use crate::views::{Hover, source_at};
 
 /// Inspector settings that live between frames.
-pub struct InspectorState {
+pub(crate) struct InspectorState {
     /// Neighbourhood grid size: 0 (off), 5 or 9.
     pub grid: u32,
     /// Plane shown in the grid.
@@ -23,7 +24,8 @@ impl Default for InspectorState {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, state: &mut InspectorState) {
+#[expect(clippy::too_many_lines, reason = "the inspector's sections top to bottom")]
+pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, state: &mut InspectorState) {
     ui.horizontal(|ui| match session.pin {
         Some(p) => {
             ui.label(format!("Pinned at {:.1}, {:.1}", p[0], p[1]));
@@ -48,7 +50,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, stat
             }
         }
     });
-    let position = session.pin.map(|p| egui::vec2(p[0], p[1])).or(hover.map(|h| h.reference));
+    let position = session.pin.map(|p| egui::vec2(p[0], p[1])).or_else(|| hover.map(|h| h.reference));
     let (Some(position), Some(reference_size)) = (position, session.reference_size()) else {
         ui.weak("Hover over an image to inspect its pixels.");
         return;
@@ -66,7 +68,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover>, stat
                 return None;
             }
             let settings = session.display_settings(i);
-            inspect(&frame.frame, &shown.display.conversion, &settings, s.x as u32, s.y as u32)
+            inspect(&frame.frame, shown.display.conversion, &settings, floor_u32(s.x), floor_u32(s.y))
         })
         .collect();
     let reference = inspections.get(session.reference).cloned().flatten();
@@ -167,7 +169,7 @@ fn difference(a: &Inspection, reference: &Inspection, same_format: bool) -> Stri
     parts.join(", ")
 }
 
-fn plane_name(format: PixelFormat, plane: usize) -> &'static str {
+const fn plane_name(format: PixelFormat, plane: usize) -> &'static str {
     match (format.is_yuv(), format.planes().len(), plane) {
         (true, 2, 1) => "UV",
         (true, _, 0) => "Y",
@@ -189,12 +191,9 @@ fn values(format: PixelFormat, sample: &PlaneSample) -> String {
             Sample::Float(f) => format!("{f:.5}"),
         })
         .collect();
-    let mut text = numbers.join(" ");
+    let text = numbers.join(" ");
     let layout = format.planes()[sample.plane];
-    if layout.shift_x > 0 || layout.shift_y > 0 {
-        text += &format!("  @ {}, {}", sample.x, sample.y);
-    }
-    text
+    if layout.shift_x > 0 || layout.shift_y > 0 { format!("{text}  @ {}, {}", sample.x, sample.y) } else { text }
 }
 
 #[cfg(test)]

@@ -27,9 +27,10 @@ use crate::slot::{ColorOverride, Gpu};
 use crate::views::{self, Hover, ViewsState};
 
 /// The window background. Shown wherever no panel or image paints over it.
-pub const CLEAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x38);
+pub(crate) const CLEAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x38);
 
-pub struct Settings {
+#[expect(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
+pub(crate) struct Settings {
     /// Close after this many frames (scripted window checks, D-42).
     pub exit_after_frames: Option<u64>,
     pub software_decode: bool,
@@ -91,13 +92,13 @@ enum FileKind {
 }
 
 impl FileKind {
-    fn title(self) -> &'static str {
+    const fn title(self) -> &'static str {
         match self {
-            FileKind::OpenSession => "Open session",
-            FileKind::SaveSession => "Save session",
-            FileKind::Screenshot => "Save screenshot (PNG)",
-            FileKind::Metrics => "Export metrics (.csv or .json)",
-            FileKind::Frames => "Export the shown frames (a folder)",
+            Self::OpenSession => "Open session",
+            Self::SaveSession => "Save session",
+            Self::Screenshot => "Save screenshot (PNG)",
+            Self::Metrics => "Export metrics (.csv or .json)",
+            Self::Frames => "Export the shown frames (a folder)",
         }
     }
 }
@@ -108,7 +109,7 @@ struct FileDialog {
     path: String,
 }
 
-pub struct NitPixApp {
+pub(crate) struct NitPixApp {
     gpu: Option<Gpu>,
     adapter: String,
     ffmpeg: String,
@@ -152,7 +153,7 @@ pub struct NitPixApp {
 }
 
 impl NitPixApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, ffmpeg: String) -> Self {
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>, settings: Settings, ffmpeg: String) -> Self {
         let mut zero_copy = false;
         let (gpu, adapter) = match &cc.wgpu_render_state {
             Some(rs) => {
@@ -376,7 +377,7 @@ impl NitPixApp {
     fn file(&mut self, kind: FileKind, path: PathBuf, ctx: &egui::Context) {
         let result = match kind {
             FileKind::OpenSession => SessionFile::load(&path).map(|file| {
-                self.restore(file, ctx);
+                self.restore(&file, ctx);
                 format!("Opened {}", path.display())
             }),
             FileKind::SaveSession => SessionFile::capture(&self.session, &self.metrics)
@@ -393,11 +394,15 @@ impl NitPixApp {
                 let (items, skipped) = self.frame_items();
                 let tx = self.exported.0.clone();
                 let ctx = ctx.clone();
-                frame_export::start(gpu, path, items, move |result| {
-                    let _ = tx.send(result.map(|files| (files, skipped)));
+                let started = frame_export::start(gpu, path, items, move |result| {
+                    // The app is closing if the receiver is gone.
+                    drop(tx.send(result.map(|files| (files, skipped))));
                     ctx.request_repaint();
                 });
-                return;
+                match started {
+                    Ok(()) => return,
+                    Err(e) => Err(anyhow::anyhow!("starting the frame export: {e}")),
+                }
             }
         };
         self.report(result.map_err(|e| format!("{e:#}")));
@@ -422,12 +427,12 @@ impl NitPixApp {
                 continue;
             };
             let number = shown.frame.meta.number;
-            let mut stem = slot.path.file_stem().map_or("source".into(), |s| s.to_string_lossy().into_owned());
+            let mut stem = slot.path.file_stem().map_or_else(|| "source".into(), |s| s.to_string_lossy().into_owned());
             // A sequence pattern's `%04d` doesn't belong in a file name.
-            if let Some(start) = stem.find('%')
-                && let Some(end) = stem[start..].find('d')
+            if let Some((before, rest)) = stem.split_once('%')
+                && let Some((_, after)) = rest.split_once('d')
             {
-                stem.replace_range(start..=start + end, "");
+                stem = format!("{before}{after}");
             }
             // The region is in reference pixels: it applies to sources of the reference's size.
             let region = self.metrics.roi.filter(|_| slot.size() == s.reference_size());
@@ -444,17 +449,18 @@ impl NitPixApp {
     }
 
     /// Asks egui for a screenshot; the views' part is saved as PNG when it arrives (R-22).
-    fn screenshot(&mut self, path: PathBuf, ctx: &egui::Context) {
+    fn screenshot(&self, path: PathBuf, ctx: &egui::Context) {
         self.capture(path, self.views_rect, ctx);
     }
 
     /// Saves the part of the window inside `rect` (points) as PNG once egui delivers it.
-    fn capture(&mut self, path: PathBuf, rect: egui::Rect, ctx: &egui::Context) {
+    fn capture(&self, path: PathBuf, rect: egui::Rect, ctx: &egui::Context) {
         let rect = rect * ctx.pixels_per_point();
         let (tx, repaint) = (self.screenshots.0.clone(), ctx.clone());
         let callback = egui::ScreenshotCallback::new(move |image| {
             let result = export::save_png(&image, rect, &path).map(|()| path).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(result);
+            // The app is closing if the receiver is gone.
+            drop(tx.send(result));
             repaint.request_repaint();
         });
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
@@ -462,7 +468,7 @@ impl NitPixApp {
 
     /// Replaces the session with a saved one (R-23). Offsets and the timeline position are
     /// applied once the sources have opened.
-    fn restore(&mut self, file: SessionFile, ctx: &egui::Context) {
+    fn restore(&mut self, file: &SessionFile, ctx: &egui::Context) {
         self.session = Session::default();
         self.settings.layout = None;
         for (i, source) in file.sources.iter().enumerate() {
@@ -646,7 +652,7 @@ impl NitPixApp {
                     ui.label(format!("Zero-copy: {zero_copy}"));
                     ui.label(format!(
                         "Downloaded: {:.1} MiB",
-                        nitpix_media::downloaded_bytes() as f64 / (1 << 20) as f64
+                        nitpix_media::downloaded_bytes() as f64 / f64::from(1 << 20)
                     ));
                 });
             });
@@ -755,7 +761,12 @@ impl NitPixApp {
                 let slot = &s.slots[i];
                 let detail = slot.info.as_ref().map_or(String::new(), |info| {
                     let v = &info.video;
-                    format!("{}×{}, {:.3} fps", v.width, v.height, v.avg_frame_rate.map_or(0.0, |r| r.as_f64()))
+                    format!(
+                        "{}×{}, {:.3} fps",
+                        v.width,
+                        v.height,
+                        v.avg_frame_rate.map_or(0.0, nitpix_core::Rational::as_f64)
+                    )
                 });
                 ui.label(slot.name()).on_hover_text(detail);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -783,15 +794,17 @@ impl NitPixApp {
                     ui.add(egui::DragValue::new(&mut slot.align.offset[0]).speed(0.25).prefix("x "));
                     ui.add(egui::DragValue::new(&mut slot.align.offset[1]).speed(0.25).prefix("y "));
                     if ui.small_button("Reset").clicked() {
-                        slot.align = Default::default();
+                        slot.align = crate::slot::Align::default();
                     }
                     // Image sequences play at a rate the user sets (R-54).
                     if slot.info.as_ref().is_some_and(|info| info.container == "sequence") {
-                        let rate = slot.options.sequence_rate.map_or(24.0, |r| r.as_f64());
+                        let rate = slot.options.sequence_rate.map_or(24.0, nitpix_core::Rational::as_f64);
                         let mut fps = rate;
                         ui.label("Rate");
                         let edit = ui.add(egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.1).suffix(" fps"));
-                        if edit.on_hover_text("Frames per second of the image sequence").changed() && fps != rate {
+                        if edit.on_hover_text("Frames per second of the image sequence").changed()
+                            && (fps - rate).abs() > f64::EPSILON
+                        {
                             new_rate = Some((i, fps));
                         }
                     }
@@ -813,8 +826,8 @@ impl NitPixApp {
         }
         if let (Some((i, fps)), Some(gpu)) = (new_rate, self.gpu.clone()) {
             // Thousandths of a frame per second, so 23.976 stays exact enough.
-            let rate = nitpix_core::Rational::new((fps * 1000.0).round() as i64, 1000);
-            self.session.reopen(i, |old| OpenOptions { sequence_rate: rate, ..old.clone() }, &gpu, ui.ctx());
+            let rate = nitpix_core::Rational::new(thousandths(fps), 1000);
+            self.session.reopen(i, |old| OpenOptions { sequence_rate: rate, ..*old }, &gpu, ui.ctx());
         }
     }
 
@@ -857,7 +870,7 @@ impl NitPixApp {
                     .selected_text(label(speed))
                     .show_ui(ui, |ui| {
                         for v in session::SPEEDS {
-                            if ui.selectable_label(v == speed, label(v)).clicked() {
+                            if ui.selectable_label(v.to_bits() == speed.to_bits(), label(v)).clicked() {
                                 s.set_speed(v);
                             }
                         }
@@ -878,8 +891,8 @@ impl NitPixApp {
                 }
                 let label = format!(
                     "Loop A–B ({}–{})",
-                    s.loop_a.map_or("start".into(), |a| format!("{a:.2}s")),
-                    s.loop_b.map_or("end".into(), |b| format!("{b:.2}s"))
+                    s.loop_a.map_or_else(|| "start".into(), |a| format!("{a:.2}s")),
+                    s.loop_b.map_or_else(|| "end".into(), |b| format!("{b:.2}s"))
                 );
                 if ui.checkbox(&mut s.looping, label).changed() && s.playing {
                     s.play();
@@ -890,12 +903,12 @@ impl NitPixApp {
                 }
                 ui.separator();
                 if ui.button("Fit").on_hover_text("Fit to the views (double-click an image)").clicked() {
-                    s.view = Default::default();
+                    s.view = SharedView::default();
                 }
                 if ui.button("1:1").on_hover_text("One reference pixel per screen pixel").clicked() {
                     s.view.zoom = Some(1.0);
                 }
-                ui.monospace(s.view.zoom.map_or("fit".to_owned(), |z| format!("{:.0}%", z * 100.0)));
+                ui.monospace(s.view.zoom.map_or_else(|| "fit".to_owned(), |z| format!("{:.0}%", z * 100.0)));
             });
             ui.add_space(2.0);
         });
@@ -920,6 +933,7 @@ impl NitPixApp {
 }
 
 impl eframe::App for NitPixApp {
+    #[expect(clippy::too_many_lines, reason = "the frame's steps in order: events, panels, views, scripted checks")]
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.frames == 0 {
@@ -936,11 +950,8 @@ impl eframe::App for NitPixApp {
         while let Ok(result) = self.exported.1.try_recv() {
             self.report(result.map(|(files, skipped)| {
                 let dir = files.first().and_then(|f| f.parent()).map_or(String::new(), |d| d.display().to_string());
-                let mut text = format!("Exported {} files to {dir}", files.len());
-                if !skipped.is_empty() {
-                    text += &format!(" (no frame yet: {})", skipped.join(", "));
-                }
-                text
+                let text = format!("Exported {} files to {dir}", files.len());
+                if skipped.is_empty() { text } else { format!("{text} (no frame yet: {})", skipped.join(", ")) }
             }));
         }
         self.keyboard(&ctx);
@@ -1133,11 +1144,17 @@ fn choice<T: Copy + PartialEq>(
 ) {
     let current = value
         .and_then(|v| options.iter().find(|(o, _)| *o == v))
-        .map_or(format!("{what}: file"), |(_, n)| (*n).to_owned());
+        .map_or_else(|| format!("{what}: file"), |(_, n)| (*n).to_owned());
     egui::ComboBox::from_id_salt(id).selected_text(current).show_ui(ui, |ui| {
         ui.selectable_value(value, None, "from file");
         for (option, name) in options {
             ui.selectable_value(value, Some(*option), *name);
         }
     });
+}
+
+/// `fps` in thousandths, for a sequence rate.
+#[expect(clippy::cast_possible_truncation, reason = "the rate field keeps fps between 1 and 240")]
+fn thousandths(fps: f64) -> i64 {
+    (fps * 1000.0).round() as i64
 }

@@ -4,6 +4,8 @@
 //! Tests run with software decoding so results don't depend on the machine; hardware decoding is
 //! checked separately with `NITPIX_EXPECT_HW_DECODE=1` ([HW]).
 
+#![expect(clippy::expect_used, clippy::panic, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 
 use nitpix_core::{PixelFormat, Rational};
@@ -30,11 +32,13 @@ fn testdata(name: &str) -> PathBuf {
 }
 
 fn options(name: &str, hw: HwDecode) -> OpenOptions {
-    let raw = name.ends_with(".yuv").then(|| RawVideoOptions {
-        width: 64,
-        height: 48,
-        pixel_format: PixelFormat::Yuv420P10,
-        frame_rate: Rational::new(25, 1).unwrap(),
+    let raw = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("yuv")).then(|| {
+        RawVideoOptions {
+            width: 64,
+            height: 48,
+            pixel_format: PixelFormat::Yuv420P10,
+            frame_rate: Rational::new(25, 1).unwrap(),
+        }
     });
     OpenOptions { hw, raw, ..Default::default() }
 }
@@ -106,7 +110,7 @@ fn r_11_frame_step_is_exact_in_both_directions() {
     for n in [59, 0, 23, 24, 25, 47, 1, 36, 12] {
         assert_eq!(adler32(&source.frame(n).unwrap()), expected[n], "jump to frame {n}");
     }
-    assert!(source.frame(count).is_err());
+    source.frame(count).unwrap_err();
 }
 
 #[test]
@@ -121,7 +125,7 @@ fn r_36_media_info_matches_ffprobe_streams() {
         assert_eq!(v.codec, stream["codec_name"].as_str().unwrap(), "{}", ctx("codec"));
         assert_eq!(v.profile.as_deref(), stream["profile"].as_str(), "{}", ctx("profile"));
         if let Some(level) = stream["level"].as_i64().filter(|&l| l != -99) {
-            assert_eq!(v.level, Some(level as i32), "{}", ctx("level"));
+            assert_eq!(v.level.map(i64::from), Some(level), "{}", ctx("level"));
         }
         assert_eq!(i64::from(v.width), stream["width"].as_i64().unwrap(), "{}", ctx("width"));
         assert_eq!(i64::from(v.height), stream["height"].as_i64().unwrap(), "{}", ctx("height"));
@@ -144,7 +148,7 @@ fn r_36_media_info_matches_ffprobe_streams() {
             let unset = if key == "chroma_location" { "unspecified" } else { "unknown" };
             assert_eq!(ours, stream[key].as_str().unwrap_or(unset), "{}", ctx(key));
         }
-        let rate = |r: Option<Rational>| r.map_or("0/0".to_owned(), |r| format!("{}/{}", r.num, r.den));
+        let rate = |r: Option<Rational>| r.map_or_else(|| "0/0".to_owned(), |r| format!("{}/{}", r.num, r.den));
         assert_eq!(rate(v.r_frame_rate), stream["r_frame_rate"].as_str().unwrap(), "{}", ctx("r_frame_rate"));
         assert_eq!(rate(v.avg_frame_rate), stream["avg_frame_rate"].as_str().unwrap(), "{}", ctx("avg_frame_rate"));
         assert_eq!(rate(Some(v.time_base)), stream["time_base"].as_str().unwrap(), "{}", ctx("time_base"));

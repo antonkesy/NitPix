@@ -11,10 +11,11 @@ use eframe::egui;
 use serde_json::{Value, json};
 
 use crate::metrics::{Kind, Metrics, SlotMetrics, WORST};
+use crate::numeric::round_clamped;
 use crate::session::Session;
 
 /// What the exports say about the sources: from the app's session, or the command line (R-53).
-pub struct ExportSources {
+pub(crate) struct ExportSources {
     /// The reference's slot.
     pub reference: usize,
     /// Per slot, its file.
@@ -24,7 +25,7 @@ pub struct ExportSources {
 }
 
 impl ExportSources {
-    pub fn of(session: &Session) -> Self {
+    pub(crate) fn of(session: &Session) -> Self {
         let times = session
             .reference()
             .and_then(|s| s.timing.as_ref())
@@ -82,7 +83,7 @@ fn time_of(sources: &ExportSources, n: usize) -> Option<f64> {
 }
 
 /// One row per reference frame and compared source.
-pub fn metrics_csv(metrics: &Metrics, sources: &ExportSources) -> String {
+pub(crate) fn metrics_csv(metrics: &Metrics, sources: &ExportSources) -> String {
     let names = component_names(metrics);
     let mut out = String::from("frame,time_s,source,file");
     for n in &names {
@@ -143,7 +144,7 @@ fn xpsnr_planes(m: &SlotMetrics, n: usize) -> Option<[f64; 3]> {
 
 /// Per compared source: averages (D-24), the worst frames per metric (R-50) and every frame's
 /// values.
-pub fn metrics_json(metrics: &Metrics, sources: &ExportSources) -> Value {
+pub(crate) fn metrics_json(metrics: &Metrics, sources: &ExportSources) -> Value {
     let named = |names: &[&str], values: Vec<Option<f64>>, total: (&str, Option<f64>)| {
         let mut map = serde_json::Map::new();
         for (n, v) in names.iter().zip(values) {
@@ -212,7 +213,7 @@ pub fn metrics_json(metrics: &Metrics, sources: &ExportSources) -> Value {
 }
 
 /// Writes the metrics as CSV or JSON, by the file extension.
-pub fn save_metrics(metrics: &Metrics, sources: &ExportSources, path: &Path) -> Result<()> {
+pub(crate) fn save_metrics(metrics: &Metrics, sources: &ExportSources, path: &Path) -> Result<()> {
     let text = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("csv") => metrics_csv(metrics, sources),
         Some("json") => serde_json::to_string_pretty(&metrics_json(metrics, sources))? + "\n",
@@ -222,20 +223,21 @@ pub fn save_metrics(metrics: &Metrics, sources: &ExportSources, path: &Path) -> 
 }
 
 /// Saves the part of a window screenshot inside `rect` (in physical pixels) as PNG.
-pub fn save_png(image: &egui::ColorImage, rect: egui::Rect, path: &Path) -> Result<()> {
+pub(crate) fn save_png(image: &egui::ColorImage, rect: egui::Rect, path: &Path) -> Result<()> {
     let [w, h] = image.size;
-    let x0 = (rect.min.x.round().max(0.0) as usize).min(w);
-    let y0 = (rect.min.y.round().max(0.0) as usize).min(h);
-    let x1 = (rect.max.x.round().max(0.0) as usize).min(w);
-    let y1 = (rect.max.y.round().max(0.0) as usize).min(h);
+    let x0 = round_clamped(f64::from(rect.min.x), w);
+    let y0 = round_clamped(f64::from(rect.min.y), h);
+    let x1 = round_clamped(f64::from(rect.max.x), w);
+    let y1 = round_clamped(f64::from(rect.max.y), h);
     if x1 <= x0 || y1 <= y0 {
         bail!("nothing to save: the views are empty");
     }
-    let mut out = image::RgbaImage::new((x1 - x0) as u32, (y1 - y0) as u32);
-    for (y, row) in (y0..y1).enumerate() {
-        for (x, col) in (x0..x1).enumerate() {
+    let size = |n: usize| u32::try_from(n).context("the screenshot is too large");
+    let mut out = image::RgbaImage::new(size(x1 - x0)?, size(y1 - y0)?);
+    for (y, row) in (0u32..).zip(y0..y1) {
+        for (x, col) in (0u32..).zip(x0..x1) {
             let c = image.pixels[row * w + col];
-            out.put_pixel(x as u32, y as u32, image::Rgba([c.r(), c.g(), c.b(), 255]));
+            out.put_pixel(x, y, image::Rgba([c.r(), c.g(), c.b(), 255]));
         }
     }
     out.save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {}", path.display()))
@@ -264,7 +266,7 @@ mod tests {
         let png = image::open(&path).unwrap().to_rgba8();
         assert_eq!(png.dimensions(), (2, 2));
         assert_eq!(png.get_pixel(0, 0).0, [10, 20, 30, 255]);
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -289,7 +291,7 @@ mod tests {
             flip: Some(0.25),
             delta_e: None,
         };
-        let mut metrics = crate::metrics::Metrics::new(None);
+        let mut metrics = Metrics::new(None);
         metrics.results = vec![
             SlotMetrics::default(),
             SlotMetrics { frames: vec![Some(frame(&a)), None, Some(frame(&b))], ..Default::default() },

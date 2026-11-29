@@ -15,29 +15,43 @@ pub const HDR_WHITE_NITS: f32 = 203.0;
 /// Nominal peak of HLG displays (BT.2100 reference: 1000 cd/m², system gamma 1.2).
 pub const HLG_PEAK_NITS: f32 = 1000.0;
 
+/// `v` in [0, 1] (clamped) as an 8-bit code value, rounded. NaN gives 0.
+#[must_use]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=255 first")]
+pub fn unit_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// A 3×3 matrix, row-major, applied to column vectors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mat3(pub [[f32; 3]; 3]);
 
 impl Mat3 {
-    pub const IDENTITY: Mat3 = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    /// The identity matrix.
+    pub const IDENTITY: Self = Self([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
 
+    /// `self · v`.
+    #[must_use]
     pub fn apply(&self, v: [f32; 3]) -> [f32; 3] {
         let m = &self.0;
         std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2])
     }
 
-    pub fn mul(&self, other: &Mat3) -> Mat3 {
+    /// The product `self · other`.
+    #[must_use]
+    pub fn mul(&self, other: &Self) -> Self {
         let (a, b) = (&self.0, &other.0);
-        Mat3(std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum())))
+        Self(std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum())))
     }
 
-    pub fn inverse(&self) -> Mat3 {
+    /// The inverse matrix (the matrices used here are never singular).
+    #[must_use]
+    pub fn inverse(&self) -> Self {
         let m = &self.0;
         let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
         let c = |r1: usize, c1: usize, r2: usize, c2: usize| m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1];
-        Mat3([
+        Self([
             [c(1, 1, 2, 2) / det, -c(0, 1, 2, 2) / det, c(0, 1, 1, 2) / det],
             [-c(1, 0, 2, 2) / det, c(0, 0, 2, 2) / det, -c(0, 0, 1, 2) / det],
             [c(1, 0, 2, 1) / det, -c(0, 0, 2, 1) / det, c(0, 0, 1, 1) / det],
@@ -46,7 +60,7 @@ impl Mat3 {
 }
 
 /// Chromaticities (x, y) of red, green, blue and white.
-fn chromaticities(p: Primaries) -> [[f32; 2]; 4] {
+const fn chromaticities(p: Primaries) -> [[f32; 2]; 4] {
     const D65: [f32; 2] = [0.3127, 0.3290];
     match p {
         Primaries::Bt601_625 => [[0.640, 0.330], [0.290, 0.600], [0.150, 0.060], D65],
@@ -60,6 +74,7 @@ fn chromaticities(p: Primaries) -> [[f32; 2]; 4] {
 }
 
 /// RGB (in `p`) to CIE XYZ, white mapping to Y = 1.
+#[must_use]
 pub fn rgb_to_xyz(p: Primaries) -> Mat3 {
     let [r, g, b, w] = chromaticities(p);
     let xyz = |c: [f32; 2]| [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]];
@@ -71,26 +86,31 @@ pub fn rgb_to_xyz(p: Primaries) -> Mat3 {
 
 /// Linear RGB in `from` primaries to linear RGB in `to` primaries (no chromatic adaptation; all
 /// primaries but DCI-P3 share D65).
+#[must_use]
 pub fn convert_primaries(from: Primaries, to: Primaries) -> Mat3 {
     rgb_to_xyz(to).inverse().mul(&rgb_to_xyz(from))
 }
 
 /// Luminance weights of linear RGB in `p` (the Y row of RGB→XYZ).
+#[must_use]
 pub fn luminance_weights(p: Primaries) -> [f32; 3] {
     rgb_to_xyz(p).0[1]
 }
 
 /// Whether the transfer is HDR (PQ or HLG): reference white 203 cd/m² and tone mapping.
-pub fn is_hdr(t: Transfer) -> bool {
+#[must_use]
+pub const fn is_hdr(t: Transfer) -> bool {
     matches!(t, Transfer::Pq | Transfer::Hlg)
 }
 
 /// cd/m² of relative 1.0 for this transfer.
-pub fn white_nits(t: Transfer) -> f32 {
+#[must_use]
+pub const fn white_nits(t: Transfer) -> f32 {
     if is_hdr(t) { HDR_WHITE_NITS } else { SDR_WHITE_NITS }
 }
 
 /// PQ (SMPTE ST 2084) EOTF: code value 0..1 to cd/m².
+#[must_use]
 pub fn pq_eotf(v: f32) -> f32 {
     const M1: f32 = 2610.0 / 16384.0;
     const M2: f32 = 2523.0 / 4096.0 * 128.0;
@@ -103,6 +123,7 @@ pub fn pq_eotf(v: f32) -> f32 {
 }
 
 /// HLG inverse OETF: code value 0..1 to scene-linear 0..1.
+#[must_use]
 pub fn hlg_inverse_oetf(v: f32) -> f32 {
     const A: f32 = 0.178_832_77;
     const B: f32 = 0.284_668_92;
@@ -112,17 +133,20 @@ pub fn hlg_inverse_oetf(v: f32) -> f32 {
 }
 
 /// sRGB EOTF (piecewise).
+#[must_use]
 pub fn srgb_eotf(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
 /// sRGB OETF: linear 0..1 to code value, for the display.
+#[must_use]
 pub fn srgb_oetf(l: f32) -> f32 {
     let l = l.clamp(0.0, 1.0);
     if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
 }
 
 /// Normalized code values (0..1) to relative linear light in the same primaries (D-62).
+///
 /// SDR BT.709 video uses the BT.1886 display EOTF (gamma 2.4); HLG applies its OOTF for a
 /// 1000 cd/m² display, which needs the luminance weights of the primaries.
 pub fn linearize(t: Transfer, rgb: [f32; 3], weights: [f32; 3]) -> [f32; 3] {
@@ -144,6 +168,7 @@ pub fn linearize(t: Transfer, rgb: [f32; 3], weights: [f32; 3]) -> [f32; 3] {
 }
 
 /// Extended Reinhard on max(R, G, B), keeping hue: `peak` (relative) maps to 1 (D-63).
+#[must_use]
 pub fn tone_map(rgb: [f32; 3], peak: f32) -> [f32; 3] {
     let m = rgb[0].max(rgb[1]).max(rgb[2]);
     if m <= 0.0 {
@@ -155,6 +180,9 @@ pub fn tone_map(rgb: [f32; 3], peak: f32) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     fn close(a: f32, b: f32, tol: f32) -> bool {

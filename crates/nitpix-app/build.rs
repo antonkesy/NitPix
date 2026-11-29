@@ -1,9 +1,9 @@
 //! How the app finds the FFmpeg shared libraries at runtime (D-02, D-44).
 //!
 //! - Linux: runpath to `$ORIGIN/lib` (release layout) and to the build-time FFmpeg lib directory
-//!   (development; left out for release archives, `NITPIX_PACKAGE`). It must be DT_RUNPATH, not DT_RPATH: only DT_RUNPATH lets `LD_LIBRARY_PATH`
+//!   (development; left out for release archives, `NITPIX_PACKAGE`). It must be `DT_RUNPATH`, not `DT_RPATH`: only `DT_RUNPATH` lets `LD_LIBRARY_PATH`
 //!   (set by `loader::prepare` for `NITPIX_FFMPEG_DIR`) take precedence. The app queries every
-//!   FFmpeg library's version at startup, so all of them are direct dependencies and DT_RUNPATH
+//!   FFmpeg library's version at startup, so all of them are direct dependencies and `DT_RUNPATH`
 //!   reaches them (D-44).
 //! - Windows (MSVC): the FFmpeg DLLs are delay-loaded, so `loader::prepare` can point the DLL
 //!   search at `<exe dir>\ffmpeg` or `NITPIX_FFMPEG_DIR` before the first FFmpeg call.

@@ -5,7 +5,7 @@ use eframe::egui::{self, Key, Modifiers};
 use crate::session::Layout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     PlayPause,
     NextFrame,
     PreviousFrame,
@@ -44,7 +44,7 @@ pub enum Action {
     ExportFrames,
 }
 
-pub struct Shortcut {
+pub(crate) struct Shortcut {
     pub key: Key,
     /// `Modifiers::COMMAND` means Ctrl (Cmd on macOS).
     pub modifiers: Modifiers,
@@ -64,7 +64,7 @@ const fn with(modifiers: Modifiers, key: Key, label: &'static str, action: Actio
 }
 
 /// Groups of the help overlay: (title, shortcuts).
-pub const GROUPS: &[(&str, &[Shortcut])] = &[
+pub(crate) const GROUPS: &[(&str, &[Shortcut])] = &[
     (
         "Playback",
         &[
@@ -138,7 +138,7 @@ pub const GROUPS: &[(&str, &[Shortcut])] = &[
 ];
 
 /// The actions whose keys were pressed this frame.
-pub fn pressed(input: &egui::InputState) -> Vec<Action> {
+pub(crate) fn pressed(input: &egui::InputState) -> Vec<Action> {
     GROUPS
         .iter()
         .flat_map(|(_, shortcuts)| shortcuts.iter())
@@ -148,7 +148,7 @@ pub fn pressed(input: &egui::InputState) -> Vec<Action> {
 }
 
 /// The help overlay: every shortcut by group.
-pub fn help(ctx: &egui::Context, open: &mut bool) {
+pub(crate) fn help(ctx: &egui::Context, open: &mut bool) {
     egui::Window::new("Keyboard shortcuts").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
         ui.columns(2, |columns| {
             for (i, (title, shortcuts)) in GROUPS.iter().enumerate() {

@@ -49,13 +49,16 @@ struct AVDRMFrameDescriptor {
 }
 
 /// The software format of a hardware frame's surfaces (NV12, P010, …).
+#[expect(clippy::cast_ptr_alignment, reason = "FFmpeg allocates these with av_malloc, aligned for any type")]
 pub(crate) fn surface_format(frame: &AVFrame) -> Option<ffi::AVPixelFormat> {
     let ctx = frame.hw_frames_ctx;
     if ctx.is_null() {
         return None;
     }
-    // SAFETY: a non-null hw_frames_ctx is an AVBufferRef wrapping an AVHWFramesContext.
-    Some(unsafe { (*((*ctx).data as *const ffi::AVHWFramesContext)).sw_format })
+    // SAFETY: a non-null hw_frames_ctx is a valid AVBufferRef.
+    let data = unsafe { (*ctx).data };
+    // SAFETY: the buffer of a hw_frames_ctx wraps an AVHWFramesContext.
+    Some(unsafe { (*data.cast::<ffi::AVHWFramesContext>()).sw_format })
 }
 
 /// Holds the surface and its DRM mapping alive.
@@ -66,6 +69,7 @@ struct Mapped {
 
 /// Maps a VAAPI frame (NV12 or P010) to one DMA-BUF per plane. Returns why if the frame can't
 /// be exported as plain single-plane layers (e.g. compressed surfaces with an aux plane, D-10).
+#[expect(clippy::cast_ptr_alignment, reason = "FFmpeg allocates these with av_malloc, aligned for any type")]
 pub(crate) fn export_dmabuf(surface: AVFrame) -> Result<(DmaBufFrame, PixelFormat), String> {
     let format = match surface_format(&surface) {
         Some(ffi::AV_PIX_FMT_NV12) => PixelFormat::Nv12,
@@ -76,18 +80,17 @@ pub(crate) fn export_dmabuf(surface: AVFrame) -> Result<(DmaBufFrame, PixelForma
         None => return Err("not a hardware frame".into()),
     };
     let mut drm = AVFrame::new();
-    // SAFETY: `drm` is a fresh frame we own; setting its format selects the mapping target, and
-    // av_hwframe_map only reads `surface` and fills `drm`.
-    let ret = unsafe {
-        (*drm.as_mut_ptr()).format = ffi::AV_PIX_FMT_DRM_PRIME;
-        ffi::av_hwframe_map(drm.as_mut_ptr(), surface.as_ptr(), ffi::AV_HWFRAME_MAP_READ as i32)
-    };
+    // SAFETY: `drm` is a fresh frame we own; setting its format selects the mapping target.
+    unsafe { (*drm.as_mut_ptr()).format = ffi::AV_PIX_FMT_DRM_PRIME };
+    // SAFETY: av_hwframe_map only reads `surface` and fills `drm`.
+    let ret =
+        unsafe { ffi::av_hwframe_map(drm.as_mut_ptr(), surface.as_ptr(), super::c_flag(ffi::AV_HWFRAME_MAP_READ)) };
     if ret < 0 {
         return Err(format!("mapping to DRM PRIME failed ({ret})"));
     }
     // SAFETY: after a successful map to DRM_PRIME, data[0] points to an AVDRMFrameDescriptor
     // that lives as long as `drm`.
-    let desc = unsafe { *(drm.data[0] as *const AVDRMFrameDescriptor) };
+    let desc = unsafe { *drm.data[0].cast::<AVDRMFrameDescriptor>() };
     let planes = layer_planes(&desc, format)?;
     let keepalive = Arc::new(Mutex::new(Mapped { _drm: drm, _surface: surface }));
     Ok((DmaBufFrame::new(planes, keepalive), format))
@@ -96,7 +99,7 @@ pub(crate) fn export_dmabuf(surface: AVFrame) -> Result<(DmaBufFrame, PixelForma
 /// One plane per layer (Y, then interleaved UV), each in a single object.
 fn layer_planes(desc: &AVDRMFrameDescriptor, format: PixelFormat) -> Result<Vec<DmaBufPlane>, String> {
     let expected = format.planes().len();
-    let layers = desc.nb_layers.max(0) as usize;
+    let layers = usize::try_from(desc.nb_layers).unwrap_or(0);
     if layers != expected {
         return Err(format!("{layers} DRM layers for {format}, expected {expected}"));
     }
@@ -109,14 +112,14 @@ fn layer_planes(desc: &AVDRMFrameDescriptor, format: PixelFormat) -> Result<Vec<
             let plane = layer.planes[0];
             let object = desc
                 .objects
-                .get(plane.object_index.max(0) as usize)
+                .get(usize::try_from(plane.object_index).unwrap_or(usize::MAX))
                 .filter(|_| plane.object_index < desc.nb_objects)
                 .ok_or("bad DRM object index")?;
             Ok(DmaBufPlane {
                 fd: Arc::new(dup(object.fd)?),
                 modifier: object.format_modifier,
-                offset: plane.offset as u64,
-                pitch: plane.pitch as u64,
+                offset: u64::try_from(plane.offset).map_err(|e| format!("plane offset: {e}"))?,
+                pitch: u64::try_from(plane.pitch).map_err(|e| format!("plane pitch: {e}"))?,
                 fourcc: layer.format,
             })
         })

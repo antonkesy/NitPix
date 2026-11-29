@@ -1,6 +1,8 @@
 //! `nitpix metrics`: the metrics job without a window (R-53, D-94). It opens the files, runs
 //! `crate::job` in the foreground and writes the same CSV or JSON as the app's export.
 
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "the command reports on the terminal")]
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -13,7 +15,7 @@ use crate::job::{JobSettings, JobSource, Kernels, Roi, SlotMetrics, run};
 use crate::metrics::{Kind, Metrics};
 use crate::slot::{ColorOverride, Gpu};
 
-pub const USAGE: &str = "usage: nitpix metrics REFERENCE DISTORTED [DISTORTED...] --out <file.csv|json>
+pub(crate) const USAGE: &str = "usage: nitpix metrics REFERENCE DISTORTED [DISTORTED...] --out <file.csv|json>
               [--metrics psnr,ssim,ms-ssim,flip,delta-e,vmaf,cambi,xpsnr] [--vmaf-model default|neg|4k]
               [--roi x,y,w,h] [--offset n[,n...]] [--software-decode]
   PSNR and SSIM are always computed; without --metrics also MS-SSIM, FLIP and ΔE.
@@ -27,6 +29,7 @@ struct Args {
     software_decode: bool,
 }
 
+#[expect(clippy::exit, reason = "--help prints the usage and ends")]
 fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args> {
     let mut args = args.peekable();
     let mut files = Vec::new();
@@ -110,7 +113,7 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args> {
 }
 
 /// Runs `nitpix metrics …`; returns whether every source was compared.
-pub fn metrics(args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool> {
+pub(crate) fn metrics(args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool> {
     let Args { files, out, mut settings, offsets, software_decode } = parse(args)?;
     // Tests in CI ask for the software adapter, as the GPU tests do.
     let software_only = std::env::var_os("NITPIX_REQUIRE_SOFTWARE_ADAPTER").is_some_and(|v| v == "1");
@@ -122,14 +125,14 @@ pub fn metrics(args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool> {
     }
     .context("no GPU adapter for the metric kernels")?;
     tracing::info!(adapter = %ctx.adapter.get_info().name, "metrics on the GPU");
-    let kernels = Kernels::new(&Gpu { device: ctx.device.clone(), queue: ctx.queue.clone() });
+    let kernels = Kernels::new(&Gpu { device: ctx.device.clone(), queue: ctx.queue });
 
     let hw = if software_decode { HwDecode::Off } else { HwDecode::Auto };
     let options = OpenOptions { hw, ..Default::default() };
     let mut sources = Vec::new();
     let mut reference_size = None;
     for (slot, path) in files.iter().enumerate() {
-        let source = AnySource::open(path, options.clone()).with_context(|| format!("opening {}", path.display()))?;
+        let source = AnySource::open(path, options).with_context(|| format!("opening {}", path.display()))?;
         let info = source.info();
         let duration = info.video.avg_frame_rate.map_or(1.0 / 25.0, |r| 1.0 / r.as_f64().max(1.0));
         let mut timing = source.index().timing(duration);
@@ -137,15 +140,9 @@ pub fn metrics(args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool> {
             timing.set_offset_frames(offsets.get(slot - 1).copied().unwrap_or(0));
         }
         reference_size.get_or_insert((info.video.width, info.video.height));
-        sources.push(JobSource {
-            slot,
-            path: path.clone(),
-            options: options.clone(),
-            timing,
-            color: ColorOverride::default(),
-        });
+        sources.push(JobSource { slot, path: path.clone(), options, timing, color: ColorOverride::default() });
     }
-    let (width, height) = reference_size.expect("at least two files");
+    let (width, height) = reference_size.context("no files")?;
     if let Some(roi) = settings.roi {
         settings.roi = Some(roi.snapped(width, height).context("the region is outside the frame")?);
     }
@@ -161,7 +158,7 @@ pub fn metrics(args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool> {
         // The sender moves into the job and closes when it returns, which ends the loop below.
         let job = scope.spawn(move || run(job_sources, job_settings, job_kernels, job_cancel, &|e| drop(tx.send(e))));
         let mut last = 0;
-        for event in rx.iter() {
+        for event in &rx {
             event.apply(&mut results, &mut done);
             if done >= last + 50 || done == total {
                 eprint!("\r{done} / {total} frames");
@@ -169,7 +166,7 @@ pub fn metrics(args: impl Iterator<Item = std::ffi::OsString>) -> Result<bool> {
             }
         }
         eprintln!();
-        job.join().expect("the metrics job panicked").map_err(|e| anyhow::anyhow!(e))
+        job.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)).map_err(|e| anyhow::anyhow!(e))
     })?;
     tracing::info!(frames = done, seconds = format!("{:.2}", started.elapsed().as_secs_f64()), "metrics done");
 

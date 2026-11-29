@@ -6,7 +6,7 @@
 #![deny(unsafe_code)]
 
 mod error;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "raw FFmpeg calls (D-15)")]
 pub mod ffmpeg;
 mod index;
 mod info;

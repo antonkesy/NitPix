@@ -1,0 +1,22 @@
+# Spell check (`typos`), run by `cargo xtask lint`.
+
+[files]
+extend-exclude = ["testdata/", "Cargo.lock", "*.webp"]
+
+[default.extend-words]
+# Content light level (MaxCLL), as FFmpeg and CTA-861.3 name it.
+cll = "cll"
+# typos splits "PNGs" into "PN" and "Gs".
+pn = "pn"
+# Loop variables over image rows.
+iy = "iy"
+# As in "mis-parses", "mis-compiles".
+mis = "mis"
+
+[default.extend-identifiers]
+# Base64 test vector in xtask/src/remote.rs.
+Zm8 = "Zm8"
+
+[type.rust.extend-words]
+# Test input of the base64 encoder.
+fo = "fo"

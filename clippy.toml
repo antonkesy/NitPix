@@ -1,0 +1,38 @@
+# Clippy settings for the workspace lints in Cargo.toml (D-99).
+
+# Tests may unwrap, expect, panic and print; non-test code may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+# Color coefficients (0.2126729) read better without separators in the fraction.
+unreadable-literal-lint-fractions = false
+# Nothing outside the workspace uses these crates' APIs.
+avoid-breaking-exported-api = false
+doc-valid-idents = [
+    "..",
+    "NitPix",
+    "JUnit",
+    "BtbN",
+    "MaxCLL",
+    "MaxFALL",
+    "FFmpeg",
+    "WGSL",
+    "VMAF",
+    "CAMBI",
+    "XPSNR",
+    "FLIP",
+    "NV12",
+    "P010",
+    "D3D11",
+    "D3D12",
+    "DirectX",
+    "VA-API",
+    "DMA-BUF",
+    "ICtCp",
+    "CIELAB",
+    "MS-SSIM",
+    "OpenEXR",
+    "SVT-AV1",
+]

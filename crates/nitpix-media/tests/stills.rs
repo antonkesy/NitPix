@@ -1,6 +1,8 @@
 //! R-01: still images load at native bit depth with alpha, matching FFmpeg's decode of the same
 //! file byte for byte, and work as one-frame sources next to video.
 
+#![expect(clippy::expect_used, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

@@ -36,8 +36,10 @@ type HwPayload = std::convert::Infallible;
 
 const SEEK_ATTEMPTS: usize = 4;
 
-#[derive(Clone, Debug)]
+/// How to open a source.
+#[derive(Clone, Copy, Debug)]
 pub struct OpenOptions {
+    /// Hardware decoding.
     pub hw: HwDecode,
     /// Set for headerless raw video (R-03).
     pub raw: Option<RawVideoOptions>,
@@ -68,10 +70,13 @@ impl Default for OpenOptions {
 /// A decoded frame with its metadata. Cloning shares the pixels.
 #[derive(Clone, Debug)]
 pub struct DecodedFrame {
+    /// The pixels.
     pub frame: Frame,
+    /// Timestamps, picture type and side data.
     pub meta: FrameMeta,
 }
 
+/// A video file opened for exact, random access to its frames (R-02, D-19).
 pub struct Source {
     path: PathBuf,
     options: OpenOptions,
@@ -88,9 +93,24 @@ pub struct Source {
     cache: FrameCache,
 }
 
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("path", &self.path)
+            .field("frames", &self.index.len())
+            .field("next", &self.next)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Source {
     /// Opens a file, builds its frame index and decodes the first frame. This reads the whole
     /// file once, so call it off the UI thread (rule 5).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Open`], [`Error::NoVideoStream`] or a decoding error when the file can't be
+    /// opened, indexed or its first frame decoded.
     pub fn open(path: &Path, options: OpenOptions) -> Result<Self, Error> {
         let started = Instant::now();
         let demuxer = Demuxer::open(path, options.raw.as_ref())?;
@@ -99,12 +119,11 @@ impl Source {
         let time_base = demuxer.time_base();
 
         let mut scanner = Demuxer::open(path, options.raw.as_ref())?;
-        let index = match FrameIndex::from_packets(&scanner.scan_packets()?, time_base) {
-            Some(index) => index,
-            None => {
-                tracing::info!(path = %path.display(), "packets lack timestamps, indexing by decoding");
-                index_by_decoding(&mut scanner, &codecpar, time_base)?
-            }
+        let index = if let Some(index) = FrameIndex::from_packets(&scanner.scan_packets()?, time_base) {
+            index
+        } else {
+            tracing::info!(path = %path.display(), "packets lack timestamps, indexing by decoding");
+            index_by_decoding(&mut scanner, &codecpar, time_base)?
         };
         drop(scanner);
         if index.is_empty() {
@@ -139,29 +158,41 @@ impl Source {
             path = %path.display(),
             frames = source.index.len(),
             decoder = %source.info.video.decoder.describe(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "opened source"
         );
         Ok(source)
     }
 
+    /// The file.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn info(&self) -> &MediaInfo {
+    /// What the source is.
+    #[must_use]
+    pub const fn info(&self) -> &MediaInfo {
         &self.info
     }
 
-    pub fn index(&self) -> &FrameIndex {
+    /// The frame index.
+    #[must_use]
+    pub const fn index(&self) -> &FrameIndex {
         &self.index
     }
 
-    pub fn frame_count(&self) -> usize {
+    /// Number of frames.
+    #[must_use]
+    pub const fn frame_count(&self) -> usize {
         self.index.len()
     }
 
     /// Frame `number` in presentation order, exactly.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FrameOutOfRange`], or the seek or decoding error.
     pub fn frame(&mut self, number: usize) -> Result<DecodedFrame, Error> {
         if number >= self.index.len() {
             return Err(Error::FrameOutOfRange { number, count: self.index.len() });
@@ -188,6 +219,10 @@ impl Source {
 
     /// Frame `number` with its pixels on the CPU, downloading a zero-copy frame if needed (for the
     /// inspector, which reads samples). Not cached.
+    ///
+    /// # Errors
+    ///
+    /// As [`Source::frame`].
     pub fn frame_cpu(&mut self, number: usize) -> Result<DecodedFrame, Error> {
         if let Some(frame) = self.cache.get(number).filter(|f| f.frame.cpu_planes().is_some()) {
             return Ok(frame);
@@ -268,7 +303,7 @@ impl Source {
                     Received::DmaBuf { props, dmabuf, format } => (props, Some((dmabuf, format))),
                 };
                 let ts =
-                    if av.best_effort_timestamp != ffi::AV_NOPTS_VALUE { av.best_effort_timestamp } else { av.pts };
+                    if av.best_effort_timestamp == ffi::AV_NOPTS_VALUE { av.pts } else { av.best_effort_timestamp };
                 let Some(number) = self.index.number_of(ts) else {
                     tracing::warn!(pts = ts, "decoded frame is not in the index, skipped");
                     continue;
@@ -283,7 +318,8 @@ impl Source {
                     None => to_frame(&av, pts)?,
                     #[cfg(target_os = "linux")]
                     Some((dmabuf, format)) => {
-                        let info = FrameInfo { width: av.width as u32, height: av.height as u32, format, color };
+                        let (width, height) = (crate::ffmpeg::dim(av.width), crate::ffmpeg::dim(av.height));
+                        let info = FrameInfo { width, height, format, color };
                         Frame::new(pts, info, FrameStorage::HwSurface(HwHandle::new(dmabuf)))?
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -297,7 +333,7 @@ impl Source {
                     pts,
                     dts: (av.pkt_dts != ffi::AV_NOPTS_VALUE).then_some(av.pkt_dts),
                     picture_type: picture_type(av.pict_type),
-                    key_frame: av.flags & ffi::AV_FRAME_FLAG_KEY as i32 != 0,
+                    key_frame: av.flags & crate::ffmpeg::c_flag(ffi::AV_FRAME_FLAG_KEY) != 0,
                     packet_size: indexed.and_then(|f| f.packet_size),
                     side_data: side_data_names(&av),
                     codec_data: codec_data(&av).map(std::sync::Arc::new),
@@ -313,16 +349,13 @@ impl Source {
                 Some(packet) => Some(packet),
                 None => self.demuxer.read_video_packet()?,
             };
-            match packet {
-                Some(packet) => {
-                    if !self.decoder.send(Some(&packet))? {
-                        self.pending = Some(packet);
-                    }
+            if let Some(packet) = packet {
+                if !self.decoder.send(Some(&packet))? {
+                    self.pending = Some(packet);
                 }
-                None => {
-                    self.decoder.send(None)?;
-                    self.drained = true;
-                }
+            } else {
+                self.decoder.send(None)?;
+                self.drained = true;
             }
         }
     }
@@ -337,7 +370,9 @@ impl Source {
         hdr.dolby_vision |= from_frame.dolby_vision;
     }
 
-    pub fn options(&self) -> &OpenOptions {
+    /// The options the source was opened with.
+    #[must_use]
+    pub const fn options(&self) -> &OpenOptions {
         &self.options
     }
 }
@@ -347,13 +382,13 @@ impl Source {
 fn index_by_decoding(
     demuxer: &mut Demuxer,
     codecpar: &AVCodecParameters,
-    time_base: nitpix_core::Rational,
+    time_base: Rational,
 ) -> Result<FrameIndex, Error> {
     let mut decoder = Decoder::open(codecpar, HwDecode::Off, false)?;
     let mut frames = Vec::new();
     let mut collect = |decoder: &mut Decoder| -> Result<(), Error> {
         while let Some(Received::Cpu(av)) = decoder.receive()? {
-            frames.push((av.best_effort_timestamp, av.flags & ffi::AV_FRAME_FLAG_KEY as i32 != 0));
+            frames.push((av.best_effort_timestamp, av.flags & crate::ffmpeg::c_flag(ffi::AV_FRAME_FLAG_KEY) != 0));
         }
         Ok(())
     };

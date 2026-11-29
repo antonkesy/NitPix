@@ -17,7 +17,7 @@ use crate::job::Roi;
 use crate::slot::Gpu;
 
 /// One source's frame to export.
-pub struct Item {
+pub(crate) struct Item {
     /// Start of the file names, e.g. `1_reference_frame12`.
     pub name: String,
     /// The decoded frame, when its samples are on the CPU.
@@ -33,20 +33,21 @@ pub struct Item {
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Exports every item into `dir` on a new thread; `done` gets the files written, or why not.
-pub fn start(
+/// Fails, without calling `done`, if no thread can be started.
+pub(crate) fn start(
     gpu: Gpu,
     dir: PathBuf,
     items: Vec<Item>,
     done: impl FnOnce(Result<Vec<PathBuf>, String>) + Send + 'static,
-) {
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("frame export".into())
         .spawn(move || done(export(&gpu, &dir, &items).map_err(|e| format!("{e:#}"))))
-        .expect("spawning the frame export thread");
+        .map(drop)
 }
 
 /// The export itself, waiting for the GPU (call it off the UI thread).
-pub fn export(gpu: &Gpu, dir: &Path, items: &[Item]) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn export(gpu: &Gpu, dir: &Path, items: &[Item]) -> anyhow::Result<Vec<PathBuf>> {
     use anyhow::Context as _;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let renderer = ViewRenderer::new(&gpu.device, TARGET);
@@ -99,8 +100,8 @@ fn display_png(gpu: &Gpu, renderer: &ViewRenderer, item: &Item) -> anyhow::Resul
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let view = target.create_view(&Default::default());
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame export"),
@@ -153,20 +154,24 @@ fn coded(frame: &Frame, rate: Option<Rational>, stem: &Path) -> anyhow::Result<O
     }
     let planes = frame.cpu_planes().context("the frame has no CPU samples")?;
     let (w, h) = (frame.width, frame.height);
-    let packed = |components: usize| -> Vec<u8> {
+    let packed = |components: usize| -> anyhow::Result<Vec<u8>> {
         let row = w as usize * components * frame.format.sample_bytes();
-        (0..h as usize).flat_map(|y| planes[0].row(y).expect("validated plane")[..row].to_vec()).collect()
+        let mut out = Vec::with_capacity(row * h as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(&planes[0].row(y).context("the plane is shorter than its frame")?[..row]);
+        }
+        Ok(out)
     };
     let words =
         |bytes: Vec<u8>| -> Vec<u16> { bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect() };
     let path = stem.with_extension("png");
     let saved = match frame.format {
-        P::Gray8 => ImageBuffer::<Luma<u8>, _>::from_raw(w, h, packed(1)).map(|i| i.save(&path)),
-        P::Gray16 => ImageBuffer::<Luma<u16>, _>::from_raw(w, h, words(packed(1))).map(|i| i.save(&path)),
-        P::Rgb8 => ImageBuffer::<Rgb<u8>, _>::from_raw(w, h, packed(3)).map(|i| i.save(&path)),
-        P::Rgba8 => ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, packed(4)).map(|i| i.save(&path)),
-        P::Rgb16 => ImageBuffer::<Rgb<u16>, _>::from_raw(w, h, words(packed(3))).map(|i| i.save(&path)),
-        P::Rgba16 => ImageBuffer::<Rgba<u16>, _>::from_raw(w, h, words(packed(4))).map(|i| i.save(&path)),
+        P::Gray8 => ImageBuffer::<Luma<u8>, _>::from_raw(w, h, packed(1)?).map(|i| i.save(&path)),
+        P::Gray16 => ImageBuffer::<Luma<u16>, _>::from_raw(w, h, words(packed(1)?)).map(|i| i.save(&path)),
+        P::Rgb8 => ImageBuffer::<Rgb<u8>, _>::from_raw(w, h, packed(3)?).map(|i| i.save(&path)),
+        P::Rgba8 => ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, packed(4)?).map(|i| i.save(&path)),
+        P::Rgb16 => ImageBuffer::<Rgb<u16>, _>::from_raw(w, h, words(packed(3)?)).map(|i| i.save(&path)),
+        P::Rgba16 => ImageBuffer::<Rgba<u16>, _>::from_raw(w, h, words(packed(4)?)).map(|i| i.save(&path)),
         _ => return Ok(None),
     };
     saved.context("image size")??;
@@ -174,7 +179,7 @@ fn coded(frame: &Frame, rate: Option<Rational>, stem: &Path) -> anyhow::Result<O
 }
 
 /// One frame as YUV4MPEG2, planar, samples unchanged (16-bit little-endian above 8 bits).
-pub fn y4m(frame: &Frame, rate: Option<Rational>) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn y4m(frame: &Frame, rate: Option<Rational>) -> anyhow::Result<Vec<u8>> {
     use PixelFormat as P;
     use anyhow::Context as _;
     let (planar, shift) = match frame.format {
@@ -192,11 +197,11 @@ pub fn y4m(frame: &Frame, rate: Option<Rational>) -> anyhow::Result<Vec<u8>> {
         8 => String::new(),
         d => format!("p{d}"),
     };
-    let rate = rate.unwrap_or_else(|| Rational::new(25, 1).expect("non-zero"));
+    let rate = rate.unwrap_or(Rational { num: 25, den: 1 });
     let range = match frame.color.range {
         ColorRange::Full => " XCOLORRANGE=FULL",
         ColorRange::Limited => " XCOLORRANGE=LIMITED",
-        _ => "",
+        ColorRange::Unspecified => "",
     };
     let mut out = format!(
         "YUV4MPEG2 W{} H{} F{}:{} Ip A1:1 C{chroma}{depth}{range}\nFRAME\n",
@@ -205,12 +210,13 @@ pub fn y4m(frame: &Frame, rate: Option<Rational>) -> anyhow::Result<Vec<u8>> {
     .into_bytes();
     let planes = frame.cpu_planes().context("the frame has no CPU samples")?;
     let bytes = planar.sample_bytes();
-    for p in 0..3 {
-        let (w, h) = planar.plane_size(p, frame.width, frame.height).expect("three planes");
+    let truncated = "a plane is shorter than its frame";
+    for (p, layout) in planar.planes().iter().enumerate() {
+        let (w, h) = layout.size(frame.width, frame.height);
         for y in 0..h as usize {
             if frame.format == P::Nv12 || frame.format == P::P010 {
                 // Interleaved UV: component 0 is U, 1 is V.
-                let src = planes[p.min(1)].row(y).expect("validated plane");
+                let src = planes[p.min(1)].row(y).context(truncated)?;
                 for x in 0..w as usize {
                     let i = if p == 0 { x } else { 2 * x + (p - 1) };
                     if bytes == 2 {
@@ -221,7 +227,7 @@ pub fn y4m(frame: &Frame, rate: Option<Rational>) -> anyhow::Result<Vec<u8>> {
                     }
                 }
             } else {
-                out.extend_from_slice(&planes[p].row(y).expect("validated plane")[..w as usize * bytes]);
+                out.extend_from_slice(&planes[p].row(y).context(truncated)?[..w as usize * bytes]);
             }
         }
     }
@@ -273,7 +279,7 @@ mod tests {
         let mut source =
             Source::open(&testdata(clip), OpenOptions { hw: HwDecode::Off, ..Default::default() }).unwrap();
         let frame = source.frame(5).unwrap().frame;
-        let display = DisplayConverter::new(&ctx.device, &ctx.queue).convert(&frame, &frame.color).unwrap();
+        let display = DisplayConverter::new(&ctx.device, &ctx.queue).convert(&frame, frame.color).unwrap();
         let dir = std::env::temp_dir().join(format!("nitpix-frame-export-{}", std::process::id()));
         let item = Item {
             name: "1_clip_frame5".into(),
@@ -296,13 +302,13 @@ mod tests {
         // The coded samples are FFmpeg's decode.
         let y4m = std::fs::read(dir.join("1_clip_frame5_coded.y4m")).unwrap();
         let start = y4m.windows(6).position(|w| w == b"FRAME\n").unwrap() + 6;
-        assert!(y4m[start..] == std::fs::read(testdata(&format!("{clip}.frame5.raw"))).unwrap()[..]);
+        assert_eq!(y4m[start..], std::fs::read(testdata(&format!("{clip}.frame5.raw"))).unwrap()[..]);
 
         // The EXR holds the working light: white-ish where the frame is bright, never negative.
         let exr = image::open(dir.join("1_clip_frame5_linear.exr")).unwrap().to_rgba32f();
         assert_eq!(exr.dimensions(), (frame.width, frame.height));
         assert!(exr.pixels().all(|p| p.0.iter().all(|v| v.is_finite() && *v >= 0.0)));
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

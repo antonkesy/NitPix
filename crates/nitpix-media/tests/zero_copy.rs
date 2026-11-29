@@ -4,6 +4,8 @@
 //! [HW]: needs VAAPI and a Vulkan device with DMA-BUF import. Runs with
 //! `NITPIX_EXPECT_HW_DECODE=1`; otherwise it only checks that zero-copy degrades cleanly.
 
+#![expect(clippy::expect_used, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 
 use nitpix_gpu::display::DisplayConverter;
@@ -58,14 +60,14 @@ fn m3a_zero_copy_matches_copy_path_without_downloads() {
         for n in 0..zero_copy.frame_count() {
             let frame = zero_copy.frame(n).unwrap().frame;
             assert!(frame.cpu_planes().is_none(), "{name} frame {n}: expected a GPU frame");
-            let t = converter.convert(&frame, &frame.color).expect("zero-copy import");
+            let t = converter.convert(&frame, frame.color).expect("zero-copy import");
             zero_copy_textures.push((read_rgba16f(&ctx, &t.working).unwrap(), read_rgba16f(&ctx, &t.codes).unwrap()));
         }
         assert_eq!(downloaded_bytes(), before, "{name}: zero-copy decoding downloaded frames");
         for (n, (working, codes)) in zero_copy_textures.iter().enumerate() {
             let frame = copy.frame(n).unwrap().frame;
             assert!(frame.cpu_planes().is_some(), "{name} frame {n}: copy path should download");
-            let t = converter.convert(&frame, &frame.color).unwrap();
+            let t = converter.convert(&frame, frame.color).unwrap();
             assert_eq!(&read_rgba16f(&ctx, &t.codes).unwrap(), codes, "{name} frame {n}: code values differ");
             assert_eq!(&read_rgba16f(&ctx, &t.working).unwrap(), working, "{name} frame {n}: linear light differs");
         }

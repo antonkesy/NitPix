@@ -31,8 +31,8 @@ pub(crate) fn media_info(path: &Path, demuxer: &Demuxer) -> MediaInfo {
     let codec_long = {
         // SAFETY: avcodec_descriptor_get returns a static descriptor or NULL.
         let d = unsafe { ffi::avcodec_descriptor_get(par.codec_id) };
-        // SAFETY: a non-null descriptor's long_name is a static string or NULL.
-        if d.is_null() { String::new() } else { cstr_or(unsafe { (*d).long_name }, "") }
+        // SAFETY: NULL or a static descriptor.
+        unsafe { d.as_ref() }.map_or_else(String::new, |d| cstr_or(d.long_name, ""))
     };
     let codec = {
         // SAFETY: avcodec_get_name always returns a static string.
@@ -61,15 +61,15 @@ pub(crate) fn media_info(path: &Path, demuxer: &Demuxer) -> MediaInfo {
             codec_long,
             profile,
             level: (par.level != ffi::AV_LEVEL_UNKNOWN).then_some(par.level),
-            width: par.width as u32,
-            height: par.height as u32,
+            width: super::dim(par.width),
+            height: super::dim(par.height),
             sample_aspect_ratio: sar,
             display_aspect_ratio: dar,
             pixel_format_name: pixel_format_name(par.format),
             pixel_format: pixel_format(par.format).map(|(f, _)| f),
-            bit_depth: desc.map(|d| d.comp[0].depth as u8),
+            bit_depth: desc.and_then(|d| u8::try_from(d.comp[0].depth).ok()),
             chroma_subsampling: desc
-                .filter(|d| d.nb_components >= 3 && d.flags & ffi::AV_PIX_FMT_FLAG_RGB as u64 == 0)
+                .filter(|d| d.nb_components >= 3 && d.flags & u64::from(ffi::AV_PIX_FMT_FLAG_RGB) == 0)
                 .map(|d| subsampling(d.log2_chroma_w, d.log2_chroma_h)),
             color: ColorInfo {
                 primaries: primaries(par.color_primaries),
@@ -104,15 +104,18 @@ fn subsampling(w: u8, h: u8) -> String {
 }
 
 fn color_names(par: &ffi::AVCodecParameters) -> ColorNames {
-    // SAFETY: the av_*_name functions return static strings or NULL for out-of-range values.
-    unsafe {
-        ColorNames {
-            primaries: cstr_or(ffi::av_color_primaries_name(par.color_primaries), "unknown"),
-            transfer: cstr_or(ffi::av_color_transfer_name(par.color_trc), "unknown"),
-            matrix: cstr_or(ffi::av_color_space_name(par.color_space), "unknown"),
-            range: cstr_or(ffi::av_color_range_name(par.color_range), "unknown"),
-            chroma_location: cstr_or(ffi::av_chroma_location_name(par.chroma_location), "unknown"),
-        }
+    // The av_*_name functions return static strings or NULL for out-of-range values.
+    ColorNames {
+        // SAFETY: see above.
+        primaries: cstr_or(unsafe { ffi::av_color_primaries_name(par.color_primaries) }, "unknown"),
+        // SAFETY: see above.
+        transfer: cstr_or(unsafe { ffi::av_color_transfer_name(par.color_trc) }, "unknown"),
+        // SAFETY: see above.
+        matrix: cstr_or(unsafe { ffi::av_color_space_name(par.color_space) }, "unknown"),
+        // SAFETY: see above.
+        range: cstr_or(unsafe { ffi::av_color_range_name(par.color_range) }, "unknown"),
+        // SAFETY: see above.
+        chroma_location: cstr_or(unsafe { ffi::av_chroma_location_name(par.chroma_location) }, "unknown"),
     }
 }
 
@@ -124,7 +127,8 @@ fn reduce(num: i64, den: i64) -> Option<Rational> {
     if den == 0 {
         return None;
     }
-    let g = gcd(num.unsigned_abs(), den.unsigned_abs()) as i64;
+    // The gcd divides both, so it fits in an i64 unless both are i64::MIN.
+    let g = i64::try_from(gcd(num.unsigned_abs(), den.unsigned_abs())).ok()?;
     Rational::new(num / g, den / g)
 }
 
@@ -133,6 +137,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 }
 
 /// HDR metadata stored with the stream (container or codec configuration).
+#[expect(clippy::cast_ptr_alignment, reason = "FFmpeg allocates side data with av_malloc, aligned for any type")]
 fn stream_hdr(par: &ffi::AVCodecParameters) -> HdrInfo {
     let get = |t: ffi::AVPacketSideDataType| {
         // SAFETY: coded_side_data has nb_coded_side_data entries; the lookup returns an entry of
@@ -145,13 +150,13 @@ fn stream_hdr(par: &ffi::AVCodecParameters) -> HdrInfo {
         mastering_display: get(ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA).and_then(|sd| {
             // SAFETY: this side data type holds an AVMasteringDisplayMetadata.
             (sd.size >= size_of::<ffi::AVMasteringDisplayMetadata>())
-                .then(|| mastering(unsafe { &*(sd.data as *const ffi::AVMasteringDisplayMetadata) }))
+                .then(|| mastering(unsafe { &*sd.data.cast::<ffi::AVMasteringDisplayMetadata>() }))
                 .flatten()
         }),
         content_light: get(ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL).and_then(|sd| {
             // SAFETY: this side data type holds an AVContentLightMetadata.
             (sd.size >= size_of::<ffi::AVContentLightMetadata>())
-                .then(|| content_light(unsafe { &*(sd.data as *const ffi::AVContentLightMetadata) }))
+                .then(|| content_light(unsafe { *sd.data.cast::<ffi::AVContentLightMetadata>() }))
         }),
         hdr10_plus: get(ffi::AV_PKT_DATA_DYNAMIC_HDR10_PLUS).is_some(),
         dolby_vision: get(ffi::AV_PKT_DATA_DOVI_CONF).is_some(),
@@ -159,6 +164,7 @@ fn stream_hdr(par: &ffi::AVCodecParameters) -> HdrInfo {
 }
 
 /// HDR metadata attached to a decoded frame (SEI / OBU metadata).
+#[expect(clippy::cast_ptr_alignment, reason = "FFmpeg allocates side data with av_malloc, aligned for any type")]
 pub(crate) fn frame_hdr(frame: &ffi::AVFrame) -> HdrInfo {
     let get = |t: ffi::AVFrameSideDataType| {
         // SAFETY: valid frame; returns one of its side data entries or NULL.
@@ -170,13 +176,13 @@ pub(crate) fn frame_hdr(frame: &ffi::AVFrame) -> HdrInfo {
         mastering_display: get(ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA).and_then(|sd| {
             // SAFETY: this side data type holds an AVMasteringDisplayMetadata.
             (sd.size >= size_of::<ffi::AVMasteringDisplayMetadata>())
-                .then(|| mastering(unsafe { &*(sd.data as *const ffi::AVMasteringDisplayMetadata) }))
+                .then(|| mastering(unsafe { &*sd.data.cast::<ffi::AVMasteringDisplayMetadata>() }))
                 .flatten()
         }),
         content_light: get(ffi::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL).and_then(|sd| {
             // SAFETY: this side data type holds an AVContentLightMetadata.
             (sd.size >= size_of::<ffi::AVContentLightMetadata>())
-                .then(|| content_light(unsafe { &*(sd.data as *const ffi::AVContentLightMetadata) }))
+                .then(|| content_light(unsafe { *sd.data.cast::<ffi::AVContentLightMetadata>() }))
         }),
         hdr10_plus: get(ffi::AV_FRAME_DATA_DYNAMIC_HDR_PLUS).is_some(),
         dolby_vision: get(ffi::AV_FRAME_DATA_DOVI_METADATA).is_some()
@@ -197,7 +203,7 @@ fn mastering(m: &ffi::AVMasteringDisplayMetadata) -> Option<MasteringDisplay> {
     })
 }
 
-fn content_light(c: &ffi::AVContentLightMetadata) -> ContentLight {
+const fn content_light(c: ffi::AVContentLightMetadata) -> ContentLight {
     ContentLight { max_cll: c.MaxCLL, max_fall: c.MaxFALL }
 }
 

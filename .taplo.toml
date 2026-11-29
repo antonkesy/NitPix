@@ -1,0 +1,19 @@
+# TOML formatting and lint settings (`taplo fmt`, `taplo lint`), checked by `cargo xtask lint`.
+
+include = ["**/*.toml"]
+exclude = ["target/**", ".ffmpeg/**", ".flip/**"]
+
+[formatting]
+column_width = 120
+indent_string = "    "
+align_comments = false
+array_auto_collapse = false
+reorder_arrays = false
+
+# Dependency tables are sorted by name.
+[[rule]]
+include = ["**/Cargo.toml"]
+keys = ["dependencies", "dev-dependencies", "build-dependencies", "workspace.dependencies", "target.*.dependencies"]
+
+[rule.formatting]
+reorder_keys = true

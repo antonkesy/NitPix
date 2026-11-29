@@ -3,6 +3,7 @@
 //! histogram of |A − B|. Computed on the GPU without blocking the UI.
 
 use eframe::egui;
+use nitpix_core::colorimetry::unit_to_u8;
 use nitpix_gpu::scopes::{BINS, Pending, Region, ScopeKernels, Scopes};
 
 use crate::metrics::Roi;
@@ -10,7 +11,7 @@ use crate::session::{Layout, Session};
 use crate::slot::Gpu;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScopeKind {
+pub(crate) enum ScopeKind {
     Histogram,
     Waveform,
     Parade,
@@ -20,16 +21,15 @@ pub enum ScopeKind {
 }
 
 impl ScopeKind {
-    pub const ALL: [ScopeKind; 5] =
-        [ScopeKind::Histogram, ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Error];
+    pub(crate) const ALL: [Self; 5] = [Self::Histogram, Self::Waveform, Self::Parade, Self::Vectorscope, Self::Error];
 
-    pub fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            ScopeKind::Histogram => "Histogram",
-            ScopeKind::Waveform => "Waveform",
-            ScopeKind::Parade => "Parade",
-            ScopeKind::Vectorscope => "Vectorscope",
-            ScopeKind::Error => "|A − B|",
+            Self::Histogram => "Histogram",
+            Self::Waveform => "Waveform",
+            Self::Parade => "Parade",
+            Self::Vectorscope => "Vectorscope",
+            Self::Error => "|A − B|",
         }
     }
 }
@@ -42,7 +42,7 @@ struct Key {
     region: Region,
 }
 
-pub struct ScopesPanel {
+pub(crate) struct ScopesPanel {
     pub kind: ScopeKind,
     pub log: bool,
     kernels: Option<ScopeKernels>,
@@ -61,7 +61,7 @@ pub struct ScopesPanel {
 }
 
 impl ScopesPanel {
-    pub fn new(gpu: Option<&Gpu>) -> Self {
+    pub(crate) fn new(gpu: Option<&Gpu>) -> Self {
         Self {
             kind: ScopeKind::Histogram,
             log: true,
@@ -80,12 +80,14 @@ impl ScopesPanel {
     }
 
     /// Starts a computation when the shown frame or region changed, and takes in results.
-    pub fn update(&mut self, session: &Session, roi: Option<Roi>, ctx: &egui::Context) {
+    pub(crate) fn update(&mut self, session: &Session, roi: Option<Roi>, ctx: &egui::Context) {
         let (Some(kernels), Some(gpu)) = (&self.kernels, &self.gpu) else { return };
         let _ = gpu.device.poll(wgpu::PollType::Poll);
-        let region_of = |size: [u32; 2]| match roi.filter(|_| Some(size) == session.reference_size()) {
-            Some(r) => Region { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h },
-            None => Region::full(size[0], size[1]),
+        let region_of = |size: [u32; 2]| {
+            roi.filter(|_| Some(size) == session.reference_size()).map_or_else(
+                || Region::full(size[0], size[1]),
+                |r| Region { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h },
+            )
         };
         if let Some(slot) = session.slots.get(session.active)
             && let (Some(shown), Some(size)) = (&slot.shown, slot.size())
@@ -136,7 +138,7 @@ impl ScopesPanel {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, session: &Session) {
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui, session: &Session) {
         if self.kernels.is_none() {
             ui.weak("Scopes need a GPU device.");
             return;
@@ -256,60 +258,57 @@ fn scope_image(s: &Scopes, kind: ScopeKind, log: bool) -> egui::ColorImage {
         if max == 0 || v == 0 {
             return 0.0;
         }
-        if log { (1.0 + v as f32).ln() / (1.0 + max as f32).ln() } else { v as f32 / max as f32 }
+        if log { (v as f32).ln_1p() / (max as f32).ln_1p() } else { v as f32 / max as f32 }
     };
-    match kind {
-        ScopeKind::Vectorscope => {
-            let max = s.vectorscope.iter().copied().max().unwrap_or(0);
-            let mut pixels = Vec::with_capacity(BINS * BINS);
-            for row in 0..BINS {
-                // Cr grows upwards.
-                let cr = BINS - 1 - row;
-                for cb in 0..BINS {
-                    let v = scale(s.vectorscope[cr * BINS + cb], max);
-                    let (dx, dy) = (cb as f32 - 127.5, cr as f32 - 127.5);
-                    let r = (dx * dx + dy * dy).sqrt();
-                    // Graticule: axes and the 75 % and 100 % saturation rings.
-                    let grid = cb == 128 || cr == 128 || (r - 96.0).abs() < 0.6 || (r - 127.0).abs() < 0.6;
-                    let g = (v * 255.0) as u8;
-                    pixels.push(if v > 0.0 {
-                        egui::Color32::from_rgb(g / 2, g, g / 2)
-                    } else if grid {
-                        egui::Color32::from_gray(70)
-                    } else {
-                        egui::Color32::from_gray(16)
-                    });
-                }
+    if kind == ScopeKind::Vectorscope {
+        let max = s.vectorscope.iter().copied().max().unwrap_or(0);
+        let mut pixels = Vec::with_capacity(BINS * BINS);
+        for row in 0..BINS {
+            // Cr grows upwards.
+            let cr = BINS - 1 - row;
+            for cb in 0..BINS {
+                let v = scale(s.vectorscope[cr * BINS + cb], max);
+                let (dx, dy) = (cb as f32 - 127.5, cr as f32 - 127.5);
+                let r = dx.hypot(dy);
+                // Graticule: axes and the 75 % and 100 % saturation rings.
+                let grid = cb == 128 || cr == 128 || (r - 96.0).abs() < 0.6 || (r - 127.0).abs() < 0.6;
+                let g = unit_to_u8(v);
+                pixels.push(if v > 0.0 {
+                    egui::Color32::from_rgb(g / 2, g, g / 2)
+                } else if grid {
+                    egui::Color32::from_gray(70)
+                } else {
+                    egui::Color32::from_gray(16)
+                });
             }
-            egui::ColorImage::new([BINS, BINS], pixels)
         }
-        _ => {
-            let channels: Vec<usize> = if kind == ScopeKind::Parade { vec![0, 1, 2] } else { vec![0] };
-            let width = BINS * channels.len();
-            let mut pixels = vec![egui::Color32::from_gray(16); width * BINS];
-            for (k, &c) in channels.iter().enumerate() {
-                let max = s.waveform[c].iter().copied().max().unwrap_or(0);
-                for level in 0..BINS {
-                    let row = BINS - 1 - level;
-                    for column in 0..BINS {
-                        let v = scale(s.waveform[c][level * BINS + column], max);
-                        if v > 0.0 {
-                            let g = (v * 255.0) as u8;
-                            let color = match (kind, c) {
-                                (ScopeKind::Parade, 0) => egui::Color32::from_rgb(g, g / 3, g / 3),
-                                (ScopeKind::Parade, 1) => egui::Color32::from_rgb(g / 3, g, g / 3),
-                                (ScopeKind::Parade, _) => egui::Color32::from_rgb(g / 3, g / 3, g),
-                                _ => egui::Color32::from_rgb(g / 2, g, g / 2),
-                            };
-                            pixels[row * width + k * BINS + column] = color;
-                        } else if level % 64 == 0 {
-                            pixels[row * width + k * BINS + column] = egui::Color32::from_gray(50);
-                        }
+        egui::ColorImage::new([BINS, BINS], pixels)
+    } else {
+        let channels: Vec<usize> = if kind == ScopeKind::Parade { vec![0, 1, 2] } else { vec![0] };
+        let width = BINS * channels.len();
+        let mut pixels = vec![egui::Color32::from_gray(16); width * BINS];
+        for (k, &c) in channels.iter().enumerate() {
+            let max = s.waveform[c].iter().copied().max().unwrap_or(0);
+            for level in 0..BINS {
+                let row = BINS - 1 - level;
+                for column in 0..BINS {
+                    let v = scale(s.waveform[c][level * BINS + column], max);
+                    if v > 0.0 {
+                        let g = unit_to_u8(v);
+                        let color = match (kind, c) {
+                            (ScopeKind::Parade, 0) => egui::Color32::from_rgb(g, g / 3, g / 3),
+                            (ScopeKind::Parade, 1) => egui::Color32::from_rgb(g / 3, g, g / 3),
+                            (ScopeKind::Parade, _) => egui::Color32::from_rgb(g / 3, g / 3, g),
+                            _ => egui::Color32::from_rgb(g / 2, g, g / 2),
+                        };
+                        pixels[row * width + k * BINS + column] = color;
+                    } else if level % 64 == 0 {
+                        pixels[row * width + k * BINS + column] = egui::Color32::from_gray(50);
                     }
                 }
             }
-            egui::ColorImage::new([width, BINS], pixels)
         }
+        egui::ColorImage::new([width, BINS], pixels)
     }
 }
 
@@ -323,6 +322,7 @@ fn stats_ui(ui: &mut egui::Ui, s: &Scopes, names: [&str; 3], max_code: f64) {
         ui.end_row();
         for (c, name) in names.iter().enumerate().filter(|(_, n)| **n != "–") {
             let st = s.stats[c];
+            #[expect(clippy::float_cmp, reason = "1.0 marks float formats exactly")]
             let code = |v: f64| if max_code == 1.0 { format!("{v:.4}") } else { format!("{:.1}", v * max_code) };
             ui.label(*name);
             ui.monospace(code(st.mean));

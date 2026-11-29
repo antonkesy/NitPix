@@ -6,12 +6,15 @@ use std::fmt;
 /// A rational number `num / den` with `den > 0`, used for time bases and frame rates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rational {
+    /// Numerator.
     pub num: i64,
+    /// Denominator, always positive.
     pub den: i64,
 }
 
 impl Rational {
     /// Returns `None` if `den` is zero. A negative denominator is normalized to a positive one.
+    #[must_use]
     pub fn new(num: i64, den: i64) -> Option<Self> {
         match den.cmp(&0) {
             Ordering::Equal => None,
@@ -20,6 +23,8 @@ impl Rational {
         }
     }
 
+    /// The value as a float.
+    #[must_use]
     pub fn as_f64(self) -> f64 {
         self.num as f64 / self.den as f64
     }
@@ -38,23 +43,30 @@ impl fmt::Display for Rational {
 /// across sources (R-12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Timestamp {
+    /// Ticks of `time_base`.
     pub value: i64,
+    /// Seconds per tick.
     pub time_base: Rational,
 }
 
 impl Timestamp {
-    pub fn new(value: i64, time_base: Rational) -> Self {
+    /// `value` ticks of `time_base`.
+    #[must_use]
+    pub const fn new(value: i64, time_base: Rational) -> Self {
         Self { value, time_base }
     }
 
     /// Compares the instants exactly, regardless of time base.
-    pub fn cmp_time(&self, other: &Timestamp) -> Ordering {
+    #[must_use]
+    pub fn cmp_time(&self, other: &Self) -> Ordering {
         // value * num / den, cross-multiplied in i128 so it never overflows or rounds.
         let lhs = i128::from(self.value) * i128::from(self.time_base.num) * i128::from(other.time_base.den);
         let rhs = i128::from(other.value) * i128::from(other.time_base.num) * i128::from(self.time_base.den);
         lhs.cmp(&rhs)
     }
 
+    /// The instant in seconds.
+    #[must_use]
     pub fn as_secs_f64(&self) -> f64 {
         self.value as f64 * self.time_base.as_f64()
     }

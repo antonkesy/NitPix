@@ -1,5 +1,6 @@
-//! FLIP (R-18, D-23): a port of the CPU path of NVIDIA's reference implementation (`FLIP.h`,
-//! <https://github.com/NVlabs/flip>, BSD-3-Clause, commit d3ab02a). LDR-FLIP compares two
+//! FLIP (R-18, D-23): a port of the CPU path of NVIDIA's reference implementation.
+//!
+//! The source is `FLIP.h` (<https://github.com/NVlabs/flip>, BSD-3-Clause, commit d3ab02a). LDR-FLIP compares two
 //! linear RGB images in [0, 1]; HDR-FLIP tone maps both (ACES) at a range of exposures and keeps
 //! the largest LDR-FLIP error per pixel.
 //!
@@ -10,18 +11,23 @@ use std::f32::consts::PI;
 /// A linear RGB image (BT.709 / sRGB primaries), row by row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RgbImage {
+    /// Width in pixels.
     pub width: usize,
+    /// Height in pixels.
     pub height: usize,
+    /// `width × height` pixels, row by row.
     pub px: Vec<[f32; 3]>,
 }
 
 /// Pixels per degree of visual angle for a viewer `dist` meters from a monitor `width_m`
 /// meters wide showing `resolution_x` pixels.
+#[must_use]
 pub fn ppd(dist: f32, resolution_x: f32, width_m: f32) -> f32 {
     dist * (resolution_x / width_m) * (PI / 180.0)
 }
 
 /// FLIP's default: 0.7 m from a 0.7 m wide 4K monitor (≈ 67 PPD).
+#[must_use]
 pub fn default_ppd() -> f32 {
     ppd(0.7, 3840.0, 0.7)
 }
@@ -29,6 +35,7 @@ pub fn default_ppd() -> f32 {
 // Constants of the FLIP paper.
 /// Share of the color error range below `pccmax` (`gpc`) and what it maps to (`gpt`).
 pub const GPC: f32 = 0.4;
+/// See [`GPC`].
 pub const GPT: f32 = 0.95;
 const GQC: f32 = 0.7;
 const GW: f32 = 0.082;
@@ -46,9 +53,9 @@ fn mul(v: [f32; 3], s: [f32; 3]) -> [f32; 3] {
 
 fn linear_rgb_to_xyz(c: [f32; 3]) -> [f32; 3] {
     let a = [
-        [10135552.0 / 24577794.0, 8788810.0 / 24577794.0, 4435075.0 / 24577794.0],
-        [2613072.0 / 12288897.0, 8788810.0 / 12288897.0, 887015.0 / 12288897.0],
-        [1425312.0 / 73733382.0, 8788810.0 / 73733382.0, 70074185.0 / 73733382.0],
+        [10_135_552.0 / 24_577_794.0, 8_788_810.0 / 24_577_794.0, 4_435_075.0 / 24_577_794.0],
+        [2_613_072.0 / 12_288_897.0, 8_788_810.0 / 12_288_897.0, 887_015.0 / 12_288_897.0],
+        [1_425_312.0 / 73_733_384.0, 8_788_810.0 / 73_733_384.0, 70_074_184.0 / 73_733_384.0],
     ];
     a.map(|r: [f32; 3]| r[0] * c[0] + r[1] * c[1] + r[2] * c[2])
 }
@@ -67,7 +74,7 @@ fn xyz_to_lab(c: [f32; 3]) -> [f32; 3] {
     let delta_cube = delta * (delta * delta);
     let factor = 1.0 / (3.0 * (delta * delta));
     let term = 4.0f32 / 29.0;
-    let f = |v: f32| if v > delta_cube { v.powf(1.0 / 3.0) } else { factor * v + term };
+    let f = |v: f32| if v > delta_cube { v.cbrt() } else { factor * v + term };
     let x = mul(c, INV_ILLUMINANT).map(f);
     [116.0 * x[1] - 16.0, 500.0 * (x[0] - x[1]), 200.0 * (x[1] - x[2])]
 }
@@ -88,10 +95,11 @@ fn hunt(luminance: f32, chrominance: f32) -> f32 {
 }
 
 fn hyab(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (a[0] - b[0]).abs() + ((a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])).sqrt()
+    (a[0] - b[0]).abs() + (a[1] - b[1]).hypot(a[2] - b[2])
 }
 
 /// The largest color difference FLIP expects (green vs. blue), after the `gqc` power.
+#[must_use]
 pub fn max_distance() -> f32 {
     let hunted = |lab: [f32; 3]| [lab[0], hunt(lab[0], lab[1]), hunt(lab[0], lab[2])];
     let green = hunted(xyz_to_lab(linear_rgb_to_xyz([0.0, 1.0, 0.0])));
@@ -110,6 +118,8 @@ fn gaussian_sqrt(x2: f32, a: f32, b: f32) -> f32 {
 }
 
 /// The CSF filters: (Y, Cx) and the two separated Cz Gaussians, per tap.
+#[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "the radius is a few dozen pixels at any real PPD")]
 pub fn spatial_filters(ppd: f32) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
     let (a1, b1) = ([1.0f32, 1.0, 34.1], [0.0047f32, 0.0053, 0.04]);
     let (a2, b2) = ([0.0f32, 0.0, 13.5], [1.0e-5f32, 1.0e-5, 0.025]);
@@ -130,13 +140,15 @@ pub fn spatial_filters(ppd: f32) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
         ycx.push(v);
         cz.push(w);
     }
-    let norm_cz = 1.0 / (sum_cz[0] * sum_cz[0] + sum_cz[1] * sum_cz[1]).sqrt();
+    let norm_cz = 1.0 / sum_cz[0].hypot(sum_cz[1]);
     let ycx = ycx.iter().map(|v| [v[0] * (1.0 / sum_ycx[0]), v[1] * (1.0 / sum_ycx[1])]).collect();
     let cz = cz.iter().map(|w| [w[0] * norm_cz, w[1] * norm_cz]).collect();
     (ycx, cz)
 }
 
 /// Gaussian, its first and its second derivative, normalized as FLIP does.
+#[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "the radius is a few dozen pixels at any real PPD")]
 pub fn feature_filter(ppd: f32) -> Vec<[f32; 3]> {
     let sd = 0.5 * GW * ppd;
     let radius = (3.0 * sd).ceil() as i32;
@@ -149,15 +161,15 @@ pub fn feature_filter(ppd: f32) -> Vec<[f32; 3]> {
         g_sum += g;
         let dg = -xf * g;
         if dg > 0.0 {
-            dg_pos += dg
+            dg_pos += dg;
         } else {
-            dg_neg -= dg
+            dg_neg -= dg;
         }
         let ddg = (xf * xf / (sd * sd) - 1.0) * g;
         if ddg > 0.0 {
-            ddg_pos += ddg
+            ddg_pos += ddg;
         } else {
-            ddg_neg -= ddg
+            ddg_neg -= ddg;
         }
         taps.push([g, dg, ddg]);
     }
@@ -173,6 +185,7 @@ pub fn feature_filter(ppd: f32) -> Vec<[f32; 3]> {
 }
 
 /// LDR-FLIP error map of two linear RGB images (clamped to [0, 1]).
+#[must_use]
 pub fn ldr(reference: &RgbImage, test: &RgbImage, ppd: f32) -> Vec<f32> {
     let to_ycxcz = |img: &RgbImage| -> Vec<[f32; 3]> {
         img.px.iter().map(|&c| xyz_to_ycxcz(linear_rgb_to_xyz(c.map(|v| v.clamp(0.0, 1.0))))).collect()
@@ -184,24 +197,23 @@ pub fn ldr(reference: &RgbImage, test: &RgbImage, ppd: f32) -> Vec<f32> {
     error
 }
 
-/// Clamped index along one axis.
-fn clamp_index(i: i32, n: usize) -> usize {
-    i.clamp(0, n as i32 - 1) as usize
+/// Index of tap `k` of a filter `2 * half + 1` taps wide centred on `i`, clamped to `0..n`.
+fn tap_index(i: usize, k: usize, half: usize, n: usize) -> usize {
+    (i + k).saturating_sub(half).min(n - 1)
 }
 
 fn color_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f32) -> Vec<f32> {
     let cmax = max_distance();
     let pccmax = GPC * cmax;
     let (ycx, cz) = spatial_filters(ppd);
-    let half = (ycx.len() / 2) as i32;
+    let half = ycx.len() / 2;
     // Horizontal pass: (Y, Cx) and the two Cz components, for both images.
     let mut inter = vec![[[0.0f32; 4]; 2]; w * h];
     for y in 0..h {
         for x in 0..w {
             let mut acc = [[0.0f32; 4]; 2];
-            for ix in -half..=half {
-                let xx = clamp_index(x as i32 + ix, w);
-                let (wy, wz) = (ycx[(ix + half) as usize], cz[(ix + half) as usize]);
+            for (k, (&wy, &wz)) in ycx.iter().zip(&cz).enumerate() {
+                let xx = tap_index(x, k, half, w);
                 for (k, img) in [r, t].into_iter().enumerate() {
                     let c = img[y * w + xx];
                     acc[k][0] += wy[0] * c[0];
@@ -217,9 +229,8 @@ fn color_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f32
     for y in 0..h {
         for x in 0..w {
             let mut acc = [[0.0f32; 4]; 2];
-            for iy in -half..=half {
-                let yy = clamp_index(y as i32 + iy, h);
-                let (wy, wz) = (ycx[(iy + half) as usize], cz[(iy + half) as usize]);
+            for (k, (&wy, &wz)) in ycx.iter().zip(&cz).enumerate() {
+                let yy = tap_index(y, k, half, h);
                 for (k, a) in acc.iter_mut().enumerate() {
                     let v = inter[yy * w + x][k];
                     a[0] += wy[0] * v[0];
@@ -243,15 +254,14 @@ fn color_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f32
 
 fn feature_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f32, error: &mut [f32]) {
     let filter = feature_filter(ppd);
-    let half = (filter.len() / 2) as i32;
+    let half = filter.len() / 2;
     let (one_over_116, sixteen_over_116) = (1.0f32 / 116.0, 16.0f32 / 116.0);
     let mut inter = vec![[[0.0f32; 3]; 2]; w * h];
     for y in 0..h {
         for x in 0..w {
             let mut acc = [[0.0f32; 3]; 2];
-            for ix in -half..=half {
-                let xx = clamp_index(x as i32 + ix, w);
-                let f = filter[(ix + half) as usize];
+            for (k, &f) in filter.iter().enumerate() {
+                let xx = tap_index(x, k, half, w);
                 for (k, img) in [r, t].into_iter().enumerate() {
                     let v = img[y * w + xx][0] * one_over_116 + sixteen_over_116;
                     acc[k][0] += f[1] * v;
@@ -267,9 +277,8 @@ fn feature_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f
         for x in 0..w {
             // Per image: dx, ddx, dy, ddy.
             let mut acc = [[0.0f32; 4]; 2];
-            for iy in -half..=half {
-                let yy = clamp_index(y as i32 + iy, h);
-                let f = filter[(iy + half) as usize];
+            for (k, &f) in filter.iter().enumerate() {
+                let yy = tap_index(y, k, half, h);
                 for (k, a) in acc.iter_mut().enumerate() {
                     let v = inter[yy * w + x][k];
                     a[0] += f[0] * v[0];
@@ -278,8 +287,8 @@ fn feature_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f
                     a[3] += f[2] * v[2];
                 }
             }
-            let edge = |a: [f32; 4]| (a[0] * a[0] + a[2] * a[2]).sqrt();
-            let point = |a: [f32; 4]| (a[1] * a[1] + a[3] * a[3]).sqrt();
+            let edge = |a: [f32; 4]| a[0].hypot(a[2]);
+            let point = |a: [f32; 4]| a[1].hypot(a[3]);
             let edge_diff = (edge(acc[0]) - edge(acc[1])).abs();
             let point_diff = (point(acc[0]) - point(acc[1])).abs();
             let feature = (norm * edge_diff.max(point_diff)).powf(GQF);
@@ -292,18 +301,29 @@ fn feature_difference(r: &[[f32; 3]], t: &[[f32; 3]], w: usize, h: usize, ppd: f
 /// The exposure range HDR-FLIP covers, from the reference image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Exposures {
+    /// The lowest exposure, in stops.
     pub start: f32,
+    /// The highest exposure, in stops.
     pub stop: f32,
+    /// Number of exposures from `start` to `stop`, at least 2.
     pub count: usize,
 }
 
 impl Exposures {
     /// As FLIP computes them for ACES: from the brightest pixel to the median luminance.
+    #[must_use]
     pub fn of(reference: &RgbImage) -> Self {
         Self::from_luminance(reference.px.iter().map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).collect())
     }
 
     /// The same from the reference's luminance values.
+    #[must_use]
+    #[expect(clippy::suspicious_operation_groupings, reason = "the root of FLIP's ACES quadratic, as written")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "at least 2, and a float image spans far fewer stops than usize holds"
+    )]
     pub fn from_luminance(mut luminance: Vec<f32>) -> Self {
         let t = 0.85f32;
         let (a, b, c) = (ACES[0] - t * ACES[3], ACES[1] - t * ACES[4], ACES[2] - t * ACES[5]);
@@ -321,6 +341,8 @@ impl Exposures {
         Self { start, stop, count: 2f32.max((stop - start).ceil()) as usize }
     }
 
+    /// The `i`th of the `count` exposures, in stops.
+    #[must_use]
     pub fn exposure(&self, i: usize) -> f32 {
         let step = (self.stop - self.start) / (self.count - 1) as f32;
         self.start + i as f32 * step
@@ -337,6 +359,7 @@ pub(crate) fn tone_map(c: [f32; 3], exposure: f32) -> [f32; 3] {
 }
 
 /// HDR-FLIP error map: the largest LDR-FLIP error over the exposures, per pixel.
+#[must_use]
 pub fn hdr(reference: &RgbImage, test: &RgbImage, ppd: f32) -> (Vec<f32>, Exposures) {
     let exposures = Exposures::of(reference);
     let mut error = vec![0.0f32; reference.px.len()];
@@ -353,6 +376,7 @@ pub fn hdr(reference: &RgbImage, test: &RgbImage, ppd: f32) -> (Vec<f32>, Exposu
 }
 
 /// Mean of an error map, as FLIP reports it.
+#[must_use]
 pub fn mean(error: &[f32]) -> f64 {
     error.iter().map(|&v| f64::from(v)).sum::<f64>() / error.len() as f64
 }

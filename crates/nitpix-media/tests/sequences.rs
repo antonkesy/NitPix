@@ -1,6 +1,8 @@
 //! Image sequences (R-54): a directory or a `%04d` pattern of PNG or EXR files plays as video,
 //! each frame exactly the file's samples, at the set frame rate.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::{Path, PathBuf};
 
 use image::{ImageBuffer, Rgb, Rgba};
@@ -9,7 +11,8 @@ use nitpix_media::{Sequence, Still, is_sequence};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nitpix-seq-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // Left over from an earlier run, if anything.
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -24,8 +27,9 @@ fn bytes(path: &Path) -> Vec<u8> {
 fn r_54_png16_sequence_is_bit_exact() {
     let dir = temp_dir("png");
     for i in 0..3u16 {
-        let image =
-            ImageBuffer::<Rgb<u16>, _>::from_fn(7, 5, |x, y| Rgb([i * 1000 + x as u16, 40_000 + y as u16, 65_535 - i]));
+        let image = ImageBuffer::<Rgb<u16>, _>::from_fn(7, 5, |x, y| {
+            Rgb([i * 1000 + u16::try_from(x).unwrap(), 40_000 + u16::try_from(y).unwrap(), 65_535 - i])
+        });
         image.save(dir.join(format!("shot_{:04}.png", i + 1))).unwrap();
     }
     // Not part of it: another name, another extension.
@@ -47,7 +51,7 @@ fn r_54_png16_sequence_is_bit_exact() {
             assert_eq!(got, bytes(&dir.join(format!("shot_{:04}.png", n + 1))), "frame {n}");
         }
     }
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -70,7 +74,7 @@ fn r_54_exr_sequence_and_size_changes() {
     // A frame of another size is refused when it is reached.
     ImageBuffer::<Rgba<f32>, _>::from_pixel(3, 3, Rgba([0.0; 4])).save(dir.join("f2.exr")).unwrap();
     let sequence = Sequence::open(&dir.join("f%d.exr"), None).unwrap();
-    assert!(sequence.frame(2).is_err());
+    sequence.frame(2).unwrap_err();
     assert!(Sequence::open(&dir.join("g%d.exr"), None).is_err(), "no files");
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }

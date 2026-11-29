@@ -21,7 +21,7 @@ use crate::tools::{cargo, check_libclang, ffmpeg_dlls, require, run as run_cmd, 
 /// The glibc the Linux build needs: that of the release runner, ubuntu-22.04 (D-29).
 const GLIBC_BASELINE: &str = "2.35 (Ubuntu 22.04, Debian 12, RHEL 9 or newer)";
 
-pub fn run(args: &[String]) -> Result<()> {
+pub(crate) fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         bail!("package takes no arguments");
     }
@@ -127,7 +127,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 /// `cargo xtask release-notes <tag>`: the GitHub release notes, built from `docs/milestones/`.
-pub fn notes(args: &[String]) -> Result<()> {
+pub(crate) fn notes(args: &[String]) -> Result<()> {
     let [tag] = args else { bail!("release-notes takes the tag, e.g. v0.1.0") };
     let ws = workspace_root();
     let repository = package_field(&ws, "repository")?;

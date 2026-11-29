@@ -24,7 +24,7 @@ use crate::slot::{ColorOverride, Gpu};
 
 /// A region of interest in reference pixels (R-21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Roi {
+pub(crate) struct Roi {
     pub x: u32,
     pub y: u32,
     pub w: u32,
@@ -34,18 +34,18 @@ pub struct Roi {
 impl Roi {
     /// Snapped to even coordinates and clamped to the frame, so 4:2:0 and 4:2:2 chroma samples
     /// stay whole (D-74). `None` if nothing is left.
-    pub fn snapped(self, width: u32, height: u32) -> Option<Roi> {
+    pub(crate) fn snapped(self, width: u32, height: u32) -> Option<Self> {
         let x = (self.x & !1).min(width);
         let y = (self.y & !1).min(height);
         let even = |v: u32, start: u32, full: u32| if start + v >= full { full - start } else { v & !1 };
         let (w, h) = (even(self.w, x, width), even(self.h, y, height));
-        (w > 0 && h > 0).then_some(Roi { x, y, w, h })
+        (w > 0 && h > 0).then_some(Self { x, y, w, h })
     }
 }
 
 /// Metrics of one frame pair.
 #[derive(Clone, Debug)]
-pub struct FrameMetrics {
+pub(crate) struct FrameMetrics {
     pub psnr: Psnr,
     pub ssim: Ssim,
     /// `None` where MS-SSIM doesn't apply (RGB, too small); the reason is in [`SlotMetrics`].
@@ -58,7 +58,7 @@ pub struct FrameMetrics {
 
 /// Everything computed for one source against the reference.
 #[derive(Clone, Debug, Default)]
-pub struct SlotMetrics {
+pub(crate) struct SlotMetrics {
     /// Why no metrics could be computed (R-41), shown in place of the values.
     pub error: Option<String>,
     pub ms_ssim_note: Option<String>,
@@ -70,7 +70,8 @@ pub struct SlotMetrics {
 
 /// What a job computes; in the app, a change restarts it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct JobSettings {
+#[expect(clippy::struct_excessive_bools, reason = "one switch per metric")]
+pub(crate) struct JobSettings {
     /// Index of the reference in the job's sources.
     pub reference: usize,
     /// Per slot: open id, frame offset and color override (only compared, to restart the job).
@@ -84,7 +85,7 @@ pub struct JobSettings {
     pub delta_e: bool,
 }
 
-pub enum JobEvent {
+pub(crate) enum JobEvent {
     Frame { slot: usize, frame: usize, metrics: Box<FrameMetrics> },
     SlotError { slot: usize, message: String },
     MsSsimNote { slot: usize, note: String },
@@ -95,24 +96,24 @@ pub enum JobEvent {
 
 impl JobEvent {
     /// Takes the event into `results` (indexed by slot) and the count of frames done.
-    pub fn apply(self, results: &mut [SlotMetrics], done: &mut usize) {
+    pub(crate) fn apply(self, results: &mut [SlotMetrics], done: &mut usize) {
         match self {
-            JobEvent::Frame { slot, frame, metrics } => {
+            Self::Frame { slot, frame, metrics } => {
                 if let Some(f) = results.get_mut(slot).and_then(|r| r.frames.get_mut(frame)) {
                     *f = Some(*metrics);
                 }
             }
-            JobEvent::SlotError { slot, message } => results[slot].error = Some(message),
-            JobEvent::MsSsimNote { slot, note } => results[slot].ms_ssim_note = Some(note),
-            JobEvent::Vmaf { slot, result } => results[slot].vmaf = Some(result),
-            JobEvent::Xpsnr { slot, result } => results[slot].xpsnr = Some(result),
-            JobEvent::Progress(n) => *done = n,
+            Self::SlotError { slot, message } => results[slot].error = Some(message),
+            Self::MsSsimNote { slot, note } => results[slot].ms_ssim_note = Some(note),
+            Self::Vmaf { slot, result } => results[slot].vmaf = Some(result),
+            Self::Xpsnr { slot, result } => results[slot].xpsnr = Some(result),
+            Self::Progress(n) => *done = n,
         }
     }
 }
 
 /// The GPU work a metrics job needs, created once.
-pub struct Kernels {
+pub(crate) struct Kernels {
     pub(crate) metrics: MetricKernels,
     pub(crate) flip: FlipKernels,
     pub(crate) delta_e: DeltaEKernels,
@@ -120,7 +121,7 @@ pub struct Kernels {
 }
 
 impl Kernels {
-    pub fn new(gpu: &Gpu) -> Self {
+    pub(crate) fn new(gpu: &Gpu) -> Self {
         Self {
             metrics: MetricKernels::new(&gpu.device, &gpu.queue),
             flip: FlipKernels::new(&gpu.device, &gpu.queue),
@@ -131,7 +132,7 @@ impl Kernels {
 }
 
 /// One source as the job opens it.
-pub struct JobSource {
+pub(crate) struct JobSource {
     pub slot: usize,
     pub path: PathBuf,
     pub options: OpenOptions,
@@ -146,22 +147,23 @@ type Prefetched = Result<(Frame, Vec<Component>), String>;
 /// decoding overlaps the GPU work. The thread ends when the receiver is dropped.
 fn prefetch(mut source: AnySource, numbers: Vec<usize>, roi: Option<Roi>) -> Receiver<Prefetched> {
     let (tx, rx) = crossbeam_channel::bounded(3);
-    std::thread::Builder::new()
-        .name("metrics decode".into())
-        .spawn(move || {
-            for n in numbers {
-                let frame = source.frame(n).map_err(|e| e.to_string()).and_then(|f| match roi {
-                    Some(r) => f.frame.crop(r.x, r.y, r.w, r.h).map_err(|e| e.to_string()),
-                    None => Ok(f.frame),
-                });
-                let item = frame.and_then(|f| components(&f).map(|c| (f, c)).map_err(|e| e.to_string()));
-                let failed = item.is_err();
-                if tx.send(item).is_err() || failed {
-                    return;
-                }
+    // If no thread starts, `tx` is dropped with the closure and the job reports a stopped decoder.
+    let spawned = std::thread::Builder::new().name("metrics decode".into()).spawn(move || {
+        for n in numbers {
+            let frame = source.frame(n).map_err(|e| e.to_string()).and_then(|f| match roi {
+                Some(r) => f.frame.crop(r.x, r.y, r.w, r.h).map_err(|e| e.to_string()),
+                None => Ok(f.frame),
+            });
+            let item = frame.and_then(|f| components(&f).map(|c| (f, c)).map_err(|e| e.to_string()));
+            let failed = item.is_err();
+            if tx.send(item).is_err() || failed {
+                return;
             }
-        })
-        .expect("spawning a metrics decode thread");
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!("starting a metrics decode thread: {e}");
+    }
     rx
 }
 
@@ -176,7 +178,8 @@ struct Compared {
 }
 
 /// Runs the job; `send` gets the results as they come. Returns early when `cancel` is set.
-pub fn run(
+#[expect(clippy::too_many_lines, reason = "the per-frame loop over every metric, in one place")]
+pub(crate) fn run(
     sources: &[JobSource],
     key: &JobSettings,
     kernels: &Kernels,
@@ -184,11 +187,11 @@ pub fn run(
     send: &impl Fn(JobEvent),
 ) -> Result<(), String> {
     let (reference, roi, vmaf) = (key.reference, key.roi, key.vmaf);
-    let open = |s: &JobSource| AnySource::open(&s.path, s.options.clone()).map_err(|e| e.to_string());
+    let open = |s: &JobSource| AnySource::open(&s.path, s.options).map_err(|e| e.to_string());
     let converter = DisplayConverter::new(&kernels.gpu.device, &kernels.gpu.queue);
     let ppd = flip::default_ppd();
     // FLIP and ΔE compare what is shown: the display path's working light (D-78, D-92).
-    let shown = |frame: &Frame, color: &ColorOverride| converter.convert(frame, &color.apply(frame.color));
+    let shown = |frame: &Frame, color: &ColorOverride| converter.convert(frame, color.apply(frame.color));
     let reference = &sources[reference];
     let ref_source = open(reference)?;
     let ref_size = (ref_source.info().video.width, ref_source.info().video.height);
@@ -223,39 +226,39 @@ pub fn run(
             return Ok(());
         }
         let (ref_frame, ref_components) =
-            ref_frames.recv().map_err(|_| "the reference decoder stopped".to_owned())??;
+            ref_frames.recv().map_err(|e| format!("the reference decoder stopped ({e})"))??;
         let ref_gpu = kernels.metrics.upload(&ref_components);
         let ref_shown = if key.flip || key.delta_e { shown(&ref_frame, &reference.color) } else { None };
         let ref_hdr = ref_shown.as_ref().is_some_and(|d| d.conversion.is_hdr());
         let (w, h) = (ref_frame.width, ref_frame.height);
         let ref_linear =
-            ref_shown.as_ref().filter(|_| key.flip).map(|d| kernels.flip.from_working(&d.working_view, w, h));
+            ref_shown.as_ref().filter(|_| key.flip).map(|d| kernels.flip.rgb_from_working(&d.working_view, w, h));
         let exposures = match &ref_linear {
-            Some(rgb) if ref_hdr => Some(Exposures::of(&kernels.flip.download(rgb))),
+            Some(rgb) if ref_hdr => Some(Exposures::of(&kernels.flip.download(rgb).map_err(|e| e.to_string())?)),
             _ => None,
         };
         let delta_e_kind = if ref_hdr { DeltaEKind::Itp } else { DeltaEKind::Ciede2000 };
         for c in compared.iter_mut().filter(|c| !c.failed) {
             let color = sources.iter().find(|s| s.slot == c.slot).map_or_else(ColorOverride::default, |s| s.color);
             let result = (|| -> Result<FrameMetrics, String> {
-                let (frame, components) = c.frames.recv().map_err(|_| "the decoder stopped".to_owned())??;
+                let (frame, components) = c.frames.recv().map_err(|e| format!("the decoder stopped ({e})"))??;
                 let gpu = kernels.metrics.upload(&components);
                 let psnr = kernels.metrics.psnr(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
                 let ssim = kernels.metrics.ssim(&ref_gpu, &gpu).map_err(|e| e.to_string())?;
                 let test_shown = ref_shown.as_ref().and_then(|_| shown(&frame, &color));
                 let flip = match (&ref_linear, &test_shown) {
                     (Some(r), Some(d)) => {
-                        let d = kernels.flip.from_working(&d.working_view, w, h);
-                        Some(match exposures {
-                            Some(e) => kernels.flip.hdr(r, &d, ppd, e),
-                            None => kernels.flip.ldr(r, &d, ppd),
-                        })
+                        let d = kernels.flip.rgb_from_working(&d.working_view, w, h);
+                        let mean =
+                            exposures.map_or_else(|| kernels.flip.ldr(r, &d, ppd), |e| kernels.flip.hdr(r, &d, ppd, e));
+                        Some(mean.map_err(|e| e.to_string())?)
                     }
                     _ => None,
                 };
                 let delta_e = match (&ref_shown, &test_shown) {
                     (Some(r), Some(d)) if key.delta_e => {
-                        Some((delta_e_kind, kernels.delta_e.mean(&r.working_view, &d.working_view, w, h, delta_e_kind)))
+                        let mean = kernels.delta_e.mean(&r.working_view, &d.working_view, w, h, delta_e_kind);
+                        Some((delta_e_kind, mean.map_err(|e| e.to_string())?))
                     }
                     _ => None,
                 };

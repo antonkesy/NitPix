@@ -16,19 +16,19 @@ const PLAYBACK_BUFFER: usize = 3;
 
 /// The GPU objects frames are converted with.
 #[derive(Clone)]
-pub struct Gpu {
+pub(crate) struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
 }
 
-pub struct Shown {
+pub(crate) struct Shown {
     pub frame: DecodedFrame,
     pub display: DisplayTexture,
 }
 
 /// Manual alignment against the reference (R-40), on top of the automatic size ratio.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Align {
+pub(crate) struct Align {
     /// Extra scale factor (1 = sizes matched by width ratio only).
     pub scale: f32,
     /// Shift in reference pixels.
@@ -43,8 +43,8 @@ impl Default for Align {
 
 /// The user's color description for a source, overriding the file's tags field by field (R-16).
 /// `None` keeps what the file says.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ColorOverride {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColorOverride {
     pub primaries: Option<Primaries>,
     pub transfer: Option<Transfer>,
     pub matrix: Option<Matrix>,
@@ -52,7 +52,7 @@ pub struct ColorOverride {
 }
 
 impl ColorOverride {
-    pub fn apply(&self, color: ColorInfo) -> ColorInfo {
+    pub(crate) fn apply(self, color: ColorInfo) -> ColorInfo {
         ColorInfo {
             primaries: self.primaries.unwrap_or(color.primaries),
             transfer: self.transfer.unwrap_or(color.transfer),
@@ -62,12 +62,12 @@ impl ColorOverride {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+    pub(crate) fn is_empty(self) -> bool {
+        self == Self::default()
     }
 }
 
-pub struct Slot {
+pub(crate) struct Slot {
     pub path: PathBuf,
     /// How the file was opened, so the metrics job can open it again.
     pub options: OpenOptions,
@@ -100,17 +100,18 @@ pub struct Slot {
 }
 
 impl Slot {
-    pub fn open(path: PathBuf, options: OpenOptions, gpu: &Gpu, ctx: &egui::Context) -> Self {
+    pub(crate) fn open(path: PathBuf, options: OpenOptions, gpu: &Gpu, ctx: &egui::Context) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let converter = DisplayConverter::new(&gpu.device, &gpu.queue);
         let color_override = Arc::new(Mutex::new(ColorOverride::default()));
-        let shared = color_override.clone();
+        let shared = Arc::clone(&color_override);
         let hook = Box::new(move |frame: &DecodedFrame| {
             let color = shared.lock().map_or(frame.frame.color, |o| o.apply(frame.frame.color));
-            converter.convert(&frame.frame, &color).map(GpuHandle::new)
+            converter.convert(&frame.frame, color).map(GpuHandle::new)
         });
         let repaint = ctx.clone();
-        let worker = SourceWorker::spawn(path.clone(), options.clone(), Some(hook), move || repaint.request_repaint());
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let worker = SourceWorker::spawn(path.clone(), options, Some(hook), move || repaint.request_repaint());
         Self {
             path,
             options,
@@ -134,22 +135,22 @@ impl Slot {
         }
     }
 
-    pub fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
     }
 
     /// Size of the source's frames, once known.
-    pub fn size(&self) -> Option<[u32; 2]> {
+    pub(crate) fn size(&self) -> Option<[u32; 2]> {
         self.info.as_ref().map(|i| [i.video.width, i.video.height])
     }
 
-    pub fn frame_duration(&self) -> f64 {
-        let rate = self.info.as_ref().and_then(|i| i.video.avg_frame_rate).map_or(25.0, |r| r.as_f64());
+    pub(crate) fn frame_duration(&self) -> f64 {
+        let rate = self.info.as_ref().and_then(|i| i.video.avg_frame_rate).map_or(25.0, nitpix_core::Rational::as_f64);
         1.0 / rate.max(1.0)
     }
 
     /// Shows exactly frame `number` (scrub, step). Stops playback.
-    pub fn show(&mut self, number: usize) {
+    pub(crate) fn show(&mut self, number: usize) {
         self.playing = false;
         if self.requested == Some(number) && self.queue.is_empty() {
             return;
@@ -158,12 +159,12 @@ impl Slot {
         self.restart(Command::Show { number });
     }
 
-    pub fn color_override(&self) -> ColorOverride {
+    pub(crate) fn color_override(&self) -> ColorOverride {
         self.color_override.lock().map(|o| *o).unwrap_or_default()
     }
 
     /// Changes the color override and converts the shown frame again (R-16).
-    pub fn set_color_override(&mut self, value: ColorOverride) {
+    pub(crate) fn set_color_override(&mut self, value: ColorOverride) {
         if let Ok(mut o) = self.color_override.lock() {
             *o = value;
         }
@@ -175,10 +176,10 @@ impl Slot {
 
     /// Relative peak for tone mapping (R-15): the mastering display's peak, else MaxCLL, else
     /// 1000 cd/m² (D-63).
-    pub fn tone_map_peak(&self) -> f32 {
+    pub(crate) fn tone_map_peak(&self) -> f32 {
         let hdr = self.info.as_ref().map(|i| &i.video.hdr);
         let nits = hdr
-            .and_then(|h| h.mastering_display.map(|m| m.max_luminance.as_f64() as f32))
+            .and_then(|h| h.mastering_display.map(|m| crate::numeric::to_f32(m.max_luminance.as_f64())))
             .filter(|&n| n > 0.0)
             .or_else(|| hdr.and_then(|h| h.content_light.map(|c| c.max_cll as f32)).filter(|&n| n > 0.0))
             .unwrap_or(1000.0);
@@ -186,13 +187,13 @@ impl Slot {
     }
 
     /// Decodes `from..=last` in order for playback.
-    pub fn play(&mut self, from: usize, last: usize) {
+    pub(crate) fn play(&mut self, from: usize, last: usize) {
         self.playing = true;
         self.requested = None;
         self.restart(Command::Play { from, last, loop_start: None });
     }
 
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if self.playing {
             self.playing = false;
             self.restart(Command::Stop);
@@ -205,7 +206,7 @@ impl Slot {
     }
 
     /// Takes events from the decode thread. Returns true when the source has just opened.
-    pub fn poll(&mut self) -> bool {
+    pub(crate) fn poll(&mut self) -> bool {
         let mut opened = false;
         while !self.playing || self.queue.len() < PLAYBACK_BUFFER {
             let Some(event) = self.worker.try_recv() else { break };
@@ -226,7 +227,7 @@ impl Slot {
                     if self.playing {
                         self.queue.push_back((frame, display));
                     } else {
-                        self.present(frame, display);
+                        self.present(frame, display.as_ref());
                     }
                 }
                 Event::Error { generation, message } if generation == self.generation => self.error = Some(message),
@@ -240,7 +241,7 @@ impl Slot {
 
     /// While playing: shows the newest queued frame due at timeline time `t`. Returns the
     /// timeline time of the next queued frame, if any.
-    pub fn present_due(&mut self, t: f64) -> Option<f64> {
+    pub(crate) fn present_due(&mut self, t: f64) -> Option<f64> {
         let timing = self.timing.as_ref()?;
         let mut due = None;
         while let Some((frame, _)) = self.queue.front() {
@@ -251,7 +252,7 @@ impl Slot {
         }
         let next = self.queue.front().map(|(f, _)| timing.time_of(f.meta.number));
         if let Some((frame, display)) = due {
-            self.present(frame, display);
+            self.present(frame, display.as_ref());
             self.presented += 1;
         }
         next
@@ -259,7 +260,7 @@ impl Slot {
 
     /// The shown frame with CPU pixels, for the inspector; `None` while a zero-copy frame's
     /// CPU copy is still on its way (see [`Self::request_cpu_frame`]).
-    pub fn inspectable(&self) -> Option<&DecodedFrame> {
+    pub(crate) fn inspectable(&self) -> Option<&DecodedFrame> {
         let shown = self.shown.as_ref()?;
         if shown.frame.frame.cpu_planes().is_some() {
             return Some(&shown.frame);
@@ -269,7 +270,7 @@ impl Slot {
 
     /// Zero-copy frames have no CPU pixels: while paused, ask the decode thread once per frame
     /// for a downloaded copy so the inspector can read raw values (M3a).
-    pub fn request_cpu_frame(&mut self) {
+    pub(crate) fn request_cpu_frame(&mut self) {
         let Some(shown) = &self.shown else { return };
         let number = shown.frame.meta.number;
         if self.playing || self.inspectable().is_some() || self.cpu_requested == Some(number) {
@@ -279,7 +280,7 @@ impl Slot {
         self.worker.send(Command::Download { number });
     }
 
-    pub fn log_stats(&self, index: usize, seconds: f64) {
+    pub(crate) fn log_stats(&self, index: usize, seconds: f64) {
         let decoder = self.info.as_ref().map_or_else(String::new, |i| i.video.decoder.describe());
         tracing::info!(
             slot = index + 1,
@@ -291,12 +292,12 @@ impl Slot {
         );
     }
 
-    pub fn is_buffering(&self) -> bool {
+    pub(crate) fn is_buffering(&self) -> bool {
         self.playing && self.queue.is_empty()
     }
 
-    fn present(&mut self, frame: DecodedFrame, display: Option<GpuHandle>) {
-        match display.as_ref().and_then(|h| h.downcast_ref::<DisplayTexture>()).cloned() {
+    fn present(&mut self, frame: DecodedFrame, display: Option<&GpuHandle>) {
+        match display.and_then(|h| h.downcast_ref::<DisplayTexture>()).cloned() {
             Some(display) => self.shown = Some(Shown { frame, display }),
             None => self.error = Some("the frame could not be prepared for display".into()),
         }

@@ -13,6 +13,7 @@ mod inspector;
 mod job;
 mod metric_map;
 mod metrics;
+mod numeric;
 mod raw_dialog;
 mod reload;
 mod scopes_ui;
@@ -35,6 +36,8 @@ const USAGE: &str =
               [--export-metrics <file.csv|json>] [--export-frames <folder>]] [FILE...]   (up to four files)
        nitpix metrics --help   (metrics without a window)";
 
+#[expect(clippy::too_many_lines, reason = "one match arm per command-line option")]
+#[expect(clippy::exit, clippy::print_stdout, reason = "--help prints the usage and ends")]
 fn parse_args() -> Result<app::Settings> {
     let mut args = std::env::args_os().skip(1);
     let mut settings = app::Settings {
@@ -72,7 +75,7 @@ fn parse_args() -> Result<app::Settings> {
                 settings.save_session = Some(args.next().context("--save-session needs a file")?.into());
             }
             Some("--screenshot") => {
-                settings.screenshot = Some(args.next().context("--screenshot needs a file")?.into())
+                settings.screenshot = Some(args.next().context("--screenshot needs a file")?.into());
             }
             Some("--scopes") => {
                 let name = args.next().context("--scopes needs a kind")?;
@@ -166,9 +169,9 @@ fn main() -> Result<()> {
     // `nitpix metrics …`: no window (R-53); exit code 1 when a source couldn't be compared.
     let Some(settings) = settings else {
         let complete = cli::metrics(std::env::args_os().skip(2))?;
-        std::process::exit(if complete { 0 } else { 1 });
+        std::process::exit(i32::from(!complete));
     };
-    let ffmpeg = report.loaded.version.clone();
+    let ffmpeg = report.loaded.version;
 
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -179,7 +182,7 @@ fn main() -> Result<()> {
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = nitpix_gpu::primary_backends();
         // Ask for DMA-BUF import where the adapter has it, for zero-copy decoding (M3a).
-        let base = setup.device_descriptor.clone();
+        let base = std::sync::Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = base(adapter);
             descriptor.required_features |= nitpix_gpu::interop::zero_copy_features(adapter);

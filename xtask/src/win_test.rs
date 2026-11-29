@@ -26,7 +26,7 @@ const WORKSPACE_TAR: &str = "nitpix-ws.tar.gz";
 /// Workspace paths the tests may need at runtime; missing ones are skipped.
 const WORKSPACE_PATHS: [&str; 4] = [".config", "Cargo.toml", "crates", "testdata"];
 
-pub fn run(args: &[String]) -> Result<()> {
+pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut software_only = false;
     let mut filters: &[String] = &[];
     for (i, arg) in args.iter().enumerate() {
@@ -95,12 +95,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let dlls = ffmpeg_dlls(&ffmpeg)?;
     if !dlls.is_empty() {
         powershell(win, &format!("New-Item -ItemType Directory -Force -Path (Join-Path {root} 'bin') | Out-Null"))?;
-        let dll_refs: Vec<&Path> = dlls.iter().map(|p| p.as_path()).collect();
+        let dll_refs: Vec<&Path> = dlls.iter().map(std::path::PathBuf::as_path).collect();
         upload(win, &dll_refs, &format!("{}/bin", win.test_dir))?;
     }
 
     println!("==> running tests on {}", win.destination());
-    let filter_args: String = filters.iter().map(|f| format!(" {}", ps_quote(f))).collect();
+    let filter_args: String = filters.iter().flat_map(|f| [" ".to_owned(), ps_quote(f)]).collect();
     let hw_check = if software_only { "" } else { "$env:NITPIX_EXPECT_HW_ADAPTER = '1'\n" };
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\

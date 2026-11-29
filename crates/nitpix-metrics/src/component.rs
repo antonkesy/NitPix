@@ -5,27 +5,37 @@ use nitpix_core::{Frame, PixelFormat};
 use crate::MetricError;
 
 /// One color component (Y, U, V or R, G, B) of a frame: `width × height` samples in rows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Component {
+    /// Y, U, V, R, G or B.
     pub name: &'static str,
+    /// Width in samples.
     pub width: u32,
+    /// Height in samples.
     pub height: u32,
     /// Largest code value: `2^bit_depth - 1`.
     pub max: u32,
+    /// `width × height` code values, row by row.
     pub samples: Vec<u16>,
     /// The frame's pixel format, for error messages.
     pub format: PixelFormat,
 }
 
 impl Component {
-    pub fn len(&self) -> usize {
+    /// Number of samples.
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.samples.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Whether there are no samples.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
 
+    /// The sample at `(x, y)`.
+    #[must_use]
     pub fn at(&self, x: u32, y: u32) -> u16 {
         self.samples[(y * self.width + x) as usize]
     }
@@ -33,6 +43,11 @@ impl Component {
 
 /// Splits a frame into its color components. Alpha is not a color component and is left out.
 /// Float formats have no integer code values and are not supported.
+///
+/// # Errors
+///
+/// [`MetricError::Unsupported`] for float formats, [`MetricError::NoCpuPlanes`] for frames
+/// without CPU planes.
 pub fn components(frame: &Frame) -> Result<Vec<Component>, MetricError> {
     let format = frame.format;
     if format.is_float() {
@@ -51,14 +66,15 @@ pub fn components(frame: &Frame) -> Result<Vec<Component>, MetricError> {
 
     let mut out = Vec::with_capacity(names.len());
     for (p, layout) in format.planes().iter().enumerate() {
-        let (w, h) = format.plane_size(p, frame.width, frame.height).expect("plane exists");
+        let (w, h) = layout.size(frame.width, frame.height);
         let stride_samples = usize::from(layout.components);
         // Color components stored in this plane: alpha (the fourth packed component) is skipped.
         let count = usize::from(layout.components).min(names.len() - out.len());
         for c in 0..count {
             let mut samples = Vec::with_capacity((w * h) as usize);
             for y in 0..h as usize {
-                let row = planes[p].row(y).expect("validated plane");
+                // Frame::new checked every plane against the format.
+                let row = planes[p].row(y).ok_or(MetricError::NoCpuPlanes)?;
                 let n = w as usize * stride_samples;
                 // Every `stride_samples`-th sample from `c` on, at native bit depth.
                 if wide {
@@ -82,7 +98,7 @@ mod tests {
     use super::*;
 
     fn frame(format: PixelFormat, width: u32, height: u32, planes: Vec<Plane>) -> Frame {
-        let info = FrameInfo { width, height, format, color: Default::default() };
+        let info = FrameInfo { width, height, format, color: nitpix_core::ColorInfo::default() };
         Frame::new(Timestamp::new(0, Rational::new(1, 25).unwrap()), info, FrameStorage::Cpu(planes)).unwrap()
     }
 

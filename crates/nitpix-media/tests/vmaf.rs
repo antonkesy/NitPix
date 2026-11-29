@@ -1,8 +1,10 @@
 //! R-19 / N-05: VMAF through the libvmaf filter matches FFmpeg's own run on the metric pairs.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 
-use nitpix_media::{HwDecode, OpenOptions, Source, Vmaf};
+use nitpix_media::{HwDecode, OpenOptions, Source, Vmaf, VmafOptions};
 
 fn testdata(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name)
@@ -25,7 +27,7 @@ fn r_19_vmaf_matches_ffmpeg_libvmaf() {
         let (mut r, mut d) = (open(reference), open(distorted));
         let info = r.info().video.clone();
         let first = r.frame(0).unwrap().frame;
-        let mut vmaf = Vmaf::new(info.width, info.height, first.format, 2, Default::default()).unwrap();
+        let mut vmaf = Vmaf::new(info.width, info.height, first.format, 2, VmafOptions::default()).unwrap();
         for n in 0..r.frame_count() {
             vmaf.push(&d.frame(n).unwrap().frame, &r.frame(n).unwrap().frame).unwrap();
         }
@@ -55,13 +57,13 @@ fn log_values(file: &str, key: &str) -> Vec<f64> {
 }
 
 fn max_difference(a: &[f64], b: &[f64]) -> f64 {
-    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), b.len(), "frame counts differ");
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
 }
 
 #[test]
 fn r_51_r_52_vmaf_models_and_cambi_match_ffmpeg() {
-    use nitpix_media::{VmafModel, VmafOptions};
+    use nitpix_media::VmafModel;
     if !nitpix_media::ffmpeg::vmaf::available() {
         eprintln!("the loaded FFmpeg has no libvmaf; skipped");
         return;

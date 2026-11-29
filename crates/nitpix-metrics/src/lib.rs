@@ -22,22 +22,31 @@ pub use ssim::Ssim;
 
 use nitpix_core::PixelFormat;
 
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+/// Why a metric couldn't be computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MetricError {
     /// R-41: metrics need equal resolution.
     #[error("{0}×{1} vs. {2}×{3}")]
     Size(u32, u32, u32, u32),
+    /// The frames' components differ in count, size or bit depth.
     #[error("different sample layouts: {0} vs. {1}")]
     Layout(PixelFormat, PixelFormat),
+    /// The metric doesn't take this format.
     #[error("{0} is not supported by this metric")]
     Unsupported(PixelFormat),
+    /// The frames are smaller than the metric's window.
     #[error("too small for this metric (needs at least {0}×{1})")]
     TooSmall(u32, u32),
+    /// The frame lives on the GPU or a hardware surface.
     #[error("the frame has no CPU pixels")]
     NoCpuPlanes,
 }
 
 /// Checks that two component lists can be compared: same count, sizes and bit depths.
+///
+/// # Errors
+///
+/// [`MetricError::Size`] or [`MetricError::Layout`] when they differ.
 pub fn check_pair(reference: &[Component], distorted: &[Component]) -> Result<(), MetricError> {
     let (r, d) = (&reference[0], &distorted[0]);
     if (r.width, r.height) != (d.width, d.height) {
@@ -53,6 +62,7 @@ pub fn check_pair(reference: &[Component], distorted: &[Component]) -> Result<()
 
 /// The share of all samples that each component holds; FFmpeg weights its "average" and "All"
 /// values this way.
+#[must_use]
 pub fn weights(components: &[Component]) -> Vec<f64> {
     let size = |c: &Component| f64::from(c.width) * f64::from(c.height);
     let total: f64 = components.iter().map(size).sum();

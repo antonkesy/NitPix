@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use nitpix_core::{ColorInfo, Frame, PixelFormat};
+use nitpix_core::{ColorInfo, Frame, PixelFormat, Plane, PlaneLayout};
 
 use super::{DisplayConversion, transfer_code};
 
@@ -15,10 +15,13 @@ use super::{DisplayConversion, transfer_code};
 pub struct DisplayTexture {
     /// Relative linear light in BT.2020 primaries, alpha in `a` (`Rgba16Float`).
     pub working: wgpu::Texture,
+    /// View of [`Self::working`].
     pub working_view: wgpu::TextureView,
     /// Normalized code values: Y, U, V (or R, G, B) and alpha (`Rgba16Float`).
     pub codes: wgpu::Texture,
+    /// View of [`Self::codes`].
     pub codes_view: wgpu::TextureView,
+    /// The conversion that was applied.
     pub conversion: DisplayConversion,
     /// Hands the textures back to the converter's pool once the last clone is dropped.
     _lease: Arc<Lease>,
@@ -55,6 +58,9 @@ impl Drop for Lease {
     }
 }
 
+/// The decode-thread half of the display path: uploads or imports frames and converts them to
+/// the working space.
+#[derive(Debug)]
 pub struct DisplayConverter {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -69,6 +75,8 @@ const WORKGROUP: u32 = 8;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl DisplayConverter {
+    /// The converter on `device`.
+    #[must_use]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let source =
             format!("{}\n{}", include_str!("../../shaders/color.wgsl"), include_str!("../../shaders/to_working.wgsl"));
@@ -127,7 +135,7 @@ impl DisplayConverter {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
         let dummy = |format| {
@@ -142,7 +150,7 @@ impl DisplayConverter {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
-                .create_view(&Default::default())
+                .create_view(&wgpu::TextureViewDescriptor::default())
         };
         Self {
             device: device.clone(),
@@ -159,18 +167,30 @@ impl DisplayConverter {
     /// user's override, R-16). CPU frames are uploaded; zero-copy DMA-BUF frames are imported
     /// (M3a) and the call waits until the GPU has read them, so the decoder may reuse the
     /// surface afterwards. Returns `None` if the frame can't be read (e.g. a failed import).
-    pub fn convert(&self, frame: &Frame, color: &ColorInfo) -> Option<DisplayTexture> {
+    pub fn convert(&self, frame: &Frame, color: ColorInfo) -> Option<DisplayTexture> {
         let format = frame.format;
         let (uploaded, imported): (Vec<wgpu::TextureView>, bool) = match &frame.storage {
             nitpix_core::FrameStorage::Cpu(planes) => (
-                (0..planes.len()).map(|i| self.upload_plane(frame, i).create_view(&Default::default())).collect(),
+                planes
+                    .iter()
+                    .zip(format.planes())
+                    .map(|(plane, &layout)| {
+                        Some(
+                            self.upload_plane(frame, plane, layout)?
+                                .create_view(&wgpu::TextureViewDescriptor::default()),
+                        )
+                    })
+                    .collect::<Option<_>>()?,
                 false,
             ),
             #[cfg(target_os = "linux")]
             nitpix_core::FrameStorage::HwSurface(handle) => {
                 let dmabuf = handle.downcast_ref::<nitpix_core::hw::DmaBufFrame>()?;
                 match crate::interop::import_dmabuf(&self.device, dmabuf, format, frame.width, frame.height) {
-                    Ok(textures) => (textures.iter().map(|t| t.create_view(&Default::default())).collect(), true),
+                    Ok(textures) => (
+                        textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect(),
+                        true,
+                    ),
                     Err(e) => {
                         tracing::warn!("zero-copy import failed: {e}");
                         return None;
@@ -195,7 +215,7 @@ impl DisplayConverter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params, 0, &params_bytes(format, &conversion));
+        self.queue.write_buffer(&params, 0, &params_bytes(format, conversion));
         let view = wgpu::BindingResource::TextureView;
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("to_working"),
@@ -227,8 +247,14 @@ impl DisplayConverter {
                 tracing::warn!("waiting for the zero-copy conversion failed: {e}");
             }
         }
-        let _lease = Arc::new(Lease { outputs: Some(outputs), pool: self.pool.clone() });
-        Some(DisplayTexture { working, working_view, codes, codes_view, conversion, _lease })
+        Some(DisplayTexture {
+            working,
+            working_view,
+            codes,
+            codes_view,
+            conversion,
+            _lease: Arc::new(Lease { outputs: Some(outputs), pool: Arc::clone(&self.pool) }),
+        })
     }
 
     /// A pair of output textures of this size, from the pool if one is free.
@@ -252,18 +278,18 @@ impl DisplayConverter {
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
-            let view = texture.create_view(&Default::default());
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             (texture, view)
         };
         Outputs { working: output("working"), codes: output("codes") }
     }
 
-    /// Uploads plane `i` as an integer (or float) texture with one texel per sample position.
-    fn upload_plane(&self, frame: &Frame, i: usize) -> wgpu::Texture {
+    /// Uploads a plane as an integer (or float) texture with one texel per sample position.
+    /// `None` if its rows are too long for a texture copy.
+    fn upload_plane(&self, frame: &Frame, plane: &Plane, layout: PlaneLayout) -> Option<wgpu::Texture> {
         let format = frame.format;
-        let plane = &frame.cpu_planes().expect("CPU frame")[i];
-        let (w, h) = format.plane_size(i, frame.width, frame.height).expect("plane exists");
-        let components = format.planes()[i].components;
+        let (w, h) = layout.size(frame.width, frame.height);
+        let components = layout.components;
         let wide = format.sample_bytes() == 2;
         let texture_format = match (format, components, wide) {
             (PixelFormat::Rgba16F, _, _) => wgpu::TextureFormat::Rgba16Float,
@@ -289,10 +315,10 @@ impl DisplayConverter {
         let (data, bytes_per_row) = if components == 3 {
             (
                 rgb_to_rgba(plane.data(), plane.stride(), w as usize, h as usize, wide),
-                w * 4 * format.sample_bytes() as u32,
+                u32::try_from(w as usize * 4 * format.sample_bytes()).ok()?,
             )
         } else {
-            (plane.data().to_vec(), plane.stride() as u32)
+            (plane.data().to_vec(), u32::try_from(plane.stride()).ok()?)
         };
         self.queue.write_texture(
             texture.as_image_copy(),
@@ -300,14 +326,14 @@ impl DisplayConverter {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
             extent(w, h),
         );
-        texture
+        Some(texture)
     }
 }
 
 const PARAMS_SIZE: usize = 128;
 
 /// Mirrors `Params` in `to_working.wgsl`.
-fn params_bytes(format: PixelFormat, conversion: &DisplayConversion) -> [u8; PARAMS_SIZE] {
+fn params_bytes(format: PixelFormat, conversion: DisplayConversion) -> [u8; PARAMS_SIZE] {
     let bits = format.bit_depth().min(16);
     let (kr, kb) = conversion.coefficients();
     let ((y_offset, y_range), (c_offset, c_range)) = conversion.code_ranges(bits);
@@ -355,6 +381,6 @@ fn rgb_to_rgba(data: &[u8], stride: usize, width: usize, height: usize, wide: bo
     out
 }
 
-fn extent(width: u32, height: u32) -> wgpu::Extent3d {
+const fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d { width, height, depth_or_array_layers: 1 }
 }

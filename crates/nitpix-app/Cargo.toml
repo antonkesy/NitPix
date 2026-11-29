@@ -15,10 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-image.workspace = true
 crossbeam-channel.workspace = true
 eframe.workspace = true
 egui_plot.workspace = true
+image.workspace = true
 nitpix-core = { workspace = true, features = ["serde"] }
 nitpix-gpu.workspace = true
 nitpix-media.workspace = true

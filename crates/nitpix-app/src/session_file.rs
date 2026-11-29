@@ -14,10 +14,10 @@ use crate::session::{Layout, Session, SplitKind};
 use crate::slot::{Align, ColorOverride};
 
 /// The format version; files with a newer one are refused.
-pub const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SessionFile {
+pub(crate) struct SessionFile {
     pub nitpix_session: u32,
     pub sources: Vec<SourceEntry>,
     pub reference: usize,
@@ -40,7 +40,7 @@ pub struct SessionFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SourceEntry {
+pub(crate) struct SourceEntry {
     /// Absolute when saved; a relative path is taken relative to the session file.
     pub path: PathBuf,
     pub raw: Option<RawEntry>,
@@ -50,8 +50,8 @@ pub struct SourceEntry {
     pub color: ColorEntry,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RawEntry {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RawEntry {
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
@@ -60,8 +60,8 @@ pub struct RawEntry {
 }
 
 /// Per-field color overrides (R-16); `None` keeps the file's tags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ColorEntry {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ColorEntry {
     pub primaries: Option<Primaries>,
     pub transfer: Option<Transfer>,
     pub matrix: Option<Matrix>,
@@ -69,7 +69,7 @@ pub struct ColorEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SplitEntry {
+pub(crate) struct SplitEntry {
     pub kind: String,
     pub position: f32,
     pub a: usize,
@@ -77,7 +77,7 @@ pub struct SplitEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DiffEntry {
+pub(crate) struct DiffEntry {
     pub other: usize,
     pub mode: String,
     pub amplify: f32,
@@ -87,21 +87,22 @@ pub struct DiffEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ViewEntry {
+pub(crate) struct ViewEntry {
     /// Screen pixels per reference pixel; `None` fits.
     pub zoom: Option<f32>,
     pub center: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DisplayEntry {
+pub(crate) struct DisplayEntry {
     pub channel: String,
     pub exposure_ev: f32,
     pub tone_map: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MetricsEntry {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "one switch per metric, as in the file")]
+pub(crate) struct MetricsEntry {
     pub enabled: bool,
     pub vmaf: bool,
     pub ms_ssim: bool,
@@ -119,11 +120,11 @@ pub struct MetricsEntry {
     pub roi: Option<[u32; 4]>,
 }
 
-fn yes() -> bool {
+const fn yes() -> bool {
     true
 }
 
-fn normal_speed() -> f64 {
+const fn normal_speed() -> f64 {
     1.0
 }
 
@@ -137,7 +138,7 @@ fn parse<T: std::fmt::Debug + Copy>(all: &[T], name: &str, what: &str) -> Result
 }
 
 impl SessionFile {
-    pub fn capture(session: &Session, metrics: &Metrics) -> Self {
+    pub(crate) fn capture(session: &Session, metrics: &Metrics) -> Self {
         let sources = session
             .slots
             .iter()
@@ -154,7 +155,7 @@ impl SessionFile {
                     offset_frames: s
                         .timing
                         .as_ref()
-                        .map_or_else(|| s.pending_offset.unwrap_or(0), |t| t.offset_frames()),
+                        .map_or_else(|| s.pending_offset.unwrap_or(0), nitpix_core::SourceTiming::offset_frames),
                     align_scale: s.align.scale,
                     align_offset: s.align.offset,
                     color: ColorEntry {
@@ -210,15 +211,15 @@ impl SessionFile {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json + "\n").with_context(|| format!("writing {}", path.display()))
     }
 
     /// Reads a session file; relative source paths become relative to its directory.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut file: SessionFile =
+        let mut file: Self =
             serde_json::from_str(&text).with_context(|| format!("{} is not a NitPix session", path.display()))?;
         if file.nitpix_session > VERSION {
             bail!(
@@ -227,7 +228,7 @@ impl SessionFile {
                 file.nitpix_session
             );
         }
-        let dir = path.parent().unwrap_or(Path::new("."));
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
         for s in &mut file.sources {
             if s.path.is_relative() {
                 s.path = dir.join(&s.path);
@@ -261,49 +262,51 @@ impl SessionFile {
         Ok(())
     }
 
-    pub fn layout(&self) -> Result<Layout> {
+    pub(crate) fn layout(&self) -> Result<Layout> {
         parse(&Layout::ALL, &self.layout, "layout")
     }
 
-    pub fn split_kind(&self) -> Result<SplitKind> {
+    pub(crate) fn split_kind(&self) -> Result<SplitKind> {
         parse(&SplitKind::ALL, &self.split.kind, "split kind")
     }
 
-    pub fn vmaf_model(&self) -> Result<VmafModel> {
-        match &self.metrics.vmaf_model {
-            Some(model) => parse(&VmafModel::ALL, model, "VMAF model"),
-            None => Ok(VmafModel::default()),
-        }
+    pub(crate) fn vmaf_model(&self) -> Result<VmafModel> {
+        self.metrics
+            .vmaf_model
+            .as_ref()
+            .map_or_else(|| Ok(VmafModel::default()), |m| parse(&VmafModel::ALL, m, "VMAF model"))
     }
 
-    pub fn diff_mode(&self) -> Result<DiffMode> {
+    pub(crate) fn diff_mode(&self) -> Result<DiffMode> {
         parse(&DiffMode::ALL, &self.difference.mode, "difference mode")
     }
 
-    pub fn channel(&self) -> Result<Channel> {
+    pub(crate) fn channel(&self) -> Result<Channel> {
         parse(&Channel::ALL, &self.display.channel, "channel")
     }
 
-    pub fn roi(&self) -> Option<Roi> {
+    pub(crate) fn roi(&self) -> Option<Roi> {
         self.metrics.roi.map(|[x, y, w, h]| Roi { x, y, w, h })
     }
 }
 
 impl SourceEntry {
-    pub fn raw_options(&self) -> Option<RawVideoOptions> {
-        self.raw.map(|r| RawVideoOptions {
+    /// The raw video parameters; the rate was checked on load.
+    pub(crate) fn raw_options(&self) -> Option<RawVideoOptions> {
+        let r = self.raw?;
+        Some(RawVideoOptions {
             width: r.width,
             height: r.height,
             pixel_format: r.pixel_format,
-            frame_rate: Rational::new(r.frame_rate[0], r.frame_rate[1]).expect("checked on load"),
+            frame_rate: Rational::new(r.frame_rate[0], r.frame_rate[1])?,
         })
     }
 
-    pub fn align(&self) -> Align {
+    pub(crate) const fn align(&self) -> Align {
         Align { scale: self.align_scale, offset: self.align_offset }
     }
 
-    pub fn color_override(&self) -> ColorOverride {
+    pub(crate) const fn color_override(&self) -> ColorOverride {
         let c = self.color;
         ColorOverride { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, range: c.range }
     }
@@ -311,6 +314,9 @@ impl SourceEntry {
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     fn example() -> SessionFile {
@@ -387,7 +393,7 @@ mod tests {
         assert_eq!(loaded.layout().unwrap(), Layout::Difference);
         assert_eq!(loaded.channel().unwrap(), Channel::Y);
         assert_eq!(loaded.roi(), Some(Roi { x: 2, y: 4, w: 30, h: 20 }));
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -413,6 +419,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nitpix-session-newer-{}.json", std::process::id()));
         file.save(&path).unwrap();
         assert!(SessionFile::load(&path).unwrap_err().to_string().contains("newer session format"));
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).unwrap();
     }
 }

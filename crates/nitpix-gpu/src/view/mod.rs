@@ -19,46 +19,50 @@ use nitpix_core::colorimetry::convert_primaries;
 /// plane (Y, U, V for YUV sources; R, G, B code values for RGB sources), or computed luma.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Channel {
+    /// The color image.
     #[default]
     Color,
+    /// Red as gray.
     R,
+    /// Green as gray.
     G,
+    /// Blue as gray.
     B,
+    /// Alpha as gray.
     A,
+    /// Luma (or R) code values.
     Y,
+    /// Cb (or G) code values.
     U,
+    /// Cr (or B) code values.
     V,
+    /// Luminance computed from the linear light.
     Luma,
 }
 
 impl Channel {
-    pub const ALL: [Channel; 9] = [
-        Channel::Color,
-        Channel::R,
-        Channel::G,
-        Channel::B,
-        Channel::A,
-        Channel::Y,
-        Channel::U,
-        Channel::V,
-        Channel::Luma,
-    ];
+    /// Every channel, in menu order.
+    pub const ALL: [Self; 9] = [Self::Color, Self::R, Self::G, Self::B, Self::A, Self::Y, Self::U, Self::V, Self::Luma];
 
-    pub fn code(self) -> u32 {
+    /// The `channel` code in `view.wgsl`.
+    #[must_use]
+    pub const fn code(self) -> u32 {
         self as u32
     }
 
-    pub fn label(self) -> &'static str {
+    /// Name for menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
-            Channel::Color => "Color",
-            Channel::R => "R",
-            Channel::G => "G",
-            Channel::B => "B",
-            Channel::A => "A",
-            Channel::Y => "Y",
-            Channel::U => "U",
-            Channel::V => "V",
-            Channel::Luma => "Luma",
+            Self::Color => "Color",
+            Self::R => "R",
+            Self::G => "G",
+            Self::B => "B",
+            Self::A => "A",
+            Self::Y => "Y",
+            Self::U => "U",
+            Self::V => "V",
+            Self::Luma => "Luma",
         }
     }
 }
@@ -66,6 +70,7 @@ impl Channel {
 /// The display step's settings (R-15).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplaySettings {
+    /// What is shown.
     pub channel: Channel,
     /// Exposure in stops (EV): linear light is multiplied by 2^ev.
     pub exposure_ev: f32,
@@ -81,6 +86,7 @@ impl Default for DisplaySettings {
 }
 
 /// BT.2020 working space to the display's BT.709/sRGB primaries.
+#[must_use]
 pub fn working_to_display() -> nitpix_core::colorimetry::Mat3 {
     convert_primaries(Primaries::Bt2020, Primaries::Bt709)
 }
@@ -106,43 +112,41 @@ pub enum DiffMode {
 }
 
 impl DiffMode {
-    pub const ALL: [DiffMode; 7] = [
-        DiffMode::Heatmap,
-        DiffMode::Color,
-        DiffMode::Signed,
-        DiffMode::Squared,
-        DiffMode::Relative,
-        DiffMode::SsimMap,
-        DiffMode::FlipMap,
-    ];
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 7] =
+        [Self::Heatmap, Self::Color, Self::Signed, Self::Squared, Self::Relative, Self::SsimMap, Self::FlipMap];
 
     /// Whether the mode shows a metric map rather than the difference of the two frames.
-    pub fn is_map(self) -> bool {
-        matches!(self, DiffMode::SsimMap | DiffMode::FlipMap)
+    #[must_use]
+    pub const fn is_map(self) -> bool {
+        matches!(self, Self::SsimMap | Self::FlipMap)
     }
 
-    pub fn label(self) -> &'static str {
+    /// Name for menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
-            DiffMode::Color => "Color",
-            DiffMode::Heatmap => "Heat map",
-            DiffMode::Signed => "Signed",
-            DiffMode::Squared => "Squared",
-            DiffMode::Relative => "Relative",
-            DiffMode::SsimMap => "SSIM map",
-            DiffMode::FlipMap => "FLIP map",
+            Self::Color => "Color",
+            Self::Heatmap => "Heat map",
+            Self::Signed => "Signed",
+            Self::Squared => "Squared",
+            Self::Relative => "Relative",
+            Self::SsimMap => "SSIM map",
+            Self::FlipMap => "FLIP map",
         }
     }
 
     /// The `diff_mode` code in `view.wgsl`.
-    pub fn code(self) -> u32 {
+    #[must_use]
+    pub const fn code(self) -> u32 {
         match self {
-            DiffMode::Color => 1,
-            DiffMode::Heatmap => 2,
-            DiffMode::Signed => 3,
-            DiffMode::Squared => 4,
-            DiffMode::Relative => 5,
-            DiffMode::SsimMap => 6,
-            DiffMode::FlipMap => 7,
+            Self::Color => 1,
+            Self::Heatmap => 2,
+            Self::Signed => 3,
+            Self::Squared => 4,
+            Self::Relative => 5,
+            Self::SsimMap => 6,
+            Self::FlipMap => 7,
         }
     }
 }
@@ -151,6 +155,7 @@ impl DiffMode {
 /// through the same display settings, and the absolute difference is multiplied by `amplify`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Difference {
+    /// What is drawn.
     pub mode: DiffMode,
     /// 1 to 256.
     pub amplify: f32,
@@ -159,11 +164,15 @@ pub struct Difference {
 /// A half-plane in framebuffer pixels: points with `dot(normal, p) >= d` are drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HalfPlane {
+    /// Unit normal.
     pub normal: [f32; 2],
+    /// Distance of the edge from the origin along `normal`.
     pub d: f32,
 }
 
 impl HalfPlane {
+    /// Whether point `p` is drawn.
+    #[must_use]
     pub fn contains(&self, p: [f32; 2]) -> bool {
         self.normal[0] * p[0] + self.normal[1] * p[1] >= self.d
     }
@@ -176,10 +185,13 @@ pub struct ViewLayer {
     pub scale: f32,
     /// Source position of framebuffer pixel (0, 0)'s corner.
     pub offset: [f32; 2],
+    /// Source size in pixels.
     pub src_size: [u32; 2],
+    /// The part of the framebuffer this layer is limited to (split views).
     pub clip: Option<HalfPlane>,
     /// Draw the pixel grid (R-09); the caller turns it on at >= 8x zoom.
     pub grid: bool,
+    /// Display settings.
     pub display: DisplaySettings,
     /// Draw the difference to the second texture pair instead of the image.
     pub difference: Option<Difference>,
@@ -228,10 +240,13 @@ impl ViewLayer {
 }
 
 /// A layer ready to draw: its uniforms and texture bound.
+#[derive(Debug)]
 pub struct PreparedLayer {
     bind_group: wgpu::BindGroup,
 }
 
+/// Draws view layers with the view shader.
+#[derive(Debug)]
 pub struct ViewRenderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -242,6 +257,7 @@ pub struct ViewRenderer {
 
 impl ViewRenderer {
     /// `target` is the format of the framebuffer the views are drawn into.
+    #[must_use]
     pub fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("view"),
@@ -286,13 +302,13 @@ impl ViewRenderer {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target,
                     blend: None,
@@ -316,12 +332,13 @@ impl ViewRenderer {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
-            .create_view(&Default::default());
+            .create_view(&wgpu::TextureViewDescriptor::default());
         Self { pipeline, layout, srgb_target: target.is_srgb(), dummy_map }
     }
 
     /// `working` and `codes` are a frame's textures from `crate::display::DisplayTexture`;
     /// `other` is the second frame of a difference layer, `map` the metric map of a map mode.
+    #[must_use]
     pub fn prepare(
         &self,
         device: &wgpu::Device,
@@ -331,8 +348,9 @@ impl ViewRenderer {
         map: Option<&MetricMap>,
         layer: &ViewLayer,
     ) -> PreparedLayer {
-        let (working_b, codes_b) = other.unwrap_or((working, codes));
         use wgpu::util::DeviceExt;
+
+        let (working_b, codes_b) = other.unwrap_or((working, codes));
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("view params"),
             contents: &layer.params(self.srgb_target, map),
@@ -364,7 +382,7 @@ impl ViewRenderer {
     }
 }
 
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,

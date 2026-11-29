@@ -15,6 +15,7 @@ use super::pair::PairGraph;
 use crate::Error;
 
 /// Whether the loaded FFmpeg has the `libvmaf` filter. Without it VMAF is hidden (R-19).
+#[must_use]
 pub fn available() -> bool {
     AVFilter::get_by_name(c"libvmaf").is_some()
 }
@@ -32,22 +33,26 @@ pub enum VmafModel {
 }
 
 impl VmafModel {
-    pub const ALL: [VmafModel; 3] = [VmafModel::V061, VmafModel::V061Neg, VmafModel::FourK];
+    /// Every model, in menu order.
+    pub const ALL: [Self; 3] = [Self::V061, Self::V061Neg, Self::FourK];
 
     /// libvmaf's name of the built-in model.
-    pub fn version(self) -> &'static str {
+    #[must_use]
+    pub const fn version(self) -> &'static str {
         match self {
-            VmafModel::V061 => "vmaf_v0.6.1",
-            VmafModel::V061Neg => "vmaf_v0.6.1neg",
-            VmafModel::FourK => "vmaf_4k_v0.6.1",
+            Self::V061 => "vmaf_v0.6.1",
+            Self::V061Neg => "vmaf_v0.6.1neg",
+            Self::FourK => "vmaf_4k_v0.6.1",
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// Name for the UI.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
-            VmafModel::V061 => "VMAF (v0.6.1)",
-            VmafModel::V061Neg => "VMAF NEG",
-            VmafModel::FourK => "VMAF 4K",
+            Self::V061 => "VMAF (v0.6.1)",
+            Self::V061Neg => "VMAF NEG",
+            Self::FourK => "VMAF 4K",
         }
     }
 }
@@ -55,6 +60,7 @@ impl VmafModel {
 /// What a run computes besides VMAF.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VmafOptions {
+    /// The model.
     pub model: VmafModel,
     /// CAMBI, libvmaf's banding score of the distorted frames (0 = none, higher = more banding).
     pub cambi: bool,
@@ -63,13 +69,16 @@ pub struct VmafOptions {
 /// Per-frame scores and their means.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmafScores {
+    /// VMAF per frame.
     pub frames: Vec<f64>,
+    /// Mean VMAF.
     pub mean: f64,
     /// Per-frame CAMBI, when asked for.
     pub cambi: Option<Vec<f64>>,
 }
 
 /// One VMAF run over a sequence of (distorted, reference) frame pairs.
+#[derive(Debug)]
 pub struct Vmaf {
     graph: PairGraph,
     log: PathBuf,
@@ -78,6 +87,11 @@ pub struct Vmaf {
 impl Vmaf {
     /// Sets up a run for frames of this size and format. Planar YUV at 8, 10 or 12 bit, plus
     /// NV12 and P010 (handed to the filter as their planar equivalents).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Filter`] when the loaded FFmpeg has no libvmaf or the filter can't be set up,
+    /// [`Error::UnsupportedPixelFormat`] for other formats.
     pub fn new(
         width: u32,
         height: u32,
@@ -85,18 +99,21 @@ impl Vmaf {
         threads: u32,
         options: VmafOptions,
     ) -> Result<Self, Error> {
+        static RUN: AtomicU64 = AtomicU64::new(0);
+
         if !available() {
             return Err(Error::Filter { filter: "VMAF", message: "the loaded FFmpeg has no libvmaf filter".into() });
         }
-        static RUN: AtomicU64 = AtomicU64::new(0);
         let log = std::env::temp_dir().join(format!(
             "nitpix-vmaf-{}-{}.json",
             std::process::id(),
             RUN.fetch_add(1, Ordering::Relaxed)
         ));
-        let log_path = CString::new(log.display().to_string())
-            .map_err(|_| Error::Filter { filter: "VMAF", message: "temporary path contains NUL".into() })?;
-        let model = CString::new(format!("version={}", options.model.version())).expect("no NUL");
+        let c_string = |s: String| {
+            CString::new(s).map_err(|e| Error::Filter { filter: "VMAF", message: format!("option value: {e}") })
+        };
+        let log_path = c_string(log.display().to_string())?;
+        let model = c_string(format!("version={}", options.model.version()))?;
         let graph = PairGraph::new(c"libvmaf", "VMAF", width, height, format, |vmaf| {
             vmaf.opt_set(c"log_fmt", c"json")?;
             vmaf.opt_set(c"log_path", &log_path)?;
@@ -110,11 +127,19 @@ impl Vmaf {
     }
 
     /// Adds the next frame pair.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Filter`] when the frames don't match the run or the filter fails.
     pub fn push(&mut self, distorted: &Frame, reference: &Frame) -> Result<(), Error> {
         self.graph.push(distorted, reference).map(drop)
     }
 
     /// Ends the run and returns the scores.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Filter`] when the filter fails or its log can't be read.
     pub fn finish(mut self) -> Result<VmafScores, Error> {
         self.graph.finish()?;
         // Freeing the graph uninitializes the filter, which writes the log.
@@ -129,7 +154,8 @@ impl Drop for Vmaf {
     fn drop(&mut self) {
         // Free the graph first: that writes the log, which is then removed.
         self.graph.close();
-        let _ = std::fs::remove_file(&self.log);
+        // A log that was never written is fine.
+        drop(std::fs::remove_file(&self.log));
     }
 }
 

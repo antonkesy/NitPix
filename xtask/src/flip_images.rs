@@ -19,7 +19,7 @@ const IMAGES: &[(&str, &str)] = &[
     ("test.exr", "9b287015e9ce0b449d542be8051773de929d44a383445d8cf0e8c99a664533b2"),
 ];
 
-pub fn run(args: &[String]) -> Result<()> {
+pub(crate) fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         bail!("fetch-flip-images takes no arguments");
     }
@@ -29,7 +29,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 /// Downloads whatever is missing or doesn't match its checksum. Returns the directory.
-pub fn fetch() -> Result<PathBuf> {
+pub(crate) fn fetch() -> Result<PathBuf> {
     let dir = workspace_root().join(".flip");
     std::fs::create_dir_all(&dir)?;
     for (name, expected) in IMAGES {

@@ -8,7 +8,7 @@ use nitpix_media::FrameIndex;
 use crate::session::Session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BitstreamKind {
+pub(crate) enum BitstreamKind {
     /// Bytes per frame.
     FrameSize,
     /// kbit/s over the last second.
@@ -16,12 +16,12 @@ pub enum BitstreamKind {
 }
 
 impl BitstreamKind {
-    pub const ALL: [BitstreamKind; 2] = [BitstreamKind::FrameSize, BitstreamKind::Bitrate];
+    pub(crate) const ALL: [Self; 2] = [Self::FrameSize, Self::Bitrate];
 
-    pub fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            BitstreamKind::FrameSize => "Frame size (kB)",
-            BitstreamKind::Bitrate => "Bitrate (kbit/s, 1 s window)",
+            Self::FrameSize => "Frame size (kB)",
+            Self::Bitrate => "Bitrate (kbit/s, 1 s window)",
         }
     }
 }
@@ -39,7 +39,8 @@ const WINDOW: f64 = 1.0;
 
 /// kbit/s at each frame: the bytes of the frames starting within the `window` seconds up to and
 /// including it. `times` are the frames' start times, ascending.
-pub fn bitrate(times: &[f64], bytes: &[u32], window: f64) -> Vec<f64> {
+#[expect(clippy::while_float, reason = "the window's start only moves forward through ascending times")]
+pub(crate) fn bitrate(times: &[f64], bytes: &[u32], window: f64) -> Vec<f64> {
     let mut out = Vec::with_capacity(times.len());
     let (mut first, mut sum) = (0, 0u64);
     for (i, &t) in times.iter().enumerate() {
@@ -62,7 +63,7 @@ fn frames(index: &FrameIndex, time_of: impl Fn(usize) -> f64) -> Option<(Vec<f64
     Some(((0..n).map(time_of).collect(), bytes?, entries.iter().map(|f| f.key).collect()))
 }
 
-pub fn ui(ui: &mut egui::Ui, session: &mut Session, kind: &mut BitstreamKind) {
+pub(crate) fn ui(ui: &mut egui::Ui, session: &mut Session, kind: &mut BitstreamKind) {
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("bitstream kind").selected_text(kind.label()).show_ui(ui, |ui| {
             for k in BitstreamKind::ALL {
@@ -112,7 +113,7 @@ pub fn ui(ui: &mut egui::Ui, session: &mut Session, kind: &mut BitstreamKind) {
 }
 
 /// Marks the reference's keyframes under the timeline slider (`slider`: its rectangle).
-pub fn keyframe_strip(ui: &mut egui::Ui, session: &Session, slider: egui::Rect) {
+pub(crate) fn keyframe_strip(ui: &mut egui::Ui, session: &Session, slider: egui::Rect) {
     let rect = egui::Rect::from_min_size(slider.left_bottom(), egui::vec2(slider.width(), 4.0));
     ui.allocate_rect(rect, egui::Sense::hover());
     let Some(index) = session.reference().and_then(|s| s.index.as_ref()) else { return };

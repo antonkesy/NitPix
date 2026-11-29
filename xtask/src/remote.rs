@@ -12,7 +12,7 @@ use crate::config::Windows;
 use crate::tools::run;
 
 /// Runs a PowerShell script on the remote machine. Its output streams to the terminal.
-pub fn powershell(win: &Windows, script: &str) -> Result<()> {
+pub(crate) fn powershell(win: &Windows, script: &str) -> Result<()> {
     run(Command::new("ssh").arg(win.destination()).args([
         "powershell",
         "-NoProfile",
@@ -23,19 +23,19 @@ pub fn powershell(win: &Windows, script: &str) -> Result<()> {
 }
 
 /// Copies local files into `remote_dir` (relative to the remote home).
-pub fn upload(win: &Windows, files: &[&Path], remote_dir: &str) -> Result<()> {
+pub(crate) fn upload(win: &Windows, files: &[&Path], remote_dir: &str) -> Result<()> {
     let mut scp = Command::new("scp");
     scp.arg("-q").args(files).arg(format!("{}:{remote_dir}/", win.destination()));
     run(&mut scp)
 }
 
 /// Copies `remote_path` (relative to the remote home) to `local`.
-pub fn download(win: &Windows, remote_path: &str, local: &Path) -> Result<()> {
+pub(crate) fn download(win: &Windows, remote_path: &str, local: &Path) -> Result<()> {
     run(Command::new("scp").arg("-q").arg(format!("{}:{remote_path}", win.destination())).arg(local))
 }
 
 /// Quotes a string as a PowerShell single-quoted literal.
-pub fn ps_quote(s: &str) -> String {
+pub(crate) fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -49,10 +49,10 @@ fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
             if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 0x3f) as usize] as char);
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize] as char);
             } else {
                 out.push('=');
             }

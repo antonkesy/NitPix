@@ -16,7 +16,7 @@ use crate::tools::{
 
 const ZIP: &str = "nitpix-windows-x64.zip";
 
-pub fn run() -> Result<()> {
+pub(crate) fn run() -> Result<()> {
     let ws = workspace_root();
     let config = config::load(&ws)?;
     let win = &config.windows;

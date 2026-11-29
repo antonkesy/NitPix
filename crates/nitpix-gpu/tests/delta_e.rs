@@ -9,11 +9,12 @@ use nitpix_core::f16_to_f32;
 use nitpix_gpu::delta_e::DeltaEKernels;
 use nitpix_metrics::delta_e::{DeltaEKind, mean_delta_e};
 
-/// A working texture (Rgba16Float) of random values up to `max`, and the values as stored.
+/// A working texture (`Rgba16Float`) of random values up to `max`, and the values as stored.
 fn texture(rng: &mut Rng, w: u32, h: u32, max: f32) -> (wgpu::Texture, Vec<[f32; 3]>) {
     let ctx = context();
     let mut random = || f16_to_f32(f32_to_f16_bits((rng.next() % 10_000) as f32 / 10_000.0 * max));
-    let values: Vec<[f32; 3]> = (0..w * h).map(|_| [random(), random(), random()]).collect();
+    let values: Vec<[f32; 3]> =
+        std::iter::repeat_with(|| [random(), random(), random()]).take((w * h) as usize).collect();
     let bytes: Vec<u8> =
         values.iter().flat_map(|v| [v[0], v[1], v[2], 1.0]).flat_map(|v| f32_to_f16_bits(v).to_le_bytes()).collect();
     let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -43,12 +44,15 @@ fn r_51_gpu_delta_e_matches_cpu_reference() {
     for (kind, max, (w, h)) in [(DeltaEKind::Ciede2000, 1.3, (61, 37)), (DeltaEKind::Itp, 50.0, (45, 29))] {
         let (ta, a) = texture(&mut rng, w, h, max);
         let (tb, b) = texture(&mut rng, w, h, max);
-        let (va, vb) = (ta.create_view(&Default::default()), tb.create_view(&Default::default()));
-        let gpu = kernels.mean(&va, &vb, w, h, kind);
+        let (va, vb) = (
+            ta.create_view(&wgpu::TextureViewDescriptor::default()),
+            tb.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        let gpu = kernels.mean(&va, &vb, w, h, kind).unwrap();
         let cpu = mean_delta_e(&a, &b, kind);
         println!("{kind:?}: gpu {gpu:.6} cpu {cpu:.6}");
         assert!((gpu - cpu).abs() <= 1e-4 * cpu.max(1.0), "{kind:?}: gpu {gpu} cpu {cpu}");
-        assert!(kernels.mean(&va, &va, w, h, kind).abs() < 1e-6, "{kind:?}: identical frames");
+        assert!(kernels.mean(&va, &va, w, h, kind).unwrap().abs() < 1e-6, "{kind:?}: identical frames");
     }
 }
 
@@ -84,7 +88,15 @@ fn r_51_gpu_delta_e_of_similar_frames() {
             tb.size(),
         );
         let b: Vec<[f32; 3]> = noisy.chunks(3).map(|c| [0, 1, 2].map(|k| f16_to_f32(f32_to_f16_bits(c[k])))).collect();
-        let gpu = kernels.mean(&ta.create_view(&Default::default()), &tb.create_view(&Default::default()), w, h, kind);
+        let gpu = kernels
+            .mean(
+                &ta.create_view(&wgpu::TextureViewDescriptor::default()),
+                &tb.create_view(&wgpu::TextureViewDescriptor::default()),
+                w,
+                h,
+                kind,
+            )
+            .unwrap();
         let cpu = mean_delta_e(&a, &b, kind);
         println!("{kind:?} similar: gpu {gpu:.6} cpu {cpu:.6}");
         // PQ's exponent (78.84) magnifies the drivers' f32 `pow` error: up to 0.12 % seen on

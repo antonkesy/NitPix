@@ -1,5 +1,11 @@
 //! The metric kernels against their CPU references in `nitpix-metrics` (rule 9): exact for PSNR,
 //! within f32 precision for SSIM, for every bit depth and odd sizes.
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "random test data is narrowed on purpose"
+)]
 
 mod common;
 
@@ -64,7 +70,7 @@ fn r_18_gpu_ms_ssim_matches_cpu_reference() {
     for (max, w, h) in [(255u32, 181u32, 177u32), (1023, 200, 180)] {
         // Smooth content with noise on top, closer to images than plain noise.
         let base: Vec<u16> =
-            (0..w * h).map(|i| ((((i % w) * 3 + (i / w) * 2) % (max + 1)) as u64 + rng.next() % 9) as u16).collect();
+            (0..w * h).map(|i| (u64::from(((i % w) * 3 + (i / w) * 2) % (max + 1)) + rng.next() % 9) as u16).collect();
         let reference =
             vec![Component { name: "Y", width: w, height: h, max, samples: base, format: PixelFormat::Gray8 }];
         let distorted = vec![component("Y", w, h, max, &mut rng, Some(&reference[0]))];

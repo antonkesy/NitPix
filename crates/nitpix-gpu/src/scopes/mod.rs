@@ -1,7 +1,9 @@
-//! Scopes and statistics of a frame (R-42, R-45): histogram, waveform and vectorscope of the
-//! normalized code values in `crate::display`'s `codes` texture, plus per-channel mean, min, max
-//! and standard deviation, and an error histogram of two frames. Results come back
-//! asynchronously ([`Pending`]), so the UI never waits for the GPU.
+//! Scopes and statistics of a frame (R-42, R-45).
+//!
+//! Histogram, waveform and vectorscope of the normalized code values in `crate::display`'s
+//! `codes` texture, plus per-channel mean, min, max and standard deviation, and an error
+//! histogram of two frames. Results come back asynchronously ([`Pending`]), so the UI never
+//! waits for the GPU.
 
 pub mod reference;
 
@@ -15,17 +17,25 @@ pub const BINS: usize = 256;
 /// Which part of the frame the scopes cover: `[x0, x1) × [y0, y1)` in source pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
+    /// Left edge.
     pub x0: u32,
+    /// Top edge.
     pub y0: u32,
+    /// Right edge (exclusive).
     pub x1: u32,
+    /// Bottom edge (exclusive).
     pub y1: u32,
 }
 
 impl Region {
-    pub fn full(width: u32, height: u32) -> Self {
+    /// The whole frame.
+    #[must_use]
+    pub const fn full(width: u32, height: u32) -> Self {
         Self { x0: 0, y0: 0, x1: width, y1: height }
     }
 
+    /// Number of pixels in the region.
+    #[must_use]
     pub fn pixels(&self) -> u64 {
         u64::from(self.x1.saturating_sub(self.x0)) * u64::from(self.y1.saturating_sub(self.y0))
     }
@@ -35,12 +45,17 @@ impl Region {
 /// code values).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChannelStats {
+    /// Mean.
     pub mean: f64,
+    /// Minimum.
     pub min: f64,
+    /// Maximum.
     pub max: f64,
+    /// Standard deviation.
     pub std_dev: f64,
 }
 
+/// Scopes and statistics of one frame's region.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scopes {
     /// Per channel (Y, U, V or R, G, B), 256 bins of the normalized value.
@@ -50,11 +65,14 @@ pub struct Scopes {
     pub waveform: [Vec<u32>; 3],
     /// `cr * 256 + cb`.
     pub vectorscope: Vec<u32>,
+    /// Per channel statistics.
     pub stats: [ChannelStats; 3],
+    /// Pixels in the region.
     pub pixels: u64,
 }
 
 /// A computation in flight; [`Pending::take`] returns the result once the GPU is done.
+#[derive(Debug)]
 pub struct Pending<T> {
     result: Arc<Mutex<Option<T>>>,
 }
@@ -62,11 +80,13 @@ pub struct Pending<T> {
 impl<T> Pending<T> {
     /// The result, if it has arrived. Call `device.poll(PollType::Poll)` now and then (egui's
     /// renderer does) so the mapping callback runs.
+    #[must_use]
     pub fn take(&self) -> Option<T> {
         self.result.lock().ok()?.take()
     }
 
     /// Waits for the result (tests, headless use).
+    #[must_use]
     pub fn wait(self, device: &wgpu::Device) -> T {
         loop {
             if let Some(r) = self.take() {
@@ -77,6 +97,8 @@ impl<T> Pending<T> {
     }
 }
 
+/// The scope kernels.
+#[derive(Debug)]
 pub struct ScopeKernels {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -86,6 +108,8 @@ pub struct ScopeKernels {
 }
 
 impl ScopeKernels {
+    /// Builds the kernels on `device`.
+    #[must_use]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let pipeline = |label, kernel: &str, entry| {
             let source = format!("{}\n{kernel}", include_str!("../../shaders/scopes.wgsl"));
@@ -98,7 +122,7 @@ impl ScopeKernels {
                 layout: None,
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
         };
@@ -113,6 +137,7 @@ impl ScopeKernels {
 
     /// Scopes and statistics of `codes` (a `crate::display::DisplayTexture`'s code values)
     /// within `region`. `yuv`: the channels are Y, Cb, Cr (else R, G, B).
+    #[must_use]
     pub fn compute(&self, codes: &wgpu::TextureView, region: Region, yuv: bool) -> Pending<Scopes> {
         let (w, h) = (region.x1 - region.x0, region.y1 - region.y0);
         let groups16 = (w.div_ceil(16).max(1), h.div_ceil(16).max(1));
@@ -122,7 +147,7 @@ impl ScopeKernels {
         let vector = self.zeroed(BINS * BINS * 4);
         let partial_bytes = u64::from(groups8.0 * groups8.1) * 64;
         let partials = self.storage(partial_bytes);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let tex = wgpu::BindingResource::TextureView(codes);
         self.dispatch(
             &mut encoder,
@@ -153,7 +178,7 @@ impl ScopeKernels {
         }
         self.queue.submit([encoder.finish()]);
         let pixels = region.pixels();
-        self.map(readback, move |bytes| {
+        Self::map(&readback, move |bytes| {
             let words = |from: usize, n: usize| -> Vec<u32> {
                 bytes[from..from + 4 * n].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
             };
@@ -179,6 +204,7 @@ impl ScopeKernels {
 
     /// Histogram of the largest channel difference |A − B| in code value steps (`max_code`: the
     /// format's largest code value), 256 bins, the last one holding 255 and more.
+    #[must_use]
     pub fn error_histogram(
         &self,
         codes_a: &wgpu::TextureView,
@@ -188,7 +214,7 @@ impl ScopeKernels {
     ) -> Pending<Vec<u32>> {
         let (w, h) = (region.x1 - region.x0, region.y1 - region.y0);
         let errors = self.zeroed(BINS * 4);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let bindings = [
             wgpu::BindingResource::TextureView(codes_a),
             wgpu::BindingResource::TextureView(codes_b),
@@ -208,7 +234,7 @@ impl ScopeKernels {
         let readback = self.readback(errors.size());
         encoder.copy_buffer_to_buffer(&errors, 0, &readback, 0, errors.size());
         self.queue.submit([encoder.finish()]);
-        self.map(readback, |bytes| bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect())
+        Self::map(&readback, |bytes| bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect())
     }
 
     fn zeroed(&self, bytes: usize) -> wgpu::Buffer {
@@ -238,16 +264,15 @@ impl ScopeKernels {
     }
 
     /// Maps `buffer` and turns its bytes into the result once the GPU is done.
-    fn map<T: Send + 'static>(
-        &self,
-        buffer: wgpu::Buffer,
-        make: impl FnOnce(&[u8]) -> T + Send + 'static,
-    ) -> Pending<T> {
+    fn map<T: Send + 'static>(buffer: &wgpu::Buffer, make: impl FnOnce(&[u8]) -> T + Send + 'static) -> Pending<T> {
         let result = Arc::new(Mutex::new(None));
-        let (slot, mapped) = (result.clone(), buffer.clone());
+        let (slot, mapped) = (Arc::clone(&result), buffer.clone());
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            if r.is_ok() {
-                let value = make(&mapped.slice(..).get_mapped_range().expect("mapped"));
+            if r.is_ok()
+                && let Ok(view) = mapped.slice(..).get_mapped_range()
+            {
+                let value = make(&view);
+                drop(view);
                 mapped.unmap();
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(value);
@@ -257,7 +282,7 @@ impl ScopeKernels {
         Pending { result }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the kernel parameters, passed straight into the uniform")]
     fn dispatch(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -266,7 +291,7 @@ impl ScopeKernels {
         yuv: bool,
         groups_x: u32,
         error_scale: f32,
-        bindings: &[wgpu::BindingResource],
+        bindings: &[wgpu::BindingResource<'_>],
         groups: (u32, u32),
     ) {
         let words = [region.x0, region.y0, region.x1, region.y1, u32::from(yuv), groups_x, error_scale.to_bits(), 0];
@@ -277,15 +302,15 @@ impl ScopeKernels {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }];
-        for (i, resource) in bindings.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: resource.clone() });
+        for (binding, resource) in (1..).zip(bindings) {
+            entries.push(wgpu::BindGroupEntry { binding, resource: resource.clone() });
         }
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scopes"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups.0, groups.1, 1);

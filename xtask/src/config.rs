@@ -7,14 +7,14 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub(crate) struct Config {
     pub windows: Windows,
 }
 
 /// The Windows test machine, reached with the system `ssh` and `scp`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Windows {
+pub(crate) struct Windows {
     /// Host name or `~/.ssh/config` alias.
     pub host: String,
     /// SSH user; omit to use the default from `~/.ssh/config`.
@@ -44,15 +44,12 @@ fn default_nextest() -> String {
 
 impl Windows {
     /// `user@host` or `host`, as `ssh` and `scp` expect.
-    pub fn destination(&self) -> String {
-        match &self.user {
-            Some(user) => format!("{user}@{}", self.host),
-            None => self.host.clone(),
-        }
+    pub(crate) fn destination(&self) -> String {
+        self.user.as_ref().map_or_else(|| self.host.clone(), |user| format!("{user}@{}", self.host))
     }
 }
 
-pub fn load(workspace: &Path) -> Result<Config> {
+pub(crate) fn load(workspace: &Path) -> Result<Config> {
     let path = workspace.join(".cargo/xtask.toml");
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!("could not read {} (copy .cargo/xtask.toml.example and fill in your Windows machine)", path.display())
@@ -77,7 +74,7 @@ mod tests {
     fn parses_user_and_rejects_typos() {
         let c: Config = toml::from_str("[windows]\nhost = \"10.0.0.5\"\nuser = \"ak\"\n").unwrap();
         assert_eq!(c.windows.destination(), "ak@10.0.0.5");
-        assert!(toml::from_str::<Config>("[windows]\nhots = \"x\"\n").is_err());
+        toml::from_str::<Config>("[windows]\nhots = \"x\"\n").unwrap_err();
     }
 
     #[test]

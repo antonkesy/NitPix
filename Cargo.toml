@@ -36,9 +36,108 @@ windows = "0.62.2"
 [workspace.lints.rust]
 # Only nitpix-gpu::interop and nitpix-media::ffmpeg may opt in (D-15).
 unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_unsafe_on_extern = "deny"
+# Style and hygiene lints warn; CI denies every warning (D-99).
+rust_2018_idioms = { level = "warn", priority = -1 }
+let_underscore_drop = "warn"
+meta_variable_misuse = "warn"
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+non_ascii_idents = "warn"
+redundant_lifetimes = "warn"
+single_use_lifetimes = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unit_bindings = "warn"
+unreachable_pub = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.rustdoc]
+bare_urls = "warn"
+broken_intra_doc_links = "warn"
+invalid_html_tags = "warn"
+invalid_rust_codeblocks = "warn"
+private_intra_doc_links = "warn"
+redundant_explicit_links = "warn"
+unescaped_backticks = "warn"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+cargo = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Allowed, with the reasons (D-99):
+# mul_add is a libm call on x86-64 without FMA, and the CPU references mirror the WGSL (rule 9).
+suboptimal_flops = "allow"
+# Image sizes and sample values are far below 2^24, and the pipeline is f32 by design.
+cast_precision_loss = "allow"
+# Conflicts with rustc's unreachable_pub, which is kept.
+redundant_pub_crate = "allow"
+# The duplicates come from the wgpu and eframe trees; cargo-deny's bans set the policy.
+multiple_crate_versions = "allow"
+# Color math names its values r, g, b / x, y, z / L, a, b.
+many_single_char_names = "allow"
+similar_names = "allow"
+# Restriction lints picked one by one. unwrap, expect, panic and prints are fine in tests
+# (clippy.toml).
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+assertions_on_result_states = "warn"
+cfg_not_test = "warn"
+clone_on_ref_ptr = "warn"
+create_dir = "warn"
+dbg_macro = "warn"
+deref_by_slicing = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+exit = "warn"
+expect_used = "warn"
+filetype_is_file = "warn"
+float_cmp_const = "warn"
+fn_to_numeric_cast_any = "warn"
+get_unwrap = "warn"
+if_then_some_else_none = "warn"
+infinite_loop = "warn"
+large_include_file = "warn"
+lossy_float_literal = "warn"
+map_err_ignore = "warn"
+map_with_unused_argument_over_ranges = "warn"
+mem_forget = "warn"
+missing_assert_message = "warn"
+mixed_read_write_in_expression = "warn"
+mutex_atomic = "warn"
+needless_raw_strings = "warn"
+panic = "warn"
+precedence_bits = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+same_name_method = "warn"
+self_named_module_files = "warn"
+str_to_string = "warn"
+string_slice = "warn"
+suspicious_xor_used_as_pow = "warn"
+todo = "warn"
+try_err = "warn"
+unimplemented = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"
+unwrap_in_result = "warn"
+unwrap_used = "warn"
+verbose_file_reads = "warn"
 
 [profile.release]
 debug = "line-tables-only"

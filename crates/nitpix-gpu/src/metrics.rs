@@ -5,7 +5,7 @@
 //! metric. Each kernel reduces to one partial result per workgroup; the CPU adds those up in 64
 //! bits.
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
 use nitpix_metrics::ms_ssim::{self, SCALES};
 use nitpix_metrics::{
@@ -13,10 +13,24 @@ use nitpix_metrics::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::context::Error;
 use crate::maps::{MapPacker, MetricMap};
+use crate::readback::{read_buffer, read_buffers};
 use crate::scratch::Scratch;
 
+/// Why a GPU metric failed.
+#[derive(Debug, thiserror::Error)]
+pub enum GpuMetricError {
+    /// The frames can't be compared with this metric.
+    #[error(transparent)]
+    Metric(#[from] MetricError),
+    /// The results couldn't be read back.
+    #[error(transparent)]
+    Gpu(#[from] Error),
+}
+
 /// A frame's components on the GPU.
+#[derive(Debug)]
 pub struct GpuComponents {
     /// The components without their samples (names, sizes, bit depths).
     info: Vec<Component>,
@@ -42,6 +56,8 @@ impl Drop for GpuComponents {
     }
 }
 
+/// The PSNR, SSIM and MS-SSIM kernels and their buffers.
+#[derive(Debug)]
 pub struct MetricKernels {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -65,6 +81,8 @@ const PSNR_SAMPLES_PER_GROUP: u32 = 256 * 16;
 const SSIM_GROUP: u32 = 16;
 
 impl MetricKernels {
+    /// Builds the kernels on `device`.
+    #[must_use]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
@@ -109,7 +127,7 @@ impl MetricKernels {
                 layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
         };
@@ -125,7 +143,7 @@ impl MetricKernels {
                 layout: None,
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
         };
@@ -177,11 +195,16 @@ impl MetricKernels {
             })
             .collect();
         let info = components.iter().map(|c| Component { samples: Vec::new(), ..c.clone() }).collect();
-        GpuComponents { info, buffers, pool: self.pool.clone() }
+        GpuComponents { info, buffers, pool: Arc::clone(&self.pool) }
     }
 
     /// PSNR statistics, exactly as [`Psnr::compute`] gives them.
-    pub fn psnr(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<Psnr, MetricError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuMetricError::Metric`] as [`Psnr::compute`], [`GpuMetricError::Gpu`] when the results
+    /// can't be read back.
+    pub fn psnr(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<Psnr, GpuMetricError> {
         check_pair(&reference.info, &distorted.info)?;
         let runs: Vec<(u32, u32)> = reference
             .info
@@ -194,7 +217,7 @@ impl MetricKernels {
         let partials = self.run(&self.psnr, reference, distorted, 8, |i| {
             let (count, groups) = runs[i];
             (params([count, 0, 0, 0]), (groups, 1), groups)
-        });
+        })?;
         let components = reference
             .info
             .iter()
@@ -209,7 +232,12 @@ impl MetricKernels {
     }
 
     /// SSIM per component, as [`Ssim::compute`] gives it (within f32 precision per window).
-    pub fn ssim(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<Ssim, MetricError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuMetricError::Metric`] as [`Ssim::compute`], [`GpuMetricError::Gpu`] when the results
+    /// can't be read back.
+    pub fn ssim(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<Ssim, GpuMetricError> {
         check_pair(&reference.info, &distorted.info)?;
         let windows: Vec<(u32, u32)> = reference
             .info
@@ -220,14 +248,12 @@ impl MetricKernels {
             let c = &reference.info[i];
             let (wx, wy) = windows[i];
             let groups = (wx.div_ceil(SSIM_GROUP).max(1), wy.div_ceil(SSIM_GROUP).max(1));
-            let max = f64::from(c.max);
-            let c1 = (0.01 * 0.01 * max * max * 64.0 + 0.5).floor() as f32;
-            let c2 = (0.03 * 0.03 * max * max * 64.0 * 63.0 + 0.5).floor() as f32;
+            let (c1, c2) = ssim_constants(c.max);
             let mut p = params([c.width, wx, wy, groups.0]);
             p[16..20].copy_from_slice(&c1.to_le_bytes());
             p[20..24].copy_from_slice(&c2.to_le_bytes());
             (p, groups, groups.0 * groups.1)
-        });
+        })?;
         let components = reference
             .info
             .iter()
@@ -246,6 +272,10 @@ impl MetricKernels {
 
     /// The SSIM map of the first component (Y, or R for RGB), one texel per 8×8 window on the
     /// 4-sample grid (R-44). Submitted; nothing waits for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_pair`], plus [`MetricError::TooSmall`] below one 8×8 window.
     pub fn ssim_map(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<MetricMap, MetricError> {
         check_pair(&reference.info, &distorted.info)?;
         let c = &reference.info[0];
@@ -259,9 +289,7 @@ impl MetricKernels {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let max = f64::from(c.max);
-        let c1 = (0.01 * 0.01 * max * max * 64.0 + 0.5).floor() as f32;
-        let c2 = (0.03 * 0.03 * max * max * 64.0 * 63.0 + 0.5).floor() as f32;
+        let (c1, c2) = ssim_constants(c.max);
         let mut p = params([c.width, wx, wy, 0]);
         p[16..20].copy_from_slice(&c1.to_le_bytes());
         p[20..24].copy_from_slice(&c2.to_le_bytes());
@@ -280,9 +308,9 @@ impl MetricKernels {
                 wgpu::BindGroupEntry { binding: 3, resource: values.as_entire_binding() },
             ],
         });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.ssim_map);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(wx.div_ceil(SSIM_GROUP), wy.div_ceil(SSIM_GROUP), 1);
@@ -295,14 +323,20 @@ impl MetricKernels {
 
     /// MS-SSIM of the luma components, as [`nitpix_metrics::ms_ssim()`] gives it (within f32
     /// precision).
-    pub fn ms_ssim(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<f64, MetricError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuMetricError::Metric`] as [`ms_ssim::check`], [`GpuMetricError::Gpu`] when the results
+    /// can't be read back.
+    pub fn ms_ssim(&self, reference: &GpuComponents, distorted: &GpuComponents) -> Result<f64, GpuMetricError> {
         ms_ssim::check(&reference.info, &distorted.info)?;
         let luma = &reference.info[0];
         let divisor = ms_ssim::scale_divisor(luma.max);
         let mut sizes = vec![(luma.width, luma.height)];
+        let (mut w, mut h) = (luma.width, luma.height);
         for _ in 1..SCALES {
-            let (w, h) = *sizes.last().expect("not empty");
-            sizes.push((w / 2 + (w & 1), h / 2 + (h & 1)));
+            (w, h) = (w / 2 + (w & 1), h / 2 + (h & 1));
+            sizes.push((w, h));
         }
         let mut scratch = self.scratch.lock();
         let mut images: Vec<[wgpu::Buffer; 2]> = Vec::new();
@@ -320,10 +354,11 @@ impl MetricKernels {
         }
         for i in 1..SCALES {
             let ((w, h), (sw, sh)) = (sizes[i - 1], sizes[i]);
-            for (from, to) in images[i - 1].iter().zip(&images[i]) {
+            for pair in images[i - 1].iter().zip(&images[i]) {
                 let p = ms_ssim_params([w, h, sw, sh], 1.0, 0);
                 let groups = (sw.div_ceil(16), sh.div_ceil(16));
-                self.dispatch(&mut encoder, DECIMATE, &p, &[from, to], groups);
+                let buffers: [&wgpu::Buffer; 2] = pair.into();
+                self.dispatch(&mut encoder, DECIMATE, &p, &buffers, groups);
             }
         }
         // Per scale: valid region, workgroups and the offset of its partials in the readback.
@@ -349,20 +384,25 @@ impl MetricKernels {
             encoder.copy_buffer_to_buffer(&partials, 0, &readback, at, u64::from(groups.0 * groups.1) * 16);
         }
         self.queue.submit([encoder.finish()]);
-        let bytes = self.read(&readback);
+        let bytes = read_buffer(&self.device, &readback, readback.size())?;
+        // Held until the results are read: no other call may use these buffers before.
+        drop(scratch);
+        // Each scale's partials are 16 bytes per workgroup, in order: l, c, s and padding.
+        let partials = bytes.as_chunks::<16>().0;
         let mut scales = [[0.0f32; 3]; SCALES];
-        for (i, &(ow, oh, groups, at)) in layout.iter().enumerate() {
-            let n = u64::from(groups.0 * groups.1) as usize;
+        let mut first = 0;
+        for (scale, &(ow, oh, groups, _)) in scales.iter_mut().zip(&layout) {
+            let n = groups.0 as usize * groups.1 as usize;
             let mut sums = [0.0f64; 3];
-            for k in 0..n {
-                let base = at as usize + 16 * k;
-                for (c, sum) in sums.iter_mut().enumerate() {
-                    let word = bytes[base + 4 * c..base + 4 * c + 4].try_into().expect("4 bytes");
-                    *sum += f64::from(f32::from_le_bytes(word));
+            for partial in &partials[first..first + n] {
+                let words = partial.as_chunks::<4>().0;
+                for (sum, word) in sums.iter_mut().zip(words) {
+                    *sum += f64::from(f32::from_le_bytes(*word));
                 }
             }
+            first += n;
             let count = f64::from(ow) * f64::from(oh);
-            scales[i] = sums.map(|s| (s / count) as f32);
+            *scale = sums.map(|s| narrow(s / count));
         }
         Ok(ms_ssim::combine(&scales))
     }
@@ -382,8 +422,8 @@ impl MetricKernels {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }];
-        for (i, buffer) in buffers.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: buffer.as_entire_binding() });
+        for (binding, buffer) in (1..).zip(buffers) {
+            entries.push(wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() });
         }
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ms_ssim"),
@@ -396,19 +436,6 @@ impl MetricKernels {
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
 
-    /// Maps a readback buffer after the last submit and copies it out.
-    fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
-        let (tx, rx) = mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv().expect("map callback ran").expect("mapping metric results");
-        let bytes = buffer.slice(..).get_mapped_range().expect("mapped above").to_vec();
-        buffer.unmap();
-        bytes
-    }
-
     /// Runs `pipeline` once per component and reads back each run's partials
     /// (`partial_bytes` each). `setup(i)` gives the params, the workgroup grid and the number of
     /// partials for component `i`.
@@ -419,7 +446,7 @@ impl MetricKernels {
         distorted: &GpuComponents,
         partial_bytes: u64,
         setup: impl Fn(usize) -> ([u8; 32], (u32, u32), u32),
-    ) -> Vec<Vec<u8>> {
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let mut scratch = self.scratch.lock();
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("metric") });
         let mut readbacks = Vec::new();
@@ -453,27 +480,27 @@ impl MetricKernels {
             readbacks.push((readback, u64::from(count) * partial_bytes));
         }
         self.queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::channel();
-        for (i, (buffer, _)) in readbacks.iter().enumerate() {
-            let tx = tx.clone();
-            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send((i, r));
-            });
-        }
-        drop(tx);
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        for (i, result) in rx.iter() {
-            result.unwrap_or_else(|e| panic!("mapping metric results {i}: {e}"));
-        }
-        readbacks
-            .into_iter()
-            .map(|(buffer, used)| {
-                let bytes = buffer.slice(..used).get_mapped_range().expect("mapped above").to_vec();
-                buffer.unmap();
-                bytes
-            })
-            .collect()
+        let buffers: Vec<(&wgpu::Buffer, u64)> = readbacks.iter().map(|(b, used)| (b, *used)).collect();
+        let bytes = read_buffers(&self.device, &buffers)?;
+        // Held until the results are read: no other call may use these buffers before.
+        drop(scratch);
+        Ok(bytes)
     }
+}
+
+/// `v` as an f32, as the C code's `float` results.
+#[expect(clippy::cast_possible_truncation, reason = "narrowing to f32 is the point")]
+const fn narrow(v: f64) -> f32 {
+    v as f32
+}
+
+/// x264's SSIM constants C1 and C2 for code values up to `max`, scaled for 8×8 windows.
+fn ssim_constants(max: u32) -> (f32, f32) {
+    let max = f64::from(max);
+    (
+        narrow((0.01 * 0.01 * max * max * 64.0 + 0.5).floor()),
+        narrow((0.03 * 0.03 * max * max * 64.0 * 63.0 + 0.5).floor()),
+    )
 }
 
 /// A 32-byte uniform block starting with four u32 values.

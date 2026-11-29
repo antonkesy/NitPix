@@ -17,6 +17,8 @@ use crate::{DecodedFrame, Error, FrameIndex};
 /// Extensions read with the `image` crate.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "tif", "tiff", "exr"];
 
+/// Whether `path` has an image extension the still loader reads (PNG, TIFF, EXR).
+#[must_use]
 pub fn is_still_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -24,6 +26,7 @@ pub fn is_still_image(path: &Path) -> bool {
 }
 
 /// A loaded image: one frame, always ready.
+#[derive(Debug)]
 pub struct Still {
     info: MediaInfo,
     index: FrameIndex,
@@ -31,11 +34,16 @@ pub struct Still {
 }
 
 impl Still {
+    /// Loads an image.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Open`] when the file can't be read or decoded, or its layout has no NitPix format.
     pub fn open(path: &Path) -> Result<Self, Error> {
         let open_err = |message: String| Error::Open { path: path.to_owned(), message };
         let reader = ImageReader::open(path).map_err(|e| open_err(e.to_string()))?;
         let reader = reader.with_guessed_format().map_err(|e| open_err(e.to_string()))?;
-        let codec = reader.format().map_or("unknown".to_owned(), |f| format!("{f:?}").to_lowercase());
+        let codec = reader.format().map_or_else(|| "unknown".to_owned(), |f| format!("{f:?}").to_lowercase());
         let image = reader.decode().map_err(|e| open_err(e.to_string()))?;
         let (format, planes) =
             planes(&image).ok_or_else(|| open_err(format!("unsupported image layout {:?}", image.color())))?;
@@ -49,7 +57,7 @@ impl Still {
             ..Default::default()
         };
         let (width, height) = (image.width(), image.height());
-        let time_base = Rational::new(1, 1).expect("non-zero");
+        let time_base = Rational { num: 1, den: 1 };
         let pts = Timestamp::new(0, time_base);
         let frame = Frame::new(pts, FrameInfo { width, height, format, color }, FrameStorage::Cpu(planes))?;
         let meta = FrameMeta {
@@ -71,14 +79,23 @@ impl Still {
         })
     }
 
-    pub fn info(&self) -> &MediaInfo {
+    /// What the image is, as for a video file.
+    #[must_use]
+    pub const fn info(&self) -> &MediaInfo {
         &self.info
     }
 
-    pub fn index(&self) -> &FrameIndex {
+    /// One frame.
+    #[must_use]
+    pub const fn index(&self) -> &FrameIndex {
         &self.index
     }
 
+    /// The image, as frame 0.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FrameOutOfRange`] for any other number.
     pub fn frame(&self, number: usize) -> Result<DecodedFrame, Error> {
         if number == 0 { Ok(self.frame.clone()) } else { Err(Error::FrameOutOfRange { number, count: 1 }) }
     }
@@ -121,7 +138,7 @@ fn planes(image: &DynamicImage) -> Option<(PixelFormat, Vec<Plane>)> {
         }
         _ => return None,
     };
-    debug_assert_eq!(data.len(), stride * h);
+    debug_assert_eq!(data.len(), stride * h, "the packed image has `height` rows of `stride` bytes");
     Some((format, vec![Plane::new(data, stride)]))
 }
 
@@ -159,7 +176,7 @@ fn media_info(path: &Path, codec: &str, frame: &Frame) -> MediaInfo {
             hdr: HdrInfo::default(),
             avg_frame_rate: None,
             r_frame_rate: None,
-            time_base: Rational::new(1, 1).expect("non-zero"),
+            time_base: Rational { num: 1, den: 1 },
             frame_count: 1,
             duration_secs: None,
             bit_rate: None,

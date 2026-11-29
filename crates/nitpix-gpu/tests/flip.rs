@@ -12,7 +12,7 @@ fn images(rng: &mut Rng, w: usize, h: usize, peak: f32) -> (RgbImage, RgbImage) 
     let px: Vec<[f32; 3]> = (0..w * h)
         .map(|i| {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
-            let stripe = if (x / 7.0).floor() as i32 % 2 == 0 { 0.8 } else { 0.2 };
+            let stripe = if (i % w / 7).is_multiple_of(2) { 0.8 } else { 0.2 };
             [stripe * peak, (y / h as f32) * peak, (x / w as f32) * peak]
         })
         .collect();
@@ -28,18 +28,18 @@ fn r_18_gpu_flip_matches_cpu_reference() {
     let ppd = flip::default_ppd();
 
     let (r, t) = images(&mut rng, 97, 61, 1.0);
-    let gpu = kernels.ldr(&kernels.upload(&r), &kernels.upload(&t), ppd);
+    let gpu = kernels.ldr(&kernels.upload(&r), &kernels.upload(&t), ppd).unwrap();
     let cpu = flip::mean(&flip::ldr(&r, &t, ppd));
     assert!((gpu - cpu).abs() < 1e-4, "LDR: gpu {gpu} cpu {cpu}");
 
     let (r, t) = images(&mut rng, 83, 47, 20.0);
     let exposures = Exposures::of(&r);
-    let gpu = kernels.hdr(&kernels.upload(&r), &kernels.upload(&t), ppd, exposures);
+    let gpu = kernels.hdr(&kernels.upload(&r), &kernels.upload(&t), ppd, exposures).unwrap();
     let cpu = flip::mean(&flip::hdr(&r, &t, ppd).0);
     assert!((gpu - cpu).abs() < 1e-4, "HDR: gpu {gpu} cpu {cpu}");
 
     // Downloading gives back what was uploaded.
-    assert_eq!(kernels.download(&kernels.upload(&r)), r);
+    assert_eq!(kernels.download(&kernels.upload(&r)).unwrap(), r);
 }
 
 #[test]
@@ -52,10 +52,7 @@ fn r_44_flip_map_mean_is_the_flip() {
         let (r, t) = images(&mut rng, 71, 43, peak);
         let (gr, gt) = (kernels.upload(&r), kernels.upload(&t));
         let exposures = (peak > 1.0).then(|| Exposures::of(&r));
-        let mean = match exposures {
-            Some(e) => kernels.hdr(&gr, &gt, ppd, e),
-            None => kernels.ldr(&gr, &gt, ppd),
-        };
+        let mean = exposures.map_or_else(|| kernels.ldr(&gr, &gt, ppd), |e| kernels.hdr(&gr, &gt, ppd, e)).unwrap();
         let map = kernels.map(&gr, &gt, ppd, exposures);
         let values = nitpix_gpu::read_r32f(ctx, &map.texture).unwrap();
         let map_mean = values.iter().map(|&v| f64::from(v)).sum::<f64>() / values.len() as f64;

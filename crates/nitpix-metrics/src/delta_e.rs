@@ -17,6 +17,7 @@ use nitpix_core::{Primaries, colorimetry};
 const D65: [f64; 3] = [0.950_455_9, 1.0, 1.089_058];
 
 /// Linear BT.709 (0..1, white = 1) to CIELAB (D65).
+#[must_use]
 pub fn lab_of_linear_709(rgb: [f32; 3]) -> [f64; 3] {
     let xyz = rgb_to_xyz(Primaries::Bt709).apply(rgb);
     let f = |t: f64| {
@@ -27,12 +28,13 @@ pub fn lab_of_linear_709(rgb: [f32; 3]) -> [f64; 3] {
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
 }
 
-/// CIEDE2000 between two CIELAB colors (k_L = k_C = k_H = 1).
+/// CIEDE2000 between two CIELAB colors (`k_L` = `k_C` = `k_H` = 1).
+#[must_use]
 pub fn ciede2000(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
     use std::f64::consts::PI;
     let [l1, a1, b1] = lab1;
     let [l2, a2, b2] = lab2;
-    let c_mean = ((a1.hypot(b1)) + (a2.hypot(b2))) / 2.0;
+    let c_mean = f64::midpoint(a1.hypot(b1), a2.hypot(b2));
     let c7 = c_mean.powi(7);
     let g = 0.5 * (1.0 - (c7 / (c7 + 25f64.powi(7))).sqrt());
     let (a1p, a2p) = ((1.0 + g) * a1, (1.0 + g) * a2);
@@ -60,12 +62,12 @@ pub fn ciede2000(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
     };
     let dh_big = 2.0 * (c1p * c2p).sqrt() * (dh.to_radians() / 2.0).sin();
 
-    let l_mean = (l1 + l2) / 2.0;
-    let cp_mean = (c1p + c2p) / 2.0;
+    let l_mean = f64::midpoint(l1, l2);
+    let cp_mean = f64::midpoint(c1p, c2p);
     let hp_mean = if c1p * c2p == 0.0 {
         h1p + h2p
     } else if (h1p - h2p).abs() <= 180.0 {
-        (h1p + h2p) / 2.0
+        f64::midpoint(h1p, h2p)
     } else if h1p + h2p < 360.0 {
         (h1p + h2p + 360.0) / 2.0
     } else {
@@ -88,6 +90,7 @@ pub fn ciede2000(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
 }
 
 /// ICtCp (BT.2100, PQ) of linear BT.2020 light in cd/m².
+#[must_use]
 pub fn ictcp(rgb_nits: [f32; 3]) -> [f64; 3] {
     let lms = [[1688.0, 2146.0, 262.0], [683.0, 2951.0, 462.0], [99.0, 309.0, 3688.0]]
         .map(|row: [f64; 3]| row.iter().zip(rgb_nits).map(|(m, c)| m / 4096.0 * f64::from(c)).sum::<f64>());
@@ -108,6 +111,7 @@ fn pq_inverse_eotf(y: f64) -> f64 {
 }
 
 /// ΔE ITP (BT.2124) between two ICtCp colors.
+#[must_use]
 pub fn delta_e_itp(a: [f64; 3], b: [f64; 3]) -> f64 {
     let (di, dt, dp) = (a[0] - b[0], 0.5 * (a[1] - b[1]), a[2] - b[2]);
     720.0 * (di * di + dt * dt + dp * dp).sqrt()
@@ -123,14 +127,20 @@ pub enum DeltaEKind {
 }
 
 /// Working BT.2020 to linear BT.709, the display path's conversion (D-78).
+#[must_use]
 pub fn working_to_709() -> Mat3 {
     convert_primaries(Primaries::Bt2020, Primaries::Bt709)
 }
 
 /// The mean difference over two frames' working values (linear BT.2020, relative), as the GPU
 /// kernel computes it.
+///
+/// # Panics
+///
+/// If the two slices differ in length.
+#[must_use]
 pub fn mean_delta_e(reference: &[[f32; 3]], test: &[[f32; 3]], kind: DeltaEKind) -> f64 {
-    assert_eq!(reference.len(), test.len());
+    assert_eq!(reference.len(), test.len(), "the frames differ in size");
     let to_709 = working_to_709();
     let one = |a: [f32; 3], b: [f32; 3]| match kind {
         DeltaEKind::Ciede2000 => {
@@ -148,6 +158,9 @@ pub fn mean_delta_e(reference: &[[f32; 3]], test: &[[f32; 3]], kind: DeltaEKind)
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     /// Sharma, Wu and Dalal (2005), table 1: L*a*b* pairs and their CIEDE2000.

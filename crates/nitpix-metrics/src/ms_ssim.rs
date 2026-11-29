@@ -1,12 +1,14 @@
-//! MS-SSIM as libvmaf's `float_ms_ssim` computes it (D-23): Wang's 5-scale MS-SSIM on the luma
-//! component, from libvmaf's IQA code (11×11 Gaussian window, valid region only; 9×9 low-pass
-//! with symmetric borders before each 2× decimation).
+//! MS-SSIM as libvmaf's `float_ms_ssim` computes it (D-23).
+//!
+//! This is Wang's 5-scale MS-SSIM on the luma component, from libvmaf's IQA code (11×11 Gaussian
+//! window, valid region only; 9×9 low-pass with symmetric borders before each 2× decimation).
 //!
 //! The arithmetic mirrors the C code's mix of `float` and `double`, so results match to about
 //! 1e-6, well inside N-05's ±0.001.
 
 use crate::{Component, MetricError, check_pair};
 
+/// Number of scales.
 pub const SCALES: usize = 5;
 const ALPHAS: [f32; SCALES] = [0.0, 0.0, 0.0, 0.0, 0.1333];
 const BETAS: [f32; SCALES] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
@@ -38,6 +40,7 @@ struct Image {
     px: Vec<f32>,
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "the f64 sums narrow to f32 as in libvmaf's C code")]
 impl Image {
     /// Luma in libvmaf's float range: high bit depths are divided down to 8-bit scale.
     fn from_component(c: &Component) -> Self {
@@ -46,47 +49,33 @@ impl Image {
         Self { w: c.width as usize, h: c.height as usize, px }
     }
 
-    /// IQA's `KBND_SYMMETRIC`: mirror at the border, repeating the edge sample.
-    fn symmetric(&self, x: isize, y: isize) -> f32 {
-        let (w, h) = (self.w as isize, self.h as isize);
-        let x = if x < 0 {
-            -1 - x
-        } else if x >= w {
-            w - (x - w) - 1
-        } else {
-            x
-        };
-        let y = if y < 0 {
-            -1 - y
-        } else if y >= h {
-            h - (y - h) - 1
-        } else {
-            y
-        };
-        self.px[(y * w + x) as usize]
+    /// The sample at `(px - 4, py - 4)`, with borders as IQA's `KBND_SYMMETRIC`.
+    fn symmetric(&self, px: usize, py: usize) -> f32 {
+        self.px[mirror(py, self.h) * self.w + mirror(px, self.w)]
     }
 
     /// `_iqa_decimate` by 2 with the 9×9 low-pass filter.
-    fn decimate(&self) -> Image {
+    fn decimate(&self) -> Self {
         let (sw, sh) = (self.w / 2 + (self.w & 1), self.h / 2 + (self.h & 1));
         let mut px = Vec::with_capacity(sw * sh);
         for y in 0..sh {
             for x in 0..sw {
-                let (cx, cy) = (2 * x as isize, 2 * y as isize);
+                // The window's top-left is (2x - 4, 2y - 4); `symmetric` takes coordinates + 4.
+                let (cx, cy) = (2 * x, 2 * y);
                 let mut sum = 0.0f64;
                 for (v, row) in LPF.iter().enumerate() {
                     for (u, k) in row.iter().enumerate() {
-                        sum += f64::from(self.symmetric(cx + u as isize - 4, cy + v as isize - 4) * k);
+                        sum += f64::from(self.symmetric(cx + u, cy + v) * k);
                     }
                 }
                 px.push(sum as f32);
             }
         }
-        Image { w: sw, h: sh, px }
+        Self { w: sw, h: sh, px }
     }
 
     /// `_iqa_convolve` with the separable Gaussian: only where the window fits ("valid").
-    fn convolve(&self) -> Image {
+    fn convolve(&self) -> Self {
         let n = GAUSSIAN.len();
         let (dw, dh) = (self.w - n + 1, self.h - n + 1);
         // Horizontal pass over every row, then vertical.
@@ -110,15 +99,28 @@ impl Image {
                 px[y * dw + x] = sum as f32;
             }
         }
-        Image { w: dw, h: dh, px }
+        Self { w: dw, h: dh, px }
     }
 
-    fn map(&self, other: &Image, f: impl Fn(f32, f32) -> f32) -> Image {
-        Image { w: self.w, h: self.h, px: self.px.iter().zip(&other.px).map(|(&a, &b)| f(a, b)).collect() }
+    fn map(&self, other: &Self, f: impl Fn(f32, f32) -> f32) -> Self {
+        Self { w: self.w, h: self.h, px: self.px.iter().zip(&other.px).map(|(&a, &b)| f(a, b)).collect() }
+    }
+}
+
+/// Index `p - 4` on an axis of length `n`, mirrored at the borders repeating the edge sample
+/// (IQA's `KBND_SYMMETRIC`).
+const fn mirror(p: usize, n: usize) -> usize {
+    if p < 4 {
+        3 - p
+    } else if p - 4 >= n {
+        2 * n + 3 - p
+    } else {
+        p - 4
     }
 }
 
 /// Mean luminance, contrast and structure terms of one scale (`_iqa_ssim`, default arguments).
+#[expect(clippy::cast_possible_truncation, reason = "the f64 sums narrow to f32 as in libvmaf's C code")]
 fn lcs(r: &Image, d: &Image) -> [f32; 3] {
     let (k1, k2, l) = (0.01f32, 0.03f32, 255.0f32);
     let (c1, c2) = ((k1 * l) * (k1 * l), (k2 * l) * (k2 * l));
@@ -149,6 +151,10 @@ fn lcs(r: &Image, d: &Image) -> [f32; 3] {
 
 /// MS-SSIM of the luma components. `reference` and `distorted` are full component lists; YUV
 /// and gray only (libvmaf has no RGB input).
+///
+/// # Errors
+///
+/// As [`check`].
 pub fn ms_ssim(reference: &[Component], distorted: &[Component]) -> Result<f64, MetricError> {
     check(reference, distorted)?;
     let (r, d) = (&reference[0], &distorted[0]);
@@ -164,6 +170,11 @@ pub fn ms_ssim(reference: &[Component], distorted: &[Component]) -> Result<f64, 
 }
 
 /// Checks that MS-SSIM can run on these components: luma, large enough for every scale.
+///
+/// # Errors
+///
+/// As [`check_pair`], plus [`MetricError::Unsupported`] for RGB and [`MetricError::TooSmall`]
+/// below [`MIN_SIZE`].
 pub fn check(reference: &[Component], distorted: &[Component]) -> Result<(), MetricError> {
     check_pair(reference, distorted)?;
     let r = &reference[0];
@@ -177,7 +188,8 @@ pub fn check(reference: &[Component], distorted: &[Component]) -> Result<(), Met
 }
 
 /// libvmaf's divisor that brings a bit depth's code values to 8-bit scale.
-pub fn scale_divisor(max: u32) -> f32 {
+#[must_use]
+pub const fn scale_divisor(max: u32) -> f32 {
     match max {
         1023 => 4.0,
         4095 => 16.0,
@@ -187,6 +199,7 @@ pub fn scale_divisor(max: u32) -> f32 {
 }
 
 /// The MS-SSIM score from each scale's mean luminance, contrast and structure terms.
+#[must_use]
 pub fn combine(scales: &[[f32; 3]; SCALES]) -> f64 {
     scales.iter().enumerate().fold(1.0, |score, (i, [l, c, s])| {
         score

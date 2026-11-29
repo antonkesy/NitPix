@@ -5,6 +5,8 @@
 //! The images are 4 to 11 MB, so they aren't in `testdata/`: `cargo xtask fetch-flip-images`
 //! downloads them (checksum-verified) into `.flip/`. Without them the test is skipped.
 
+#![expect(clippy::panic, clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::{Path, PathBuf};
 
 use nitpix_core::{PixelFormat, f16_to_f32};
@@ -13,8 +15,7 @@ use nitpix_metrics::flip::{self, RgbImage};
 
 fn images() -> Option<PathBuf> {
     let dir = std::env::var_os("NITPIX_FLIP_IMAGES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.flip"));
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.flip"), PathBuf::from);
     dir.join("reference.png").exists().then_some(dir)
 }
 

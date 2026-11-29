@@ -1,3 +1,4 @@
 [toolchain]
 channel = "stable"
-components = ["clippy", "rustfmt"]
+# llvm-tools-preview: cargo llvm-cov (`just coverage`, D-99).
+components = ["clippy", "rustfmt", "llvm-tools-preview"]

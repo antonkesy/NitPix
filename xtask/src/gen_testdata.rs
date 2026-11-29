@@ -7,7 +7,7 @@
 //!   - `<clip>.ffprobe.json`: `ffprobe -show_streams -show_frames` (R-36, R-37);
 //!   - `<clip>.framecrc`: Adler-32 of every decoded frame in its native pixel format (seek tests).
 //! - Metric pairs (M4): a corpus clip re-encoded at low quality, plus the pinned FFmpeg's
-//!   per-frame psnr, ssim, libvmaf (VMAF with each model, float_ms_ssim, CAMBI) and xpsnr results
+//!   per-frame psnr, ssim, libvmaf (VMAF with each model, `float_ms_ssim`, CAMBI) and xpsnr results
 //!   for the pair (N-05, R-52). `--metric-references` recomputes only those results, from the
 //!   committed pairs, without an encoder.
 //!
@@ -277,7 +277,7 @@ fn stills(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(args: &[String]) -> Result<()> {
+pub(crate) fn run(args: &[String]) -> Result<()> {
     let metrics_only = match args {
         [] => false,
         [flag] if flag == "--metrics" => true,
@@ -315,7 +315,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     "testsrc2=size={}:rate={}:duration={}",
                     clip.size,
                     clip.rate,
-                    clip.frames as f64 / clip.rate as f64
+                    f64::from(clip.frames) / f64::from(clip.rate)
                 ))
                 .args(["-frames:v", &clip.frames.to_string(), "-map_metadata", "-1", "-fflags", "+bitexact"])
                 .args(clip.args)
@@ -405,7 +405,7 @@ const METRIC_PAIRS: &[(&str, &str, &[&str])] = &[
 /// input and the reference as the second:
 /// - `<distorted>.psnr.txt` and `<distorted>.ssim.txt`: per-frame `lavfi.*` metadata as printed
 ///   by the `metadata` filter;
-/// - `<distorted>.vmaf.json`: libvmaf's JSON log (VMAF with the default model, float_ms_ssim);
+/// - `<distorted>.vmaf.json`: libvmaf's JSON log (VMAF with the default model, `float_ms_ssim`);
 /// - `<distorted>.vmaf_neg.json`, `.vmaf_4k.json`: the NEG model with CAMBI, and the 4K model;
 /// - `<distorted>.xpsnr.txt`: per-frame `lavfi.xpsnr.*` metadata.
 fn metric_pairs(encoder: &str, pinned: &Path, out: &Path) -> Result<()> {

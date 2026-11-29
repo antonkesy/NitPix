@@ -3,6 +3,7 @@
 //! vectors are arrows from where a block's content was in the reference frame to where it is now.
 
 use eframe::egui;
+use nitpix_core::colorimetry::unit_to_u8;
 use nitpix_core::{CodecData, MotionVector};
 use nitpix_gpu::view::HalfPlane;
 
@@ -10,14 +11,14 @@ use crate::slot::Align;
 use crate::views::{ViewGeom, reference_of};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CodecOverlay {
+pub(crate) struct CodecOverlay {
     pub qp: bool,
     pub motion: bool,
 }
 
 impl CodecOverlay {
     /// Either overlay is on: sources must be decoded in software, exporting the data.
-    pub fn any(self) -> bool {
+    pub(crate) const fn any(self) -> bool {
         self.qp || self.motion
     }
 }
@@ -30,11 +31,11 @@ const FUTURE: egui::Color32 = egui::Color32::from_rgb(255, 80, 220);
 fn qp_color(t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
     let (r, g) = if t < 0.5 { (2.0 * t, 1.0) } else { (1.0, 2.0 * (1.0 - t)) };
-    egui::Color32::from_rgba_unmultiplied((r * 255.0) as u8, (g * 255.0) as u8, 0, 110)
+    egui::Color32::from_rgba_unmultiplied(unit_to_u8(r), unit_to_u8(g), 0, 110)
 }
 
 /// Where a view shows the overlay of one source.
-pub struct Placement<'a> {
+pub(crate) struct Placement<'a> {
     pub geom: &'a ViewGeom,
     pub ppp: f32,
     pub reference: [u32; 2],
@@ -57,9 +58,9 @@ impl Placement<'_> {
 }
 
 /// Draws the overlays; returns the legend text for the view's badge, if any.
-pub fn draw(
+pub(crate) fn draw(
     painter: &egui::Painter,
-    at: &Placement,
+    at: &Placement<'_>,
     data: Option<&CodecData>,
     overlay: CodecOverlay,
 ) -> Option<String> {
@@ -106,7 +107,7 @@ pub fn draw(
 }
 
 /// What the overlays can show for a codec, for the hover text.
-pub fn support() -> &'static str {
+pub(crate) const fn support() -> &'static str {
     "Decodes in software, which exports the data: QP from H.264, VP9 and MPEG-2; motion vectors from H.264, \
      MPEG-2, MPEG-4 Part 2 and H.263. HEVC and AV1 decoders export neither."
 }

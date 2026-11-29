@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
+#[derive(Debug)]
 pub(crate) struct Scratch {
     device: wgpu::Device,
     buffers: Mutex<HashMap<(&'static str, usize, u64), wgpu::Buffer>>,
@@ -17,23 +18,26 @@ pub(crate) struct ScratchGuard<'a> {
 }
 
 impl Scratch {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self { device: device.clone(), buffers: Mutex::new(HashMap::new()) }
     }
 
-    pub fn lock(&self) -> ScratchGuard<'_> {
-        ScratchGuard { device: &self.device, buffers: self.buffers.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(crate) fn lock(&self) -> ScratchGuard<'_> {
+        ScratchGuard {
+            device: &self.device,
+            buffers: self.buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
     }
 }
 
 impl ScratchGuard<'_> {
     /// A storage buffer (also a copy source) of at least `size` bytes for `(name, index)`.
-    pub fn storage(&mut self, name: &'static str, index: usize, size: u64) -> wgpu::Buffer {
+    pub(crate) fn storage(&mut self, name: &'static str, index: usize, size: u64) -> wgpu::Buffer {
         self.get(name, index, size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)
     }
 
     /// A buffer the CPU can map for reading.
-    pub fn readback(&mut self, name: &'static str, index: usize, size: u64) -> wgpu::Buffer {
+    pub(crate) fn readback(&mut self, name: &'static str, index: usize, size: u64) -> wgpu::Buffer {
         self.get(name, index, size, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)
     }
 

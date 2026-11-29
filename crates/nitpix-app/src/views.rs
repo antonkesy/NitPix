@@ -17,11 +17,12 @@ use nitpix_gpu::view::{
 use crate::codec_overlay::{self, CodecOverlay, Placement};
 use crate::metric_map::ShownMap;
 use crate::metrics::Roi;
+use crate::numeric::floor_u32;
 use crate::session::{Layout, Session, SharedView, SplitKind};
 use crate::slot::Align;
 
-pub const MIN_ZOOM: f32 = 1.0 / 16.0;
-pub const MAX_ZOOM: f32 = 64.0;
+pub(crate) const MIN_ZOOM: f32 = 1.0 / 16.0;
+pub(crate) const MAX_ZOOM: f32 = 64.0;
 
 /// Below this zoom the hovered pixel isn't outlined.
 const OUTLINE_ZOOM: f32 = 4.0;
@@ -33,7 +34,7 @@ const LOUPE_ZOOM: (f32, f32) = (16.0, 128.0);
 
 /// One view on screen, in physical pixels, with the shared zoom and center resolved.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ViewGeom {
+pub(crate) struct ViewGeom {
     pub rect: egui::Rect,
     /// Physical pixels per reference pixel.
     pub zoom: f32,
@@ -42,7 +43,7 @@ pub struct ViewGeom {
 }
 
 impl ViewGeom {
-    pub fn new(rect: egui::Rect, view: &SharedView, reference: [u32; 2]) -> Self {
+    pub(crate) fn new(rect: egui::Rect, view: &SharedView, reference: [u32; 2]) -> Self {
         let size = egui::vec2(reference[0] as f32, reference[1] as f32);
         let fit = (rect.width() / size.x).min(rect.height() / size.y).clamp(MIN_ZOOM, MAX_ZOOM);
         let zoom = view.zoom.unwrap_or(fit);
@@ -51,33 +52,33 @@ impl ViewGeom {
     }
 
     /// The reference position under physical pixel `p`.
-    pub fn reference_at(&self, p: egui::Pos2) -> egui::Vec2 {
+    pub(crate) fn reference_at(&self, p: egui::Pos2) -> egui::Vec2 {
         self.center + (p - self.rect.center()) / self.zoom
     }
 
     /// The physical pixel showing reference position `r`.
-    pub fn screen_of(&self, r: egui::Vec2) -> egui::Pos2 {
+    pub(crate) fn screen_of(&self, r: egui::Vec2) -> egui::Pos2 {
         self.rect.center() + (r - self.center) * self.zoom
     }
 }
 
 /// Reference pixels per source pixel for a slot (R-40).
-pub fn ratio(reference: [u32; 2], source: [u32; 2], align: &Align) -> f32 {
+pub(crate) fn ratio(reference: [u32; 2], source: [u32; 2], align: &Align) -> f32 {
     reference[0] as f32 / source[0] as f32 * align.scale
 }
 
 /// The source position shown at reference position `r`.
-pub fn source_at(r: egui::Vec2, reference: [u32; 2], source: [u32; 2], align: &Align) -> egui::Vec2 {
+pub(crate) fn source_at(r: egui::Vec2, reference: [u32; 2], source: [u32; 2], align: &Align) -> egui::Vec2 {
     (r - egui::vec2(align.offset[0], align.offset[1])) / ratio(reference, source, align)
 }
 
 /// The reference position of source position `s`.
-pub fn reference_of(s: egui::Vec2, reference: [u32; 2], source: [u32; 2], align: &Align) -> egui::Vec2 {
+pub(crate) fn reference_of(s: egui::Vec2, reference: [u32; 2], source: [u32; 2], align: &Align) -> egui::Vec2 {
     s * ratio(reference, source, align) + egui::vec2(align.offset[0], align.offset[1])
 }
 
 /// How the view shader draws `source` in `geom`.
-pub fn layer(
+pub(crate) fn layer(
     geom: &ViewGeom,
     reference: [u32; 2],
     source: [u32; 2],
@@ -128,7 +129,7 @@ fn loupe_rect(cell: egui::Rect, at: egui::Pos2) -> egui::Rect {
 }
 
 /// The two half-planes of a split view: (side A, side B).
-pub fn split_planes(rect: egui::Rect, kind: SplitKind, position: f32) -> (HalfPlane, HalfPlane) {
+pub(crate) fn split_planes(rect: egui::Rect, kind: SplitKind, position: f32) -> (HalfPlane, HalfPlane) {
     let (normal, point) = match kind {
         SplitKind::Vertical => (egui::vec2(1.0, 0.0), rect.lerp_inside(egui::vec2(position, 0.5))),
         SplitKind::Horizontal => (egui::vec2(0.0, 1.0), rect.lerp_inside(egui::vec2(0.5, position))),
@@ -142,7 +143,7 @@ pub fn split_planes(rect: egui::Rect, kind: SplitKind, position: f32) -> (HalfPl
 
 /// What one cell of the layout shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cell {
+pub(crate) enum Cell {
     Slot(usize),
     Split {
         a: usize,
@@ -158,7 +159,7 @@ pub enum Cell {
 }
 
 /// The cells of the current layout and their rectangles (in points).
-pub fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
+pub(crate) fn cells(session: &Session, rect: egui::Rect) -> Vec<(egui::Rect, Cell)> {
     let n = session.slots.len();
     let cell = |i: usize| if i < n { Cell::Slot(i) } else { Cell::Empty(i.min(n)) };
     let gap = 2.0;
@@ -242,7 +243,7 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
                     renderer.prepare(device, &d.frame.0, &d.frame.1, other, d.map.as_deref(), &d.layer)
                 })
                 .collect();
-            *self.prepared.lock().expect("not poisoned") = prepared;
+            *self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = prepared;
         }
         Vec::new()
     }
@@ -250,12 +251,12 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
     fn paint(
         &self,
         _info: egui::PaintCallbackInfo,
-        pass: &mut wgpu::RenderPass<'static>,
-        resources: &egui_wgpu::CallbackResources,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
     ) {
-        if let Some(renderer) = resources.get::<ViewRenderer>() {
-            for layer in self.prepared.lock().expect("not poisoned").iter() {
-                renderer.draw(pass, layer);
+        if let Some(renderer) = callback_resources.get::<ViewRenderer>() {
+            for layer in self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+                renderer.draw(render_pass, layer);
             }
         }
     }
@@ -263,7 +264,7 @@ impl egui_wgpu::CallbackTrait for ViewCallback {
 
 /// The view interaction state that lives between frames.
 #[derive(Default)]
-pub struct ViewsState {
+pub(crate) struct ViewsState {
     /// The loupe stays on (M); otherwise it shows while Alt is held (R-46).
     pub loupe: bool,
     dragging_divider: bool,
@@ -272,19 +273,19 @@ pub struct ViewsState {
 }
 
 impl ViewsState {
-    pub fn new(loupe: bool) -> Self {
+    pub(crate) fn new(loupe: bool) -> Self {
         Self { loupe, ..Default::default() }
     }
 }
 
 /// Where the pointer is: a reference position, for the inspector (R-10).
 #[derive(Clone, Copy, Debug)]
-pub struct Hover {
+pub(crate) struct Hover {
     pub reference: egui::Vec2,
 }
 
 /// Results of drawing the views this frame.
-pub struct ViewsOutput {
+pub(crate) struct ViewsOutput {
     pub hover: Option<Hover>,
     /// A file dropped on a cell: (slot index to open into, path).
     pub dropped: Option<(usize, std::path::PathBuf)>,
@@ -293,8 +294,9 @@ pub struct ViewsOutput {
 }
 
 /// `map` is the metric map for a difference view in a map mode (R-44).
-pub fn show(
-    ui: &mut egui::Ui,
+#[expect(clippy::too_many_lines, reason = "input, layout and drawing of every cell in one pass")]
+pub(crate) fn show(
+    ui: &egui::Ui,
     session: &mut Session,
     state: &mut ViewsState,
     roi: &mut Option<Roi>,
@@ -355,7 +357,7 @@ pub fn show(
         if response.hovered() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let factor = pinch * (scroll * 0.002).exp();
-            if factor != 1.0
+            if (factor - 1.0).abs() > f32::EPSILON
                 && let Some(p) = response.hover_pos()
             {
                 let p = egui::pos2(p.x * ppp, p.y * ppp);
@@ -379,7 +381,12 @@ pub fn show(
             if let Some(p) = response.interact_pointer_pos().filter(|_| response.dragged()) {
                 let end = geom.reference_at(egui::pos2(p.x * ppp, p.y * ppp));
                 let (min, max) = (start.min(end).max(egui::Vec2::ZERO), start.max(end));
-                let r = Roi { x: min.x as u32, y: min.y as u32, w: (max.x - min.x) as u32, h: (max.y - min.y) as u32 };
+                let r = Roi {
+                    x: floor_u32(min.x),
+                    y: floor_u32(min.y),
+                    w: floor_u32(max.x - min.x),
+                    h: floor_u32(max.y - min.y),
+                };
                 if let Some(r) = r.snapped(reference[0], reference[1]) {
                     *roi = Some(r);
                 }
@@ -426,10 +433,10 @@ pub fn show(
 
         let layers: Vec<(usize, Option<HalfPlane>)> = match cell {
             Cell::Slot(i) | Cell::Difference { a: i, .. } => vec![(i, None)],
-            Cell::Split { a, b } => {
-                let (plane_a, plane_b) = divider.expect("split cell");
-                vec![(a, Some(plane_a)), (b, Some(plane_b))]
-            }
+            Cell::Split { a, b } => match divider {
+                Some((plane_a, plane_b)) => vec![(a, Some(plane_a)), (b, Some(plane_b))],
+                None => vec![(a, None)],
+            },
             Cell::Empty(_) => {
                 empty_cell(ui, cell_rect, "Drop a file here");
                 continue;
@@ -438,7 +445,7 @@ pub fn show(
         // The difference view's second source: same size required (R-41).
         let mut other = None;
         if let Cell::Difference { a, b } = cell {
-            let size = |i: usize| session.slots.get(i).and_then(|s| s.size());
+            let size = |i: usize| session.slots.get(i).and_then(super::slot::Slot::size);
             if let (Some(sa), Some(sb)) = (size(a), size(b))
                 && sa != sb
             {
@@ -561,7 +568,7 @@ pub fn show(
             let Some(slot) = session.slots.get(*i) else { continue };
             let mut label = format!("{} {}", i + 1, slot.name());
             if let Cell::Difference { b, .. } = cell {
-                let name = session.slots.get(b).map_or(String::new(), |s| s.name());
+                let name = session.slots.get(b).map_or(String::new(), super::slot::Slot::name);
                 let amplify = session.diff.amplify;
                 label = match session.diff.mode {
                     DiffMode::SsimMap => format!("1 − SSIM: {label} vs. {} {name}, ×{amplify}", b + 1),
@@ -594,7 +601,7 @@ fn split_position(rect: egui::Rect, kind: SplitKind, p: egui::Pos2) -> f32 {
     match kind {
         SplitKind::Vertical => rel.x,
         SplitKind::Horizontal => rel.y,
-        SplitKind::Diagonal => (rel.x + rel.y) / 2.0,
+        SplitKind::Diagonal => f32::midpoint(rel.x, rel.y),
     }
     .clamp(0.0, 1.0)
 }
@@ -625,10 +632,7 @@ fn draw_divider(painter: &egui::Painter, rect: egui::Rect, kind: SplitKind, posi
 }
 
 fn badge(painter: &egui::Painter, pos: egui::Pos2, align: egui::Align2, text: &str, error: Option<&str>) {
-    let text = match error {
-        Some(e) => format!("{text}: {e}"),
-        None => text.to_owned(),
-    };
+    let text = error.map_or_else(|| text.to_owned(), |e| format!("{text}: {e}"));
     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), egui::Color32::WHITE);
     let rect = align.anchor_size(pos, galley.size()).expand(3.0);
     painter.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(160));
@@ -654,6 +658,9 @@ fn empty_cell(ui: &egui::Ui, rect: egui::Rect, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     fn geom(zoom: f32, center: [f32; 2]) -> ViewGeom {

@@ -23,6 +23,8 @@
           "clippy"
           "rustfmt"
           "rust-src"
+          # cargo llvm-cov (`just coverage`, D-99).
+          "llvm-tools-preview"
         ];
         # MSVC target for `cargo xtask win-test` / `win-deploy` via cargo-xwin.
         targets = [ "x86_64-pc-windows-msvc" ];
@@ -47,6 +49,17 @@
           cargo-deny
           cargo-about
           just
+          # Code-quality checks run by `cargo xtask lint` (D-99).
+          cargo-shear
+          cargo-llvm-cov
+          typos
+          taplo
+          shellcheck
+          actionlint
+          zizmor
+          nixfmt
+          statix
+          deadnix
           # cargo-xwin's cross toolchain: clang-cl, lld-link, llvm-lib
           llvmPackages.clang-unwrapped
           lld

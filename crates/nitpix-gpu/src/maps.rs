@@ -6,9 +6,13 @@ use wgpu::util::DeviceExt;
 /// A metric map. Map texel (i, j) belongs to source position `(i, j) · scale + offset`.
 #[derive(Clone, Debug)]
 pub struct MetricMap {
+    /// The map, one `R32Float` texel per value.
     pub texture: wgpu::Texture,
+    /// View of [`Self::texture`].
     pub view: wgpu::TextureView,
+    /// Width in texels.
     pub width: u32,
+    /// Height in texels.
     pub height: u32,
     /// Source pixels per map texel.
     pub scale: f32,
@@ -17,13 +21,14 @@ pub struct MetricMap {
 }
 
 /// Packs f32 buffers into map textures.
+#[derive(Debug)]
 pub(crate) struct MapPacker {
     device: wgpu::Device,
     pipeline: wgpu::ComputePipeline,
 }
 
 impl MapPacker {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("map texture"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/map_texture.wgsl").into()),
@@ -33,14 +38,14 @@ impl MapPacker {
             layout: None,
             module: &module,
             entry_point: Some("pack"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
         Self { device: device.clone(), pipeline }
     }
 
     /// Records copying the first `w × h` values of `values` into a new map texture.
-    pub fn pack(
+    pub(crate) fn pack(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         values: &wgpu::Buffer,
@@ -60,7 +65,7 @@ impl MapPacker {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = texture.create_view(&Default::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let params: Vec<u8> = [w, h, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("map params"),
@@ -77,7 +82,7 @@ impl MapPacker {
             ],
         });
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(w.div_ceil(16).max(1), h.div_ceil(16).max(1), 1);

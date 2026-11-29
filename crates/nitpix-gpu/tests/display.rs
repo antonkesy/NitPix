@@ -3,6 +3,8 @@
 //!
 //! The GPU writes f16, so values are compared with a relative tolerance of f16 precision plus a
 //! little for transcendental functions.
+#![expect(clippy::cast_possible_truncation, reason = "random test data is narrowed on purpose")]
+#![expect(clippy::unwrap_used, reason = "test helpers fail by panicking")]
 
 mod common;
 
@@ -78,12 +80,12 @@ fn r_15_working_space_matches_cpu_reference() {
     for format in PixelFormat::ALL {
         for color in &colors {
             let frame = random_frame(format, 37, 19, *color, &mut rng);
-            let gpu = converter.convert(&frame, color).unwrap();
+            let gpu = converter.convert(&frame, *color).unwrap();
             let working = read_rgba16f(ctx, &gpu.working).unwrap();
             let codes = read_rgba16f(ctx, &gpu.codes).unwrap();
             for y in 0..frame.height as usize {
                 for x in 0..frame.width as usize {
-                    let cpu = reference::pixel(&frame, &gpu.conversion, x, y);
+                    let cpu = reference::pixel(&frame, gpu.conversion, x, y).unwrap();
                     let i = y * frame.width as usize + x;
                     let what = format!("{format} {} at ({x}, {y})", gpu.conversion.describe());
                     for c in 0..3 {
@@ -123,7 +125,7 @@ fn r_15_known_values() {
         transfer: Transfer::Bt709,
         ..Default::default()
     };
-    let w = read_rgba16f(ctx, &converter.convert(&frame_of(940, sdr), &sdr).unwrap().working).unwrap()[0];
+    let w = read_rgba16f(ctx, &converter.convert(&frame_of(940, sdr), sdr).unwrap().working).unwrap()[0];
     assert!(w.iter().take(3).all(|&v| (v - 1.0).abs() < 2e-3), "{w:?}");
     // PQ 203 cd/m² (code ~0.5807 of full scale, limited 64 + 0.5807 * 876 ≈ 573) is relative 1.0.
     let pq = ColorInfo {
@@ -133,7 +135,7 @@ fn r_15_known_values() {
         transfer: Transfer::Pq,
         ..Default::default()
     };
-    let w = read_rgba16f(ctx, &converter.convert(&frame_of(573, pq), &pq).unwrap().working).unwrap()[0];
+    let w = read_rgba16f(ctx, &converter.convert(&frame_of(573, pq), pq).unwrap().working).unwrap()[0];
     assert!(w.iter().take(3).all(|&v| (v - 1.0).abs() < 0.01), "{w:?}");
 }
 
@@ -145,13 +147,15 @@ fn m3a_pooled_outputs_are_not_reused_while_held() {
     let converter = DisplayConverter::new(&ctx.device, &ctx.queue);
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let frames: Vec<Frame> =
-        (0..8).map(|_| random_frame(PixelFormat::Yuv420P8, 33, 17, ColorInfo::default(), &mut rng)).collect();
+        std::iter::repeat_with(|| random_frame(PixelFormat::Yuv420P8, 33, 17, ColorInfo::default(), &mut rng))
+            .take(8)
+            .collect();
     let expected: Vec<Vec<[f32; 4]>> =
-        frames.iter().map(|f| read_rgba16f(ctx, &converter.convert(f, &f.color).unwrap().codes).unwrap()).collect();
-    let held = converter.convert(&frames[0], &frames[0].color).unwrap();
+        frames.iter().map(|f| read_rgba16f(ctx, &converter.convert(f, f.color).unwrap().codes).unwrap()).collect();
+    let held = converter.convert(&frames[0], frames[0].color).unwrap();
     for (frame, expected) in frames.iter().zip(&expected).skip(1) {
         // Each converted frame is dropped right away, so its textures go back to the pool.
-        let t = converter.convert(frame, &frame.color).unwrap();
+        let t = converter.convert(frame, frame.color).unwrap();
         assert_eq!(&read_rgba16f(ctx, &t.codes).unwrap(), expected);
     }
     assert_eq!(read_rgba16f(ctx, &held.codes).unwrap(), expected[0], "a held frame was overwritten");

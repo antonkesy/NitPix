@@ -2,6 +2,8 @@
 //! pixel grid, split clipping, alpha, channels, exposure and tone mapping, difference views
 //! and metric maps (R-01, R-06, R-08, R-09, R-14, R-15, R-17, R-43, R-44, D-07).
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 mod common;
 
 use common::{Rng, context, f32_to_f16_bits};
@@ -29,9 +31,13 @@ fn source(max: f32, random_alpha: bool) -> Source {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let n = (SIZE[0] * SIZE[1]) as usize;
     let mut random = |scale: f32| f16_to_f32(f32_to_f16_bits((rng.next() % 10_000) as f32 / 10_000.0 * scale));
-    let working_values: Vec<[f32; 4]> =
-        (0..n).map(|_| [random(max), random(max), random(max), if random_alpha { random(1.0) } else { 1.0 }]).collect();
-    let code_values: Vec<[f32; 4]> = (0..n).map(|_| [random(1.0), random(1.0), random(1.0), 1.0]).collect();
+    let working_values: Vec<[f32; 4]> = std::iter::repeat_with(|| {
+        [random(max), random(max), random(max), if random_alpha { random(1.0) } else { 1.0 }]
+    })
+    .take(n)
+    .collect();
+    let code_values: Vec<[f32; 4]> =
+        std::iter::repeat_with(|| [random(1.0), random(1.0), random(1.0), 1.0]).take(n).collect();
     let upload = |values: &[[f32; 4]]| {
         let bytes: Vec<u8> = values.iter().flatten().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -65,7 +71,8 @@ struct Map {
 fn map(width: u32, height: u32, scale: f32, offset: f32) -> Map {
     let ctx = context();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let values: Vec<f32> = (0..width * height).map(|_| (rng.next() % 10_000) as f32 / 10_000.0).collect();
+    let values: Vec<f32> =
+        std::iter::repeat_with(|| (rng.next() % 10_000) as f32 / 10_000.0).take((width * height) as usize).collect();
     let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("map"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -83,7 +90,7 @@ fn map(width: u32, height: u32, scale: f32, offset: f32) -> Map {
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
         texture.size(),
     );
-    let view = texture.create_view(&Default::default());
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     Map { map: nitpix_gpu::maps::MetricMap { texture, view, width, height, scale, offset }, values }
 }
 
@@ -107,17 +114,24 @@ fn render(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let view = target.create_view(&Default::default());
-    let (working, codes) =
-        (source.working.create_view(&Default::default()), source.codes.create_view(&Default::default()));
-    let other = other.map(|o| (o.working.create_view(&Default::default()), o.codes.create_view(&Default::default())));
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let (working, codes) = (
+        source.working.create_view(&wgpu::TextureViewDescriptor::default()),
+        source.codes.create_view(&wgpu::TextureViewDescriptor::default()),
+    );
+    let other = other.map(|o| {
+        (
+            o.working.create_view(&wgpu::TextureViewDescriptor::default()),
+            o.codes.create_view(&wgpu::TextureViewDescriptor::default()),
+        )
+    });
     let prepared: Vec<_> = layers
         .iter()
         .map(|l| {
             renderer.prepare(&ctx.device, &working, &codes, other.as_ref().map(|(w, c)| (w, c)), map.map(|m| &m.map), l)
         })
         .collect();
-    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let clear = wgpu::Color {
             r: f64::from(CLEAR[0]) / 255.0,
@@ -169,7 +183,7 @@ fn check_pair(name: &str, layers: &[ViewLayer], source: &Source, other: Option<&
                 .rev()
                 .find_map(|l| shade(&textures, other_textures.as_ref(), map_values.as_ref(), l, pos, false))
             {
-                Some(c) => expected.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)),
+                Some(c) => expected.extend(c.map(nitpix_core::colorimetry::unit_to_u8)),
                 None => expected.extend(CLEAR),
             }
         }

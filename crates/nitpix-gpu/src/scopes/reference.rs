@@ -2,6 +2,7 @@
 
 use super::{BINS, ChannelStats, Region, Scopes};
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..BINS, as the shader does")]
 fn bin(v: f32) -> usize {
     ((v.max(0.0) * 256.0) as usize).min(BINS - 1)
 }
@@ -16,6 +17,7 @@ fn chroma(c: [f32; 3], yuv: bool) -> [f32; 2] {
 }
 
 /// Scopes of code values (`[f32; 4]` per pixel, row by row, `width` wide) within `region`.
+#[must_use]
 pub fn compute(codes: &[[f32; 4]], width: u32, region: Region, yuv: bool) -> Scopes {
     let mut histogram: [Vec<u32>; 3] = std::array::from_fn(|_| vec![0; BINS]);
     let mut waveform: [Vec<u32>; 3] = std::array::from_fn(|_| vec![0; BINS * BINS]);
@@ -45,6 +47,7 @@ pub fn compute(codes: &[[f32; 4]], width: u32, region: Region, yuv: bool) -> Sco
     Scopes { histogram, waveform, vectorscope, stats, pixels: region.pixels() }
 }
 
+#[expect(clippy::suspicious_operation_groupings, reason = "variance as E[x²] − E[x]²")]
 fn finish(sum: f64, sq: f64, min: f64, max: f64, n: f64) -> ChannelStats {
     if n == 0.0 {
         return ChannelStats::default();
@@ -55,6 +58,7 @@ fn finish(sum: f64, sq: f64, min: f64, max: f64, n: f64) -> ChannelStats {
 
 /// Statistics from the stats kernel's partials: per workgroup, the sum, the sum of squares, the
 /// min and the max as four `vec4`s.
+#[must_use]
 pub fn combine_partials(partials: &[[f32; 16]], pixels: u64) -> [ChannelStats; 3] {
     let (mut sum, mut sq, mut min, mut max) = ([0.0f64; 3], [0.0f64; 3], [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in partials {
@@ -69,6 +73,7 @@ pub fn combine_partials(partials: &[[f32; 16]], pixels: u64) -> [ChannelStats; 3
 }
 
 /// The error histogram (see `scopes_error.wgsl`).
+#[must_use]
 pub fn error_histogram(a: &[[f32; 4]], b: &[[f32; 4]], width: u32, region: Region, max_code: f32) -> Vec<u32> {
     let mut bins = vec![0u32; BINS];
     let scale = max_code / BINS as f32;
@@ -84,6 +89,9 @@ pub fn error_histogram(a: &[[f32; 4]], b: &[[f32; 4]], width: u32, region: Regio
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
 
     #[test]

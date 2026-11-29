@@ -350,7 +350,7 @@ R-53 to R-56.
 - **Metric tests:** compare against FFmpeg's psnr, ssim and libvmaf (incl. float_ms_ssim) filters and NVIDIA's reference FLIP on the same pairs (N-05).
 - **Golden images:** render fixed views headlessly with wgpu, compare PNGs of the image texture (not the egui frame); tolerance 0 for nearest-neighbour and integer-only views, ≤ 1 LSB otherwise (N-04).
 - **Seek tests:** for each clip, step through every frame forward and back and check the frame's PTS and hash.
-- **CI:** build, clippy, test on Linux and Windows. GPU tests run on a software adapter (lavapipe / WARP) in CI, on real GPUs locally. `cargo deny` checks licenses.
+- **CI:** `cargo xtask lint` (fmt, clippy with the strict workspace lints, rustdoc, the MSRV check, typos, TOML, cargo-shear, shellcheck, workflow lints; D-99), build and test on Linux and Windows, with coverage from Linux. GPU tests run on a software adapter (lavapipe / WARP) in CI, on real GPUs locally. `cargo deny` checks licenses.
 - **Windows from a Linux dev machine:** cross-compile with cargo-xwin to `x86_64-pc-windows-msvc` (MSVC, not GNU, matching the native Windows CI). FFmpeg comes from the pinned prebuilt LGPL shared Windows build, pointed to by `FFMPEG_DIR`.
   - `cargo xtask win-test`: cargo nextest archive for the Windows target → copy archive, `testdata/` and FFmpeg DLLs over SSH (OpenSSH server on the Windows machine) → run `cargo-nextest run --archive-file` there with `--workspace-remap` → pull JUnit results back. Only cargo-nextest is installed on the Windows machine, no Rust toolchain. It also logs the visible D3D12 adapters (M0).
   - `cargo xtask win-deploy`: release build, zip of exe + DLLs + licenses, copied to the Windows machine.

@@ -6,19 +6,19 @@ use nitpix_media::{FrameMeta, MediaInfo};
 
 use crate::slot::Shown;
 
-pub fn media(ui: &mut egui::Ui, info: &MediaInfo) {
+pub(crate) fn media(ui: &mut egui::Ui, info: &MediaInfo) {
     let v = &info.video;
     grid(ui, "media", |row| {
         row("File", info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        row("Size", info.file_size.map(bytes).unwrap_or_else(unknown));
+        row("Size", info.file_size.map_or_else(unknown, bytes));
         row("Container", format!("{} ({})", info.container_long, info.container));
         row("Codec", format!("{} ({})", v.codec_long, v.codec));
         row("Profile", v.profile.clone().unwrap_or_else(unknown));
-        row("Level", v.level.map(|l| l.to_string()).unwrap_or_else(unknown));
+        row("Level", v.level.map_or_else(unknown, |l| l.to_string()));
         row("Resolution", format!("{} × {}", v.width, v.height));
         row("SAR / DAR", format!("{} / {}", ratio(v.sample_aspect_ratio), ratio(v.display_aspect_ratio)));
         row("Pixel format", v.pixel_format_name.clone());
-        row("Bit depth", v.bit_depth.map(|b| format!("{b} bit")).unwrap_or_else(unknown));
+        row("Bit depth", v.bit_depth.map_or_else(unknown, |b| format!("{b} bit")));
         row("Chroma", v.chroma_subsampling.clone().unwrap_or_else(|| "none".into()));
         row("Chroma siting", v.color_names.chroma_location.clone());
         row(
@@ -42,28 +42,28 @@ pub fn media(ui: &mut egui::Ui, info: &MediaInfo) {
         row("HDR10+ / Dolby Vision", format!("{} / {}", yes_no(v.hdr.hdr10_plus), yes_no(v.hdr.dolby_vision)));
         row(
             "Frame rate",
-            v.avg_frame_rate.map(|r| format!("{:.3} fps ({})", r.as_f64(), fraction(r))).unwrap_or_else(unknown),
+            v.avg_frame_rate.map_or_else(unknown, |r| format!("{:.3} fps ({})", r.as_f64(), fraction(r))),
         );
         row("Frames", v.frame_count.to_string());
-        row("Duration", info.duration_secs.or(v.duration_secs).map(timecode).unwrap_or_else(unknown));
+        row("Duration", info.duration_secs.or(v.duration_secs).map_or_else(unknown, timecode));
         row(
             "Bit rate",
-            info.bit_rate.or(v.bit_rate).map(|b| format!("{:.0} kb/s", b as f64 / 1000.0)).unwrap_or_else(unknown),
+            info.bit_rate.or(v.bit_rate).map_or_else(unknown, |b| format!("{:.0} kb/s", b as f64 / 1000.0)),
         );
         row("Decoder", v.decoder.describe());
     });
 }
 
-pub fn frame(ui: &mut egui::Ui, shown: &Shown) {
+pub(crate) fn frame(ui: &mut egui::Ui, shown: &Shown) {
     let m: &FrameMeta = &shown.frame.meta;
     grid(ui, "frame", |row| {
         row("Frame", m.number.to_string());
         row("PTS", format!("{} ({})", m.pts.value, timecode(m.pts.as_secs_f64())));
-        row("DTS", m.dts.map(|d| d.to_string()).unwrap_or_else(unknown));
+        row("DTS", m.dts.map_or_else(unknown, |d| d.to_string()));
         row("Picture type", m.picture_type.to_string());
         row("Keyframe", yes_no(m.key_frame));
-        row("Packet size", m.packet_size.map(|s| format!("{s} B")).unwrap_or_else(unknown));
-        row("Color", color(&m.color));
+        row("Packet size", m.packet_size.map_or_else(unknown, |s| format!("{s} B")));
+        row("Color", color(m.color));
         row("Display conversion", shown.display.conversion.describe());
         row("Side data", if m.side_data.is_empty() { "none".into() } else { m.side_data.join(", ") });
     });
@@ -95,7 +95,7 @@ fn tag(stream_name: &str, stream: Option<&str>, frame: Option<&str>) -> String {
     }
 }
 
-fn color(c: &ColorInfo) -> String {
+fn color(c: ColorInfo) -> String {
     let name = |n: Option<&str>| n.unwrap_or("unset").to_owned();
     let mut text = format!(
         "{} / {} / {} / {}",
@@ -112,7 +112,7 @@ fn color(c: &ColorInfo) -> String {
 
 // Names close to FFmpeg's, so stream and frame values read the same. `None` for unset.
 
-fn primaries(p: Primaries) -> Option<&'static str> {
+const fn primaries(p: Primaries) -> Option<&'static str> {
     Some(match p {
         Primaries::Unspecified => return None,
         Primaries::Bt709 => "bt709",
@@ -124,7 +124,7 @@ fn primaries(p: Primaries) -> Option<&'static str> {
     })
 }
 
-fn transfer(t: Transfer) -> Option<&'static str> {
+const fn transfer(t: Transfer) -> Option<&'static str> {
     Some(match t {
         Transfer::Unspecified => return None,
         Transfer::Bt709 => "bt709",
@@ -136,7 +136,7 @@ fn transfer(t: Transfer) -> Option<&'static str> {
     })
 }
 
-fn matrix(m: Matrix) -> Option<&'static str> {
+const fn matrix(m: Matrix) -> Option<&'static str> {
     Some(match m {
         Matrix::Unspecified => return None,
         Matrix::Identity => "gbr (RGB)",
@@ -147,7 +147,7 @@ fn matrix(m: Matrix) -> Option<&'static str> {
     })
 }
 
-fn range(r: ColorRange) -> Option<&'static str> {
+const fn range(r: ColorRange) -> Option<&'static str> {
     Some(match r {
         ColorRange::Unspecified => return None,
         ColorRange::Limited => "tv (limited)",
@@ -164,7 +164,7 @@ fn fraction(r: Rational) -> String {
 }
 
 fn timecode(secs: f64) -> String {
-    let ms = (secs * 1000.0).round() as i64;
+    let ms = crate::numeric::round_i64(secs * 1000.0);
     format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
 }
 

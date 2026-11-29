@@ -17,13 +17,22 @@ use crate::{
 
 /// A video (FFmpeg), a still image read with the `image` crate (R-01) or a sequence of them
 /// (R-54).
+#[derive(Debug)]
 pub enum AnySource {
+    /// A video file.
     Video(Source),
+    /// A still image.
     Still(Still),
+    /// An image sequence.
     Sequence(Sequence),
 }
 
 impl AnySource {
+    /// Opens `path` as a sequence, a still image or a video, in that order of checks.
+    ///
+    /// # Errors
+    ///
+    /// The source's error when it can't be opened.
     pub fn open(path: &std::path::Path, options: OpenOptions) -> Result<Self, Error> {
         if options.raw.is_none() && is_sequence(path) {
             Sequence::open(path, options.sequence_rate).map(Self::Sequence)
@@ -34,7 +43,9 @@ impl AnySource {
         }
     }
 
-    pub fn info(&self) -> &MediaInfo {
+    /// What the source is.
+    #[must_use]
+    pub const fn info(&self) -> &MediaInfo {
         match self {
             Self::Video(s) => s.info(),
             Self::Still(s) => s.info(),
@@ -42,7 +53,9 @@ impl AnySource {
         }
     }
 
-    pub fn index(&self) -> &FrameIndex {
+    /// The source's frames.
+    #[must_use]
+    pub const fn index(&self) -> &FrameIndex {
         match self {
             Self::Video(s) => s.index(),
             Self::Still(s) => s.index(),
@@ -50,10 +63,17 @@ impl AnySource {
         }
     }
 
-    pub fn frame_count(&self) -> usize {
+    /// Number of frames.
+    #[must_use]
+    pub const fn frame_count(&self) -> usize {
         self.index().len()
     }
 
+    /// Frame `number` in presentation order.
+    ///
+    /// # Errors
+    ///
+    /// As the source's `frame`.
     pub fn frame(&mut self, number: usize) -> Result<DecodedFrame, Error> {
         match self {
             Self::Video(s) => s.frame(number),
@@ -80,42 +100,69 @@ impl AnySource {
 /// Frames buffered between the decode thread and the UI.
 pub const QUEUE_LEN: usize = 8;
 
+/// What the UI asks the decode thread for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Decode and send exactly this frame.
-    Show { number: usize },
+    Show {
+        /// The frame.
+        number: usize,
+    },
     /// Send frames `from..=last` in order, then continue at `loop_start` if set, else stop.
-    Play { from: usize, last: usize, loop_start: Option<usize> },
+    Play {
+        /// First frame.
+        from: usize,
+        /// Last frame.
+        last: usize,
+        /// Where to continue after `last`.
+        loop_start: Option<usize>,
+    },
     /// Stop sending frames.
     Stop,
     /// Send frame `number` with its pixels on the CPU (for the inspector when frames stay on
     /// the GPU, M3a).
-    Download { number: usize },
+    Download {
+        /// The frame.
+        number: usize,
+    },
 }
 
+/// What the decode thread reports.
 #[derive(Debug)]
 pub enum Event {
+    /// The source is open.
     Opened {
+        /// What it is.
         info: Box<MediaInfo>,
+        /// Its frames.
         index: Arc<FrameIndex>,
     },
+    /// The source couldn't be opened.
     OpenFailed(String),
+    /// A frame asked for with `Show` or `Play`.
     Frame {
+        /// The command it answers.
         generation: u64,
+        /// The frame.
         frame: DecodedFrame,
         /// What the frame hook prepared for display, e.g. a GPU texture.
         display: Option<GpuHandle>,
     },
+    /// A frame couldn't be decoded.
     Error {
+        /// The command it answers.
         generation: u64,
+        /// Why.
         message: String,
     },
     /// Playback reached `last` with no loop.
     Ended {
+        /// The `Play` command.
         generation: u64,
     },
     /// The CPU copy asked for with `Download`.
     Downloaded {
+        /// The frame.
         frame: DecodedFrame,
     },
 }
@@ -126,6 +173,7 @@ pub type FrameHook = Box<dyn FnMut(&DecodedFrame) -> Option<GpuHandle> + Send>;
 
 /// Dropping it ends the thread without waiting: the thread notices the closed channels after
 /// its current step (an open still in progress finishes first), so the UI never blocks.
+#[derive(Debug)]
 pub struct SourceWorker {
     commands: Sender<(u64, Command)>,
     events: Receiver<Event>,
@@ -134,7 +182,7 @@ pub struct SourceWorker {
 
 impl SourceWorker {
     /// Opens `path` on a new thread. `wake` is called whenever an event is ready (e.g. to request
-    /// a UI repaint).
+    /// a UI repaint). If no thread can be started, the worker reports [`Event::OpenFailed`].
     pub fn spawn(
         path: PathBuf,
         options: OpenOptions,
@@ -143,10 +191,14 @@ impl SourceWorker {
     ) -> Self {
         let (command_tx, command_rx) = unbounded();
         let (event_tx, event_rx) = bounded(QUEUE_LEN);
-        std::thread::Builder::new()
+        let thread_events = event_tx.clone();
+        let spawned = std::thread::Builder::new()
             .name(format!("decode {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
-            .spawn(move || run(path, options, hook, command_rx, event_tx, wake))
-            .expect("spawning the decode thread");
+            .spawn(move || run(&path, options, hook, &command_rx, &thread_events, wake));
+        if let Err(e) = spawned {
+            // The queue is empty, so this can't block.
+            drop(event_tx.send(Event::OpenFailed(format!("starting the decode thread: {e}"))));
+        }
         Self { commands: command_tx, events: event_rx, generation: 0 }
     }
 
@@ -159,10 +211,13 @@ impl SourceWorker {
     }
 
     /// The generation of the last command sent.
-    pub fn generation(&self) -> u64 {
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
         self.generation
     }
 
+    /// The next event, if one is ready.
+    #[must_use]
     pub fn try_recv(&self) -> Option<Event> {
         self.events.try_recv().ok()
     }
@@ -176,11 +231,11 @@ struct Playing {
 }
 
 fn run(
-    path: PathBuf,
+    path: &std::path::Path,
     options: OpenOptions,
     mut hook: Option<FrameHook>,
-    commands: Receiver<(u64, Command)>,
-    events: Sender<Event>,
+    commands: &Receiver<(u64, Command)>,
+    events: &Sender<Event>,
     wake: impl Fn(),
 ) {
     let send = |event: Event| -> bool {
@@ -188,7 +243,7 @@ fn run(
         wake();
         ok
     };
-    let mut source = match AnySource::open(&path, options) {
+    let mut source = match AnySource::open(path, options) {
         Ok(source) => source,
         Err(e) => {
             tracing::error!(path = %path.display(), "open failed: {e}");
@@ -301,10 +356,8 @@ fn decode(source: &mut AnySource, hook: &mut Option<FrameHook>, number: usize, g
             // A zero-copy frame's surface goes back to the decoder once converted: the UI only
             // needs the converted textures (M3a).
             if matches!(frame.frame.storage, nitpix_core::FrameStorage::HwSurface(_)) {
-                frame.frame.storage = match &display {
-                    Some(handle) => nitpix_core::FrameStorage::Gpu(handle.clone()),
-                    None => nitpix_core::FrameStorage::Gpu(nitpix_core::GpuHandle::new(())),
-                };
+                frame.frame.storage =
+                    nitpix_core::FrameStorage::Gpu(display.clone().unwrap_or_else(|| GpuHandle::new(())));
             }
             Event::Frame { generation, frame, display }
         }

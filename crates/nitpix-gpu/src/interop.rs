@@ -10,30 +10,41 @@
 
 use nitpix_core::PixelFormat;
 
+/// Why a zero-copy import failed.
 #[derive(Debug, thiserror::Error)]
 pub enum InteropError {
+    /// The device can't import DMA-BUFs.
     #[error("the GPU device has no DMA-BUF import (needs Vulkan with VK_EXT_external_memory_dma_buf)")]
     Unsupported,
+    /// The format has no zero-copy plane layout.
     #[error("{0} has no zero-copy layout")]
     Format(PixelFormat),
+    /// Vulkan refused a plane.
     #[error("importing plane {plane} failed: {message}")]
-    Import { plane: usize, message: String },
+    Import {
+        /// Index of the plane.
+        plane: usize,
+        /// The driver's message.
+        message: String,
+    },
 }
 
 /// Whether `device` can import DMA-BUFs (requested at device creation, see
 /// [`zero_copy_features`]).
+#[must_use]
 pub fn supports_dmabuf(device: &wgpu::Device) -> bool {
     cfg!(target_os = "linux") && device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
 }
 
 /// The device features to request (if the adapter has them) so zero-copy can work.
+#[must_use]
 pub fn zero_copy_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
 }
 
 /// The texture format each plane is imported as: exact integer samples, like the copy path.
 #[cfg(target_os = "linux")]
-fn plane_format(format: PixelFormat, plane: usize) -> Option<wgpu::TextureFormat> {
+const fn plane_format(format: PixelFormat, plane: usize) -> Option<wgpu::TextureFormat> {
     Some(match (format, plane) {
         (PixelFormat::Nv12, 0) => wgpu::TextureFormat::R8Uint,
         (PixelFormat::Nv12, 1) => wgpu::TextureFormat::Rg8Uint,
@@ -44,6 +55,11 @@ fn plane_format(format: PixelFormat, plane: usize) -> Option<wgpu::TextureFormat
 }
 
 /// Imports every plane of a DMA-BUF frame as a texture.
+///
+/// # Errors
+///
+/// [`InteropError`] when the device can't import DMA-BUFs, the format has no plane layout, or
+/// Vulkan refuses a plane.
 #[cfg(target_os = "linux")]
 pub fn import_dmabuf(
     device: &wgpu::Device,
@@ -81,16 +97,16 @@ pub fn import_dmabuf(
                 memory_flags: wgpu::hal::MemoryFlags::empty(),
                 view_formats: Vec::new(),
             };
+            // SAFETY: the raw device is only used for the import below; it is neither destroyed
+            // nor changed behind wgpu's back.
+            let hal_device = unsafe { device.as_hal::<Vulkan>() }.ok_or_else(|| err("not a Vulkan device".into()))?;
             // SAFETY: the device has VULKAN_EXTERNAL_MEMORY_DMA_BUF (checked above); `fd` is a
             // DMA-BUF holding this plane at `offset` with `pitch` and `modifier`, as exported by
             // the decoder, and the descriptor matches the plane's size and sample format.
             // Vulkan takes ownership of the duplicated fd.
-            let hal_texture = unsafe {
-                let hal_device = device.as_hal::<Vulkan>().ok_or_else(|| err("not a Vulkan device".into()))?;
-                hal_device
-                    .texture_from_dmabuf_fd(fd, &hal_desc, plane.modifier, plane.pitch, plane.offset)
-                    .map_err(|e| err(e.to_string()))?
-            };
+            let hal_texture =
+                unsafe { hal_device.texture_from_dmabuf_fd(fd, &hal_desc, plane.modifier, plane.pitch, plane.offset) }
+                    .map_err(|e| err(e.to_string()))?;
             let desc = wgpu::TextureDescriptor {
                 label: Some("dma-buf plane"),
                 size,

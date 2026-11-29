@@ -1,5 +1,7 @@
 //! The decode thread protocol: show, play, loop and generations (R-11).
 
+#![expect(clippy::expect_used, clippy::panic, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

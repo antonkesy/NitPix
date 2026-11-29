@@ -7,6 +7,8 @@
 //! `NITPIX_EXPECT_HW_ADAPTER=1` (set by `cargo xtask win-test`) asserts that a hardware adapter
 //! is visible, e.g. from the Windows machine's SSH session (D-31).
 
+#![expect(clippy::expect_used, clippy::panic, clippy::print_stderr, reason = "test helpers fail by panicking")]
+
 use std::sync::OnceLock;
 
 use nitpix_gpu::{AdapterPreference, GpuContext, clear_and_read_back, list_adapters};

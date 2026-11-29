@@ -1,5 +1,7 @@
 //! N-05 for the production path: the GPU metric kernels on decoded frames of the metric pairs
-//! match FFmpeg's psnr and ssim filters and libvmaf's float_ms_ssim.
+//! match FFmpeg's psnr and ssim filters and libvmaf's `float_ms_ssim`.
+
+#![expect(clippy::unwrap_used, reason = "test helpers fail by panicking")]
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -82,15 +84,15 @@ fn n_05_gpu_flip_through_the_display_path_matches_nvidia() {
     let flip = nitpix_gpu::flip::FlipKernels::new(&ctx.device, &ctx.queue);
     let linear = |name: &str| {
         let frame = nitpix_media::Still::open(&dir.join(name)).unwrap().frame(0).unwrap().frame;
-        let display = converter.convert(&frame, &frame.color).unwrap();
-        flip.from_working(&display.working_view, frame.width, frame.height)
+        let display = converter.convert(&frame, frame.color).unwrap();
+        flip.rgb_from_working(&display.working_view, frame.width, frame.height)
     };
     let ppd = nitpix_metrics::flip::default_ppd();
-    let ldr = flip.ldr(&linear("reference.png"), &linear("test.png"), ppd);
+    let ldr = flip.ldr(&linear("reference.png"), &linear("test.png"), ppd).unwrap();
     assert!((ldr - 0.159693).abs() <= 0.001, "LDR-FLIP {ldr}");
     let (r, t) = (linear("reference.exr"), linear("test.exr"));
-    let exposures = nitpix_metrics::flip::Exposures::of(&flip.download(&r));
-    let hdr = flip.hdr(&r, &t, ppd, exposures);
+    let exposures = nitpix_metrics::flip::Exposures::of(&flip.download(&r).unwrap());
+    let hdr = flip.hdr(&r, &t, ppd, exposures).unwrap();
     println!("display path: LDR-FLIP {ldr:.6}, HDR-FLIP {hdr:.6}");
     assert!((hdr - 0.283547).abs() <= 0.001, "HDR-FLIP {hdr}");
 }

@@ -1,12 +1,15 @@
 //! Shared helpers for the GPU tests.
 
+#![expect(clippy::expect_used, reason = "test helpers fail by panicking")]
+#![allow(dead_code, reason = "each test file uses some of the helpers")]
+
 use std::sync::OnceLock;
 
 use nitpix_gpu::{AdapterPreference, GpuContext};
 
 /// One context per process: creating a Vulkan instance while another thread destroys one crashes
 /// inside the system Vulkan loader (D-46).
-pub fn context() -> &'static GpuContext {
+pub(crate) fn context() -> &'static GpuContext {
     static CONTEXT: OnceLock<GpuContext> = OnceLock::new();
     CONTEXT.get_or_init(|| {
         GpuContext::new_headless(AdapterPreference::Software)
@@ -22,10 +25,10 @@ pub fn context() -> &'static GpuContext {
 }
 
 /// xorshift, so tests need no RNG crate and are reproducible.
-pub struct Rng(pub u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    pub(crate) const fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -33,9 +36,14 @@ impl Rng {
     }
 }
 
-#[allow(dead_code)] // used by some test files only
 /// The f16 value nearest to `v` (round to nearest even), for values in the normal range.
-pub fn f32_to_f16_bits(v: f32) -> u16 {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "IEEE field arithmetic on known bit ranges"
+)]
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;

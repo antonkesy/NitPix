@@ -131,7 +131,8 @@ The [justfile](justfile) runs cargo through `scripts/with-libclang`, which finds
 <details>
 <summary><b>Development: CI, Windows, releases</b></summary>
 
-- **CI checks:** `cargo xtask ci` (or `just ci`) runs what GitHub CI runs: fmt, clippy, build, tests and `cargo deny`. GPU tests run on the software adapter (lavapipe: `vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu); `--any-adapter` uses your GPU. With cargo-xwin installed it also runs clippy for the Windows target, so Linux-only code is caught without a Windows machine.
+- **Lints:** `just lint` runs the static checks: fmt, clippy with the strict workspace lints, rustdoc, the MSRV check (when rustup has that toolchain), typos, taplo, cargo-shear, shellcheck, `just --fmt`, actionlint and zizmor. The Nix devShell has every tool (D-99).
+- **CI checks:** `cargo xtask ci` (or `just ci`) runs what GitHub CI runs: the lints, build, tests and `cargo deny`; `--coverage` runs the tests through cargo-llvm-cov. `just coverage` writes an HTML coverage report. GPU tests run on the software adapter (lavapipe: `vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu); `--any-adapter` uses your GPU. With cargo-xwin installed it also runs clippy for the Windows target, so Linux-only code is caught without a Windows machine.
 - **Hardware tests:** `just test-hw` expects hardware decoding and zero-copy on your GPU.
 - **Windows from Linux:** `cargo xtask win-test` cross-compiles the tests and runs them on a Windows machine over SSH; `cargo xtask win-deploy` unpacks a release build there. Configure the machine in `.cargo/xtask.toml` (see `.cargo/xtask.toml.example`).
 - **Nix:** on non-NixOS hosts, binaries built inside `nix develop` can't load the host's GPU drivers and run on lavapipe; build the app outside it to use the real GPU.

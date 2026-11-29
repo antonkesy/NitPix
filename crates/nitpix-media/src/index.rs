@@ -5,15 +5,20 @@ use nitpix_core::{Rational, SourceTiming, Timestamp};
 
 use crate::ffmpeg::demux::PacketInfo;
 
+/// One frame of the index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexedFrame {
+    /// Presentation timestamp in the stream's time base.
     pub pts: i64,
+    /// Decode timestamp, when known.
     pub dts: Option<i64>,
+    /// Whether the frame is a keyframe.
     pub key: bool,
     /// Size of the packet holding this frame; unknown for decode-built indexes.
     pub packet_size: Option<u32>,
 }
 
+/// Every frame's timestamp in presentation order (D-19).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameIndex {
     frames: Vec<IndexedFrame>,
@@ -23,6 +28,7 @@ pub struct FrameIndex {
 impl FrameIndex {
     /// Builds the index from packets, one frame per packet. Returns `None` if a packet has no
     /// pts (e.g. raw elementary streams); use [`FrameIndex::from_decoded`] then.
+    #[must_use]
     pub fn from_packets(packets: &[PacketInfo], time_base: Rational) -> Option<Self> {
         let mut frames = packets
             .iter()
@@ -35,6 +41,7 @@ impl FrameIndex {
     }
 
     /// Builds the index from decoded frames' (timestamp, keyframe) pairs.
+    #[must_use]
     pub fn from_decoded(mut decoded: Vec<(i64, bool)>, time_base: Rational) -> Self {
         decoded.sort_by_key(|&(pts, _)| pts);
         decoded.dedup_by_key(|&mut (pts, _)| pts);
@@ -43,38 +50,51 @@ impl FrameIndex {
         Self { frames, time_base }
     }
 
-    pub fn len(&self) -> usize {
+    /// Number of frames.
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.frames.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Whether there are no frames.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
 
-    pub fn time_base(&self) -> Rational {
+    /// The stream's time base.
+    #[must_use]
+    pub const fn time_base(&self) -> Rational {
         self.time_base
     }
 
+    /// Frame `number`.
+    #[must_use]
     pub fn get(&self, number: usize) -> Option<&IndexedFrame> {
         self.frames.get(number)
     }
 
+    /// Frame `number`'s presentation timestamp.
+    #[must_use]
     pub fn timestamp(&self, number: usize) -> Option<Timestamp> {
         self.get(number).map(|f| Timestamp::new(f.pts, self.time_base))
     }
 
     /// The frame number of the frame with this pts.
+    #[must_use]
     pub fn number_of(&self, pts: i64) -> Option<usize> {
         self.frames.binary_search_by_key(&pts, |f| f.pts).ok()
     }
 
     /// The frame shown at `pts`: the last frame starting at or before it.
+    #[must_use]
     pub fn number_at(&self, pts: i64) -> Option<usize> {
         self.frames.partition_point(|f| f.pts <= pts).checked_sub(1)
     }
 
     /// Frame times on the shared timeline (R-12): seconds from the first frame. `frame_duration`
     /// converts frame offsets to time.
+    #[must_use]
     pub fn timing(&self, frame_duration: f64) -> SourceTiming {
         let first = self.frames.first().map_or(0, |f| f.pts);
         let tb = self.time_base.as_f64();
@@ -83,6 +103,7 @@ impl FrameIndex {
 
     /// The last keyframe at or before frame `number`, in presentation order. Decoding from it
     /// reaches `number`.
+    #[must_use]
     pub fn keyframe_at_or_before(&self, number: usize) -> Option<usize> {
         self.frames.get(..=number)?.iter().rposition(|f| f.key)
     }

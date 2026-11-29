@@ -1,8 +1,8 @@
 //! Which FFmpeg libraries the process uses, and "bring your own FFmpeg" (D-02).
 //!
-//! - Linux: the app finds the bundled libraries through its DT_RUNPATH. If `NITPIX_FFMPEG_DIR` is
+//! - Linux: the app finds the bundled libraries through its `DT_RUNPATH`. If `NITPIX_FFMPEG_DIR` is
 //!   set, [`prepare`] re-executes the program once with `LD_LIBRARY_PATH` pointing there, which
-//!   takes precedence over DT_RUNPATH (but would not over DT_RPATH, see `nitpix-app/build.rs`).
+//!   takes precedence over `DT_RUNPATH` (but would not over `DT_RPATH`, see `nitpix-app/build.rs`).
 //! - Windows: the app delay-loads the FFmpeg DLLs (see `nitpix-app/build.rs`). [`prepare`] sets
 //!   the DLL directory to `NITPIX_FFMPEG_DIR` or `<exe dir>\ffmpeg` before the first FFmpeg call.
 //!
@@ -13,31 +13,42 @@ use std::path::{Path, PathBuf};
 
 use super::version::{BUILD_AVCODEC_MAJOR, LoadedFfmpeg, loaded};
 
+/// The environment variable naming a directory of FFmpeg libraries to load instead (D-02).
 pub const OVERRIDE_ENV: &str = "NITPIX_FFMPEG_DIR";
 #[cfg(unix)]
 const REEXEC_ENV: &str = "NITPIX_FFMPEG_REEXEC";
 
 /// Applies `NITPIX_FFMPEG_DIR`. Must run first thing in `main`, before any FFmpeg call. On Linux
 /// this may replace the process; it only returns an error if that failed.
+///
+/// # Errors
+///
+/// The error of re-executing the process with the override's library path (Linux).
 pub fn prepare() -> std::io::Result<()> {
     let dir = std::env::var_os(OVERRIDE_ENV).map(PathBuf::from).filter(|d| !d.as_os_str().is_empty());
     platform::prepare(dir.as_deref())
 }
 
+/// What was loaded, and from where (D-02).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// The loaded libraries' versions.
     pub loaded: LoadedFfmpeg,
     /// Where libavcodec was loaded from, if it could be found out.
     pub library: Option<PathBuf>,
+    /// `NITPIX_FFMPEG_DIR`, if set.
     pub override_dir: Option<PathBuf>,
 }
 
 impl Report {
-    pub fn major_matches(&self) -> bool {
+    /// Whether the loaded libavcodec has the major version this build was compiled against.
+    #[must_use]
+    pub const fn major_matches(&self) -> bool {
         self.loaded.avcodec.0 == BUILD_AVCODEC_MAJOR
     }
 
     /// `Some(false)` if an override was set but libavcodec came from somewhere else.
+    #[must_use]
     pub fn override_used(&self) -> Option<bool> {
         let dir = self.override_dir.as_ref()?;
         let library = self.library.as_ref()?;
@@ -70,11 +81,12 @@ impl Report {
 }
 
 /// The FFmpeg release major version that ships libavcodec `BUILD_AVCODEC_MAJOR`.
-fn ffmpeg_major() -> u32 {
+const fn ffmpeg_major() -> u32 {
     // libavcodec 62 is FFmpeg 8; the two have moved in lockstep since FFmpeg 5 (libavcodec 59).
     BUILD_AVCODEC_MAJOR - 54
 }
 
+/// Reports the loaded FFmpeg.
 pub fn report() -> Report {
     Report {
         loaded: loaded(),
@@ -85,14 +97,15 @@ pub fn report() -> Report {
 
 #[cfg(unix)]
 mod platform {
-    use super::*;
+    use super::{Path, PathBuf, REEXEC_ENV};
 
-    pub fn prepare(dir: Option<&Path>) -> std::io::Result<()> {
+    pub(super) fn prepare(dir: Option<&Path>) -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt;
+
         let Some(dir) = dir else { return Ok(()) };
         if std::env::var_os(REEXEC_ENV).is_some() {
             return Ok(()); // already re-executed with the override
         }
-        use std::os::unix::process::CommandExt;
         let mut paths = vec![dir.to_path_buf()];
         if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
             paths.extend(std::env::split_paths(&old));
@@ -107,7 +120,7 @@ mod platform {
     }
 
     /// libavcodec's path from the process's memory map.
-    pub fn library_path() -> Option<PathBuf> {
+    pub(super) fn library_path() -> Option<PathBuf> {
         let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
         maps.lines()
             .filter_map(|line| line.split_whitespace().nth(5))
@@ -118,13 +131,14 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::*;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    use super::{BUILD_AVCODEC_MAJOR, Path, PathBuf};
 
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, SetDllDirectoryW};
     use windows::core::PCWSTR;
 
-    pub fn prepare(dir: Option<&Path>) -> std::io::Result<()> {
+    pub(super) fn prepare(dir: Option<&Path>) -> std::io::Result<()> {
         let dir = match dir {
             Some(dir) => dir.to_path_buf(),
             None => std::env::current_exe()?.parent().map(|p| p.join("ffmpeg")).unwrap_or_default(),
@@ -134,7 +148,7 @@ mod platform {
         unsafe { SetDllDirectoryW(PCWSTR(wide.as_ptr())) }.map_err(std::io::Error::other)
     }
 
-    pub fn library_path() -> Option<PathBuf> {
+    pub(super) fn library_path() -> Option<PathBuf> {
         let name: Vec<u16> = format!("avcodec-{BUILD_AVCODEC_MAJOR}.dll").encode_utf16().chain(Some(0)).collect();
         // SAFETY: `name` is NUL-terminated; the module handle is only used for the query below.
         let module = unsafe { GetModuleHandleW(PCWSTR(name.as_ptr())) }.ok()?;

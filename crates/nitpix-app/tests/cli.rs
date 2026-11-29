@@ -1,6 +1,8 @@
 //! `nitpix metrics` (R-53) on the metric pairs: its CSV has FFmpeg's PSNR and XPSNR per frame, the
 //! same values the app exports, and bad arguments fail with a usage message.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail by panicking")]
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -58,7 +60,7 @@ fn r_53_metrics_without_a_window_match_ffmpeg() {
             1e-6,
         );
     }
-    let _ = std::fs::remove_dir_all(out_dir);
+    std::fs::remove_dir_all(out_dir).unwrap();
 }
 
 #[test]

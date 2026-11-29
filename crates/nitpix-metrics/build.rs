@@ -1,8 +1,8 @@
 //! Lets this crate's test binaries, which decode through nitpix-media, find the FFmpeg shared
-//! libraries at runtime on Linux, without LD_LIBRARY_PATH, by adding the build-time FFmpeg lib
+//! libraries at runtime on Linux, without `LD_LIBRARY_PATH`, by adding the build-time FFmpeg lib
 //! directory to their rpath.
 //!
-//! `--disable-new-dtags` emits DT_RPATH instead of DT_RUNPATH: RUNPATH only covers a binary's
+//! `--disable-new-dtags` emits `DT_RPATH` instead of `DT_RUNPATH`: RUNPATH only covers a binary's
 //! direct dependencies, but libswresample etc. are loaded indirectly through libavcodec.
 
 fn main() {

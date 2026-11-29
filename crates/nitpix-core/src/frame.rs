@@ -12,9 +12,13 @@ use crate::time::Timestamp;
 /// Everything about a frame except its timestamp and pixels. Nodes describe their output with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameInfo {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// Sample layout.
     pub format: PixelFormat,
+    /// Color description.
     pub color: ColorInfo,
 }
 
@@ -26,20 +30,26 @@ pub struct Plane {
 }
 
 impl Plane {
+    /// A plane of `data` whose rows are `stride` bytes apart.
     pub fn new(data: impl Into<Arc<[u8]>>, stride: usize) -> Self {
         Self { data: data.into(), stride }
     }
 
+    /// The plane's bytes, padding included.
+    #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
-    pub fn stride(&self) -> usize {
+    /// Bytes from the start of one row to the next.
+    #[must_use]
+    pub const fn stride(&self) -> usize {
         self.stride
     }
 
     /// Row `y`, including padding up to the stride where the buffer has it (the last row may be
     /// shorter than a full stride). `None` if the row starts past the end of the buffer.
+    #[must_use]
     pub fn row(&self, y: usize) -> Option<&[u8]> {
         let start = y.checked_mul(self.stride)?;
         if start >= self.data.len() {
@@ -66,15 +76,18 @@ macro_rules! opaque_handle {
         }
 
         impl $name {
+            /// Wraps `value`.
             pub fn new<T: Any + Send + Sync>(value: T) -> Self {
                 Self { inner: Arc::new(value), type_name: std::any::type_name::<T>() }
             }
 
+            /// The wrapped value, if it is a `T`.
             pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
                 self.inner.downcast_ref::<T>()
             }
 
-            pub fn type_name(&self) -> &'static str {
+            /// Name of the wrapped type, for logs.
+            pub const fn type_name(&self) -> &'static str {
                 self.type_name
             }
         }
@@ -98,28 +111,41 @@ opaque_handle!(
     HwHandle
 );
 
+/// Where a frame's pixels live.
 #[derive(Clone, Debug)]
 pub enum FrameStorage {
     /// Planes at native bit depth, laid out as described in [`crate::format`].
     Cpu(Vec<Plane>),
+    /// A GPU texture.
     Gpu(GpuHandle),
+    /// A hardware decoder surface.
     HwSurface(HwHandle),
 }
 
 /// A picture. Cloning shares the pixel data.
 #[derive(Clone, Debug)]
 pub struct Frame {
+    /// Presentation timestamp.
     pub pts: Timestamp,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// Sample layout.
     pub format: PixelFormat,
+    /// Color description.
     pub color: ColorInfo,
+    /// The pixels.
     pub storage: FrameStorage,
 }
 
 impl Frame {
     /// Builds a frame. CPU storage is checked against the format: plane count, strides and
     /// buffer lengths. GPU and hardware storage can't be checked here.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFrame`] for an empty frame or CPU planes that don't match the format.
     pub fn new(pts: Timestamp, info: FrameInfo, storage: FrameStorage) -> Result<Self> {
         if info.width == 0 || info.height == 0 {
             return Err(Error::InvalidFrame(format!("empty frame {}×{}", info.width, info.height)));
@@ -130,10 +156,14 @@ impl Frame {
         Ok(Self { pts, width: info.width, height: info.height, format: info.format, color: info.color, storage })
     }
 
-    pub fn info(&self) -> FrameInfo {
+    /// The frame's size, format and color, without the pixels.
+    #[must_use]
+    pub const fn info(&self) -> FrameInfo {
         FrameInfo { width: self.width, height: self.height, format: self.format, color: self.color }
     }
 
+    /// The CPU planes, or `None` for GPU and hardware frames.
+    #[must_use]
     pub fn cpu_planes(&self) -> Option<&[Plane]> {
         match &self.storage {
             FrameStorage::Cpu(planes) => Some(planes),
@@ -144,7 +174,12 @@ impl Frame {
     /// The CPU frame's `w × h` region at `(x, y)`, as a new frame (R-21). The region must lie on
     /// the chroma subsampling grid (e.g. even for 4:2:0) unless it reaches the frame's right or
     /// bottom edge, so every chroma sample in it belongs to the same pixels as before.
-    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Result<Frame> {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFrame`] when the frame has no CPU planes, or the region is empty, outside
+    /// the frame or off the chroma grid.
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Result<Self> {
         let planes = self.cpu_planes().ok_or_else(|| Error::InvalidFrame("cropping needs CPU planes".into()))?;
         if w == 0 || h == 0 || x + w > self.width || y + h > self.height {
             return Err(Error::InvalidFrame(format!(
@@ -168,17 +203,19 @@ impl Frame {
             let (pw, ph) = (w.div_ceil(sx) as usize, h.div_ceil(sy) as usize);
             let mut data = Vec::with_capacity(pw * ph * bytes);
             for row in py..py + ph {
-                let src = planes[i].row(row).expect("validated plane");
+                let src =
+                    planes[i].row(row).ok_or_else(|| Error::InvalidFrame(format!("plane {i} has no row {row}")))?;
                 data.extend_from_slice(&src[px * bytes..(px + pw) * bytes]);
             }
             out.push(Plane::new(data, pw * bytes));
         }
-        Frame::new(self.pts, FrameInfo { width: w, height: h, ..self.info() }, FrameStorage::Cpu(out))
+        Self::new(self.pts, FrameInfo { width: w, height: h, ..self.info() }, FrameStorage::Cpu(out))
     }
 
     /// The stored samples behind pixel (x, y), one entry per plane, at native bit depth (R-10).
     /// Subsampled planes report the co-sited chroma sample `(x >> shift_x, y >> shift_y)` they
     /// use. `None` outside the frame or for frames without CPU planes.
+    #[must_use]
     pub fn samples_at(&self, x: u32, y: u32) -> Option<Vec<PlaneSample>> {
         if x >= self.width || y >= self.height {
             return None;
@@ -206,24 +243,28 @@ impl Frame {
 /// One plane's samples behind a pixel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaneSample {
+    /// Index of the plane.
     pub plane: usize,
     /// Position of the sample in its plane (the chroma sample used, for subsampled planes).
     pub x: u32,
+    /// Row of the sample in its plane.
     pub y: u32,
     /// One value per interleaved component (e.g. U and V for NV12's second plane).
     pub values: Vec<Sample>,
 }
 
+/// One stored sample value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sample {
     /// An integer code value at the format's native bit depth (P010 is shifted down to 10 bit).
     Int(u32),
+    /// A floating-point value (half floats are widened).
     Float(f32),
 }
 
 fn read_sample(format: PixelFormat, bytes: &[u8]) -> Sample {
     match (format, bytes.len()) {
-        (PixelFormat::Rgba32F, _) => Sample::Float(f32::from_le_bytes(bytes.try_into().expect("4 bytes"))),
+        (PixelFormat::Rgba32F, _) => Sample::Float(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         (PixelFormat::Rgba16F, _) => Sample::Float(f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))),
         (PixelFormat::P010, _) => Sample::Int(u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) >> 6),
         (_, 2) => Sample::Int(u32::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
@@ -232,6 +273,7 @@ fn read_sample(format: PixelFormat, bytes: &[u8]) -> Sample {
 }
 
 /// IEEE 754 half to single precision.
+#[must_use]
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((h >> 10) & 0x1f);
@@ -270,6 +312,9 @@ fn validate_planes(info: &FrameInfo, planes: &[Plane]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // Clippy versions differ on float compares in assert_eq!, so this is an allow, not an expect.
+    #![allow(clippy::float_cmp, reason = "the tests compare values that are exact by construction")]
+
     use super::*;
     use crate::time::Rational;
 
@@ -329,11 +374,11 @@ mod tests {
         let i = info(PixelFormat::Yuv420P10, 16, 16);
         let mut planes = planes_for(&i);
         planes[0] = Plane::new(vec![0u8; 16 * 16], 16); // 10-bit needs 32 bytes per row
-        assert!(Frame::new(pts0(), i, FrameStorage::Cpu(planes)).is_err());
+        Frame::new(pts0(), i, FrameStorage::Cpu(planes)).unwrap_err();
 
         let mut planes = planes_for(&i);
         planes[2] = Plane::new(vec![0u8; 15], 16);
-        assert!(Frame::new(pts0(), i, FrameStorage::Cpu(planes)).is_err());
+        Frame::new(pts0(), i, FrameStorage::Cpu(planes)).unwrap_err();
     }
 
     #[test]
@@ -387,7 +432,7 @@ mod tests {
     #[test]
     fn rejects_empty_frame() {
         let i = info(PixelFormat::Rgba8, 0, 4);
-        assert!(Frame::new(pts0(), i, FrameStorage::Cpu(vec![Plane::new(Vec::new(), 0)])).is_err());
+        Frame::new(pts0(), i, FrameStorage::Cpu(vec![Plane::new(Vec::new(), 0)])).unwrap_err();
     }
 
     #[test]

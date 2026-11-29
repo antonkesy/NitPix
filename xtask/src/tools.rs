@@ -5,29 +5,30 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+pub(crate) const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 
-pub fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     // xtask/ sits directly in the workspace root.
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask has a parent directory").to_path_buf()
+    let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
+    xtask.parent().unwrap_or(xtask).to_path_buf()
 }
 
 /// Windows PowerShell (5.1) for a `-Command` script. Started from PowerShell 7 (as on GitHub's
 /// Windows runners) it would inherit 7's `PSModulePath` and fail to load its own modules
 /// (`Get-FileHash` "not recognized"), so that variable is cleared.
-pub fn powershell(script: &str) -> Command {
+pub(crate) fn powershell(script: &str) -> Command {
     let mut cmd = Command::new("powershell");
     cmd.env_remove("PSModulePath").args(["-NoProfile", "-NonInteractive", "-Command", script]);
     cmd
 }
 
-pub fn cargo() -> Command {
+pub(crate) fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
 /// The target directory cargo uses for this workspace (honours `CARGO_TARGET_DIR` and
 /// `build.target-dir`).
-pub fn target_dir(workspace: &Path) -> Result<PathBuf> {
+pub(crate) fn target_dir(workspace: &Path) -> Result<PathBuf> {
     let output = cargo()
         .args(["metadata", "--format-version", "1", "--no-deps"])
         .current_dir(workspace)
@@ -43,7 +44,7 @@ pub fn target_dir(workspace: &Path) -> Result<PathBuf> {
 
 /// The environment `cargo xwin` would set to cross-compile for MSVC, so other cargo subcommands
 /// (`nextest archive`) can use it too.
-pub fn xwin_env() -> Result<Vec<(String, String)>> {
+pub(crate) fn xwin_env() -> Result<Vec<(String, String)>> {
     let output = cargo()
         .args(["xwin", "env", "--target", WINDOWS_TARGET])
         .output()
@@ -69,19 +70,18 @@ fn parse_exports(text: &str) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-/// rsmpeg's bindings come from rusty_ffmpeg 0.16, whose bindgen 0.71 mis-parses FFmpeg's headers
+/// rsmpeg's bindings come from `rusty_ffmpeg` 0.16, whose bindgen 0.71 mis-parses FFmpeg's headers
 /// with libclang 22 or newer (D-43). Fails early with a hint instead of opaque rsmpeg errors.
-pub fn check_libclang() -> Result<()> {
+pub(crate) fn check_libclang() -> Result<()> {
     let set = std::env::var("LIBCLANG_PATH").ok();
     let newest = if cfg!(windows) {
         // Windows: clang-sys takes libclang.dll from LIBCLANG_PATH or the LLVM install; the
         // clang.exe next to it tells the version.
         set.as_ref().and_then(|dir| clang_exe_major(Path::new(dir)))
     } else {
-        let dirs: Vec<PathBuf> = match &set {
-            Some(dir) => vec![dir.into()],
+        let dirs: Vec<PathBuf> = set.as_ref().map_or_else(
             // Where clang-sys looks, including Debian's /usr/lib/llvm-N/lib.
-            None => {
+            || {
                 let mut dirs: Vec<PathBuf> =
                     ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"].iter().map(PathBuf::from).collect();
                 for parent in ["/usr/lib", "/usr/lib64"] {
@@ -95,8 +95,9 @@ pub fn check_libclang() -> Result<()> {
                     }
                 }
                 dirs
-            }
-        };
+            },
+            |dir| vec![dir.into()],
+        );
         // The highest libclang in the search dirs is what clang-sys picks.
         dirs.iter()
             .filter_map(|d| std::fs::read_dir(d).ok().map(|entries| (d, entries)))
@@ -143,14 +144,14 @@ fn clang_exe_major(dir: &Path) -> Option<u32> {
     version.split('.').next()?.trim().parse().ok()
 }
 
-pub fn require(program: &str, hint: &str) -> Result<()> {
+pub(crate) fn require(program: &str, hint: &str) -> Result<()> {
     match Command::new(program).arg("--version").output() {
         Ok(_) => Ok(()),
         Err(_) => bail!("`{program}` not found: {hint}"),
     }
 }
 
-pub fn run(command: &mut Command) -> Result<()> {
+pub(crate) fn run(command: &mut Command) -> Result<()> {
     let status = command.status().with_context(|| format!("starting {command:?}"))?;
     if !status.success() {
         bail!("{command:?} failed with {status}");
@@ -159,13 +160,13 @@ pub fn run(command: &mut Command) -> Result<()> {
 }
 
 /// The pinned Windows FFmpeg build: fetched if needed. Returns its directory.
-pub fn windows_ffmpeg() -> Result<PathBuf> {
+pub(crate) fn windows_ffmpeg() -> Result<PathBuf> {
     crate::ffmpeg::fetch(crate::ffmpeg::Platform::Win64, cfg!(windows))
 }
 
 /// Environment for building against the Windows FFmpeg build in `dir` (overrides the host build
 /// set in `.cargo/config.toml`).
-pub fn windows_ffmpeg_env(dir: &Path) -> Vec<(String, String)> {
+pub(crate) fn windows_ffmpeg_env(dir: &Path) -> Vec<(String, String)> {
     vec![
         ("FFMPEG_DLL_PATH".into(), dir.join("lib").display().to_string()),
         ("FFMPEG_INCLUDE_DIR".into(), dir.join("include").display().to_string()),
@@ -173,7 +174,7 @@ pub fn windows_ffmpeg_env(dir: &Path) -> Vec<(String, String)> {
 }
 
 /// The FFmpeg DLLs in `dir/bin`.
-pub fn ffmpeg_dlls(dir: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn ffmpeg_dlls(dir: &Path) -> Result<Vec<PathBuf>> {
     let bin = dir.join("bin");
     let mut dlls: Vec<PathBuf> = std::fs::read_dir(&bin)
         .with_context(|| format!("reading {}", bin.display()))?

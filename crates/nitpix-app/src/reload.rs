@@ -40,66 +40,68 @@ fn stamp(path: &Path) -> Option<Stamp> {
 /// A slot id, its path, its last stamp and a changed stamp seen once.
 type Watched = (u64, PathBuf, Option<Stamp>, Option<Option<Stamp>>);
 
-pub struct Watcher {
+pub(crate) struct Watcher {
     paths: Sender<Vec<(u64, PathBuf)>>,
     changed: Receiver<u64>,
 }
 
 impl Watcher {
     /// Checks every `interval`; `wake` is called when a change is reported (to repaint the UI).
-    pub fn new(interval: Duration, wake: impl Fn() + Send + 'static) -> Self {
+    pub(crate) fn new(interval: Duration, wake: impl Fn() + Send + 'static) -> Self {
         let (paths, list) = unbounded::<Vec<(u64, PathBuf)>>();
         let (report, changed) = unbounded();
-        std::thread::Builder::new()
-            .name("reload watcher".into())
-            .spawn(move || {
-                // Per slot id: path, last stamp (`None`: missing), and a new one waiting to be
-                // seen twice.
-                let mut watched: Vec<Watched> = Vec::new();
-                loop {
-                    match list.recv_timeout(interval) {
-                        Ok(new) => {
-                            watched = new
-                                .into_iter()
-                                .map(|(id, path)| {
-                                    let known = watched.iter().find(|w| w.0 == id).map(|w| w.2);
-                                    let first = known.unwrap_or_else(|| stamp(&path));
-                                    (id, path, first, None)
-                                })
-                                .collect();
-                            continue;
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        // Without the thread nothing is reloaded; the app works otherwise.
+        let spawned = std::thread::Builder::new().name("reload watcher".into()).spawn(move || {
+            // Per slot id: path, last stamp (`None`: missing), and a new one waiting to be
+            // seen twice.
+            let mut watched: Vec<Watched> = Vec::new();
+            loop {
+                match list.recv_timeout(interval) {
+                    Ok(new) => {
+                        watched = new
+                            .into_iter()
+                            .map(|(id, path)| {
+                                let known = watched.iter().find(|w| w.0 == id).map(|w| w.2);
+                                let first = known.unwrap_or_else(|| stamp(&path));
+                                (id, path, first, None)
+                            })
+                            .collect();
+                        continue;
                     }
-                    for (id, path, last, pending) in &mut watched {
-                        let now = stamp(path);
-                        if now == *last {
-                            *pending = None;
-                        } else if *pending == Some(now) {
-                            // Changed, and the same for a whole interval: done writing.
-                            (*last, *pending) = (now, None);
-                            if report.send(*id).is_err() {
-                                return;
-                            }
-                            wake();
-                        } else {
-                            *pending = Some(now);
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                }
+                for (id, path, last, pending) in &mut watched {
+                    let now = stamp(path);
+                    if now == *last {
+                        *pending = None;
+                    } else if *pending == Some(now) {
+                        // Changed, and the same for a whole interval: done writing.
+                        (*last, *pending) = (now, None);
+                        if report.send(*id).is_err() {
+                            return;
                         }
+                        wake();
+                    } else {
+                        *pending = Some(now);
                     }
                 }
-            })
-            .expect("spawning the reload watcher");
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::error!("starting the reload watcher: {e}");
+        }
         Self { paths, changed }
     }
 
     /// Watches these (slot id, path) pairs from now on.
-    pub fn watch(&self, paths: Vec<(u64, PathBuf)>) {
-        let _ = self.paths.send(paths);
+    pub(crate) fn watch(&self, paths: Vec<(u64, PathBuf)>) {
+        // The watcher thread only ends with this handle (or never started).
+        drop(self.paths.send(paths));
     }
 
     /// Slot ids whose files changed since the last call.
-    pub fn changed(&self) -> Vec<u64> {
+    pub(crate) fn changed(&self) -> Vec<u64> {
         self.changed.try_iter().collect()
     }
 }
@@ -129,6 +131,6 @@ mod tests {
         assert_eq!(seen, [7]);
         std::thread::sleep(Duration::from_millis(150));
         assert!(watcher.changed().is_empty(), "reported once");
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
