@@ -14,3 +14,4 @@
 *.yuv binary
 *.y4m binary
 *.raw binary
+*.ttf binary

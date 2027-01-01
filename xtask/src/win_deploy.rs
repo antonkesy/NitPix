@@ -45,6 +45,8 @@ pub(crate) fn run() -> Result<()> {
     let exe = target.join(WINDOWS_TARGET).join("release/nitpix.exe");
     std::fs::copy(&exe, stage.join("nitpix.exe")).with_context(|| format!("copying {}", exe.display()))?;
     std::fs::copy(ws.join("LICENSE"), stage.join("LICENSE")).context("copying LICENSE")?;
+    std::fs::copy(ws.join(crate::package::INTER_LICENSE), stage.join("Inter-OFL-1.1.txt"))
+        .context("copying the font's license")?;
     let dlls = ffmpeg_dlls(&ffmpeg)?;
     if !dlls.is_empty() {
         let ffmpeg = stage.join("ffmpeg");

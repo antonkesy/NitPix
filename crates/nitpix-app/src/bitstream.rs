@@ -6,6 +6,7 @@ use eframe::egui;
 use nitpix_media::FrameIndex;
 
 use crate::session::Session;
+use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BitstreamKind {
@@ -25,14 +26,6 @@ impl BitstreamKind {
         }
     }
 }
-
-/// One color per slot, so a line and its keyframe marks match.
-const COLORS: [egui::Color32; 4] = [
-    egui::Color32::from_rgb(90, 160, 255),
-    egui::Color32::from_rgb(255, 120, 90),
-    egui::Color32::from_rgb(110, 210, 120),
-    egui::Color32::from_rgb(220, 140, 255),
-];
 
 /// Bitrate window in seconds.
 const WINDOW: f64 = 1.0;
@@ -87,15 +80,16 @@ pub(crate) fn ui(ui: &mut egui::Ui, session: &mut Session, kind: &mut BitstreamK
         };
         let points: Vec<[f64; 2]> = times.iter().zip(&values).map(|(&t, &v)| [t, v]).collect();
         let key_points: Vec<[f64; 2]> = points.iter().zip(&keys).filter(|(_, k)| **k).map(|(p, _)| *p).collect();
-        lines.push((name, points, key_points, COLORS[i % COLORS.len()]));
+        lines.push((name, points, key_points, theme::source_color(i)));
     }
     if !missing.is_empty() {
         ui.weak(format!("No packet sizes (indexed by decoding): {}", missing.join(", ")));
     }
     let time = session.time;
     let response = egui_plot::Plot::new("bitstream")
-        .legend(egui_plot::Legend::default())
+        .legend(egui_plot::Legend::default().follow_insertion_order(true))
         .allow_scroll(false)
+        .grid_color(theme::PLOT_GRID)
         .x_axis_label("time (s)")
         .show(ui, |plot| {
             for (name, points, keys, color) in lines {
@@ -104,7 +98,7 @@ pub(crate) fn ui(ui: &mut egui::Ui, session: &mut Session, kind: &mut BitstreamK
                     egui_plot::Points::new(name, keys).color(color).shape(egui_plot::MarkerShape::Diamond).radius(4.0),
                 );
             }
-            plot.vline(egui_plot::VLine::new("current", time));
+            plot.vline(egui_plot::VLine::new("", time).color(theme::TEXT_STRONG).allow_hover(false));
             (plot.response().clicked()).then(|| plot.pointer_coordinate()).flatten()
         });
     if let Some(point) = response.inner {

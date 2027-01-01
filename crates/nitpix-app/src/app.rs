@@ -23,11 +23,12 @@ use crate::scopes_ui::ScopesPanel;
 use crate::session::{self, Layout, MAX_SLOTS, Session, SharedView, SplitKind};
 use crate::session_file::SessionFile;
 use crate::shortcuts::{self, Action};
-use crate::slot::{ColorOverride, Gpu};
+use crate::slot::{Align, ColorOverride, Gpu, Slot};
+use crate::theme::{self, Icon, IconStyle, Segment};
 use crate::views::{self, Hover, ViewsState};
 
-/// The window background. Shown wherever no panel or image paints over it.
-pub(crate) const CLEAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x38);
+/// How long a file operation's outcome stays on screen.
+const STATUS_TIME: Duration = Duration::from_secs(8);
 
 #[expect(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
 pub(crate) struct Settings {
@@ -141,7 +142,7 @@ pub(crate) struct NitPixApp {
     bitstream_kind: BitstreamKind,
     help: bool,
     file_dialog: Option<FileDialog>,
-    /// The last file operation's outcome, shown in the top bar for a while.
+    /// The last file operation's outcome, shown in a corner for a while.
     status: Option<(String, bool, Instant)>,
     /// Where the views are on screen (points), for screenshots.
     views_rect: egui::Rect,
@@ -154,6 +155,7 @@ pub(crate) struct NitPixApp {
 
 impl NitPixApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, settings: Settings, ffmpeg: String) -> Self {
+        theme::apply(&cc.egui_ctx);
         let mut zero_copy = false;
         let (gpu, adapter) = match &cc.wgpu_render_state {
             Some(rs) => {
@@ -510,13 +512,14 @@ impl NitPixApp {
         let Some(dialog) = self.file_dialog.as_mut() else { return };
         let mut done = None;
         let mut open = true;
-        egui::Window::new(dialog.kind.title()).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            let edit = ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(420.0));
+        theme::dialog(ctx, dialog.kind.title()).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let edit =
+                ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(460.0).margin(egui::vec2(8.0, 6.0)));
             edit.request_focus();
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
                 let verb = if dialog.kind == FileKind::OpenSession { "Open" } else { "Save" };
-                if ui.button(verb).clicked() || enter {
+                if theme::primary_button(ui, verb).clicked() || enter {
                     done = Some(Some(PathBuf::from(dialog.path.trim())));
                 }
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -537,149 +540,227 @@ impl NitPixApp {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("NitPix");
-                ui.separator();
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("Path to a video file")
-                        .desired_width(320.0),
-                );
-                let slots = self.session.slots.len();
-                self.open_target = self.open_target.min(slots.min(MAX_SLOTS - 1));
-                let label = |t: usize| if t >= slots { "new slot".to_owned() } else { format!("slot {}", t + 1) };
-                egui::ComboBox::from_id_salt("open target").selected_text(label(self.open_target)).show_ui(ui, |ui| {
-                    for t in 0..=slots.min(MAX_SLOTS - 1) {
-                        ui.selectable_value(&mut self.open_target, t, label(t));
+        let frame = theme::panel(egui::Margin::symmetric(12, 8));
+        egui::Panel::top("top").frame(frame).show(ui, |ui| {
+            theme::row(ui, |ui| {
+                theme::logo(ui);
+                ui.add_space(8.0);
+                self.add_source_menu(ui);
+                ui.add_space(4.0);
+                self.layout_controls(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let help = theme::icon_button(ui, Icon::Help, 26.0, IconStyle::Plain, "Keyboard shortcuts (F1)");
+                    if help.clicked() {
+                        self.help = !self.help;
+                    }
+                    for (menu, items) in [
+                        (
+                            "Export",
+                            &[
+                                ("Screenshot of the views…", FileKind::Screenshot, "F12"),
+                                ("Metrics…", FileKind::Metrics, "Ctrl+E"),
+                                ("Shown frames…", FileKind::Frames, "Ctrl+F"),
+                            ][..],
+                        ),
+                        (
+                            "Session",
+                            &[
+                                ("Open…", FileKind::OpenSession, "Ctrl+O"),
+                                ("Save…", FileKind::SaveSession, "Ctrl+S"),
+                            ][..],
+                        ),
+                    ] {
+                        ui.menu_button(menu, |ui| {
+                            ui.set_min_width(200.0);
+                            for &(label, kind, keys) in items {
+                                if ui.add(egui::Button::new(label).shortcut_text(keys)).clicked() {
+                                    self.ask(kind);
+                                }
+                            }
+                        });
                     }
                 });
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Open").clicked() || enter) && !self.path_input.trim().is_empty() {
-                    let path = PathBuf::from(self.path_input.trim());
-                    self.path_input.clear();
-                    self.open(self.open_target, path, ui.ctx());
-                }
-                ui.separator();
-                for layout in Layout::ALL {
-                    if ui.selectable_label(self.session.layout == layout, layout.label()).clicked() {
-                        self.session.layout = layout;
-                        self.settings.layout = None;
-                    }
-                }
-                if self.session.layout == Layout::Split {
-                    let split = &mut self.session.split;
-                    egui::ComboBox::from_id_salt("split kind").selected_text(split.kind.label()).show_ui(ui, |ui| {
-                        for kind in SplitKind::ALL {
-                            ui.selectable_value(&mut split.kind, kind, kind.label());
-                        }
-                    });
-                    for (name, side) in [("A", &mut split.a), ("B", &mut split.b)] {
-                        egui::ComboBox::from_id_salt(name)
-                            .selected_text(format!("{name}: {}", *side + 1))
-                            .width(50.0)
-                            .show_ui(ui, |ui| {
-                                for i in 0..slots {
-                                    ui.selectable_value(side, i, format!("{}", i + 1));
-                                }
-                            });
-                    }
-                }
-                ui.separator();
-                for (label, kind, hint) in [
-                    ("Open session", FileKind::OpenSession, "Ctrl+O"),
-                    ("Save session", FileKind::SaveSession, "Ctrl+S"),
-                    ("Screenshot", FileKind::Screenshot, "F12"),
-                    ("Export metrics", FileKind::Metrics, "Ctrl+E"),
-                    ("Export frames", FileKind::Frames, "Ctrl+F"),
-                ] {
-                    if ui.button(label).on_hover_text(hint).clicked() {
-                        self.ask(kind);
-                    }
-                }
-                if ui.button("?").on_hover_text("Keyboard shortcuts (F1)").clicked() {
-                    self.help = !self.help;
-                }
-                if let Some((message, ok, at)) = &self.status
-                    && at.elapsed() < Duration::from_secs(8)
-                {
-                    let color = if *ok { ui.visuals().weak_text_color() } else { ui.visuals().warn_fg_color };
-                    ui.colored_label(color, message);
-                }
-                ui.separator();
-                if ui
-                    .checkbox(&mut self.software_decode, "Software decoding")
-                    .on_hover_text("Turn off hardware decoding (R-13). Reopens every file.")
-                    .changed()
-                {
-                    self.reopen_all(ui.ctx());
-                }
             });
         });
     }
 
+    /// "Add source": a path and the slot it opens into.
+    fn add_source_menu(&mut self, ui: &mut egui::Ui) {
+        let slots = self.session.slots.len();
+        self.open_target = self.open_target.min(slots.min(MAX_SLOTS - 1));
+        let button = ui
+            .scope(|ui| {
+                theme::primary_style(ui.visuals_mut());
+                ui.button("+  Add source")
+            })
+            .inner;
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
+            // Not the menu's own layout and padding, which are made for a list of entries.
+            ui.set_width(416.0);
+            ui.spacing_mut().button_padding = egui::vec2(14.0, 4.0);
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            ui.with_layout(layout, |ui| {
+                egui::Frame::new().inner_margin(8).show(ui, |ui| {
+                    ui.label(theme::semibold("Add a source"));
+                    ui.weak("An image, a video, a folder of images or a pattern like frame_%04d.png");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.path_input)
+                            .hint_text("/path/to/file")
+                            .margin(egui::vec2(8.0, 6.0))
+                            .desired_width(f32::INFINITY),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if !enter && ui.memory(|m| m.focused().is_none()) {
+                        edit.request_focus();
+                    }
+                    theme::row(ui, |ui| {
+                        ui.weak("Into");
+                        let labels: Vec<String> = (0..=slots.min(MAX_SLOTS - 1))
+                            .map(|t| if t >= slots { "New slot".to_owned() } else { format!("Slot {}", t + 1) })
+                            .collect();
+                        let segments = labels.iter().enumerate().map(|(t, label)| Segment::text(t, label.as_str()));
+                        theme::segmented(ui, &mut self.open_target, segments);
+                    });
+                    let open = theme::primary_button(ui, "Open").clicked() || enter;
+                    if open && !self.path_input.trim().is_empty() {
+                        let path = PathBuf::from(self.path_input.trim());
+                        self.path_input.clear();
+                        self.open(self.open_target, path, ui.ctx());
+                        ui.close();
+                    }
+                })
+            });
+        });
+    }
+
+    /// The layouts, and the split view's sides.
+    fn layout_controls(&mut self, ui: &mut egui::Ui) {
+        let split = self.session.layout == Layout::Split;
+        // Names next to the icons where the window is wide enough.
+        let show_label = ui.available_width() > if split { 1080.0 } else { 840.0 };
+        let segments = Layout::ALL.into_iter().map(|layout| {
+            let (icon, hint) = match layout {
+                Layout::Single => (Icon::Single, "Single (S)"),
+                Layout::SideBySide => (Icon::SideBySide, "Side by side (B)"),
+                Layout::Stacked => (Icon::Stacked, "Stacked (Shift+B)"),
+                Layout::Grid => (Icon::Grid, "2×2 grid (G)"),
+                Layout::Split => (Icon::Split, "Split (P)"),
+                Layout::Difference => (Icon::Difference, "Difference (D)"),
+            };
+            Segment { value: layout, icon: Some(icon), label: layout.label(), show_label, hint }
+        });
+        if theme::segmented(ui, &mut self.session.layout, segments) {
+            self.settings.layout = None;
+        }
+        if split {
+            let slots = self.session.slots.len();
+            let split = &mut self.session.split;
+            egui::ComboBox::from_id_salt("split kind").selected_text(split.kind.label()).show_ui(ui, |ui| {
+                for kind in SplitKind::ALL {
+                    ui.selectable_value(&mut split.kind, kind, kind.label());
+                }
+            });
+            for (name, side) in [("A", &mut split.a), ("B", &mut split.b)] {
+                egui::ComboBox::from_id_salt(name).selected_text(format!("{name}: {}", *side + 1)).width(50.0).show_ui(
+                    ui,
+                    |ui| {
+                        for i in 0..slots {
+                            ui.selectable_value(side, i, format!("{}", i + 1));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// The last file operation's outcome, over the side panel so screenshots of the views don't
+    /// include it.
+    fn status_ui(&self, ctx: &egui::Context) {
+        let Some((message, ok, at)) = &self.status else { return };
+        let Some(left) = STATUS_TIME.checked_sub(at.elapsed()).filter(|d| !d.is_zero()) else { return };
+        ctx.request_repaint_after(left);
+        egui::Area::new(egui::Id::unique("status"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let color = if *ok { theme::ACCENT_LIGHT } else { ui.visuals().warn_fg_color };
+                egui::Frame::popup(ui.style()).stroke(egui::Stroke::new(1.0, color)).inner_margin(12).show(ui, |ui| {
+                    ui.set_max_width(280.0);
+                    ui.label(egui::RichText::new(message).color(theme::TEXT_STRONG));
+                });
+            });
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::right("info").resizable(true).default_size(380.0).min_size(320.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::CollapsingHeader::new("Sources").default_open(true).show(ui, |ui| self.slots_ui(ui));
-                egui::CollapsingHeader::new("Display").default_open(true).show(ui, |ui| self.display_ui(ui));
-                egui::CollapsingHeader::new("Metrics")
-                    .default_open(true)
-                    .show(ui, |ui| metrics::panel_ui(ui, &mut self.metrics, &self.session))
-                    .body_returned
+        let frame = theme::panel(egui::Margin { left: 10, right: 4, top: 10, bottom: 0 });
+        egui::Panel::right("info").frame(frame).resizable(true).default_size(408.0).min_size(340.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                // Room for the scroll bar next to the cards.
+                egui::Frame::new().inner_margin(egui::Margin { right: 10, ..egui::Margin::ZERO }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    self.slots_ui(ui);
+                    theme::section(ui, "display", "Display", true, |ui| self.display_ui(ui));
+                    theme::section(ui, "metrics", "Metrics", true, |ui| {
+                        metrics::panel_ui(ui, &mut self.metrics, &self.session)
+                    })
                     .flatten()
                     .inspect(|&n| self.session.seek_frame(n));
-                egui::CollapsingHeader::new("Inspector")
-                    .default_open(true)
-                    .show(ui, |ui| inspector::show(ui, &mut self.session, self.hover, &mut self.inspector));
-                if let Some(slot) = self.session.slots.get(self.session.active) {
-                    let n = self.session.active + 1;
-                    if let Some(info) = &slot.info {
-                        egui::CollapsingHeader::new(format!("Media · {n}"))
-                            .id_salt("media")
-                            .show(ui, |ui| info_panel::media(ui, info));
+                    theme::section(ui, "inspector", "Inspector", true, |ui| {
+                        inspector::show(ui, &mut self.session, self.hover, &mut self.inspector);
+                    });
+                    if let Some(slot) = self.session.slots.get(self.session.active) {
+                        let n = self.session.active + 1;
+                        if let Some(info) = &slot.info {
+                            theme::section(ui, "media", format!("Media · {n}"), false, |ui| {
+                                info_panel::media(ui, info);
+                            });
+                        }
+                        if let Some(shown) = &slot.shown {
+                            theme::section(ui, "frame", format!("Frame · {n}"), false, |ui| {
+                                info_panel::frame(ui, shown);
+                            });
+                        }
                     }
-                    if let Some(shown) = &slot.shown {
-                        egui::CollapsingHeader::new(format!("Frame · {n}"))
-                            .id_salt("frame")
-                            .show(ui, |ui| info_panel::frame(ui, shown));
-                    }
-                }
-                egui::CollapsingHeader::new("System").show(ui, |ui| {
-                    ui.label(format!("GPU: {}", self.adapter));
-                    ui.label(format!("FFmpeg: {}", self.ffmpeg));
-                    let zero_copy = if self.zero_copy && !self.software_decode { "on" } else { "off (copy path)" };
-                    ui.label(format!("Zero-copy: {zero_copy}"));
-                    ui.label(format!(
-                        "Downloaded: {:.1} MiB",
-                        nitpix_media::downloaded_bytes() as f64 / f64::from(1 << 20)
-                    ));
+                    theme::section(ui, "system", "System", false, |ui| self.system_ui(ui));
                 });
             });
         });
+    }
+
+    fn system_ui(&mut self, ui: &mut egui::Ui) {
+        let zero_copy = if self.zero_copy && !self.software_decode { "on" } else { "off (copy path)" };
+        let downloaded = nitpix_media::downloaded_bytes() as f64 / f64::from(1 << 20);
+        info_panel::grid(ui, "system", |row| {
+            row("GPU", self.adapter.clone());
+            row("FFmpeg", self.ffmpeg.clone());
+            row("Zero-copy", zero_copy.to_owned());
+            row("Downloaded", format!("{downloaded:.1} MiB"));
+        });
+        if ui
+            .checkbox(&mut self.software_decode, "Software decoding")
+            .on_hover_text("Turn off hardware decoding (R-13). Reopens every file.")
+            .changed()
+        {
+            self.reopen_all(ui.ctx());
+        }
     }
 
     /// Channel view (R-14), exposure and tone mapping (R-15), for all views.
     fn display_ui(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.session.display;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Channel");
-            for channel in Channel::ALL {
-                ui.selectable_value(&mut d.channel, channel, channel.label());
-            }
-        });
+        theme::segmented(ui, &mut d.channel, Channel::ALL.into_iter().map(|c| Segment::text(c, c.label())));
         ui.horizontal(|ui| {
-            ui.label("Exposure");
+            ui.weak("Exposure");
             ui.add(egui::Slider::new(&mut d.exposure_ev, -8.0..=8.0).step_by(0.1).suffix(" EV"));
-            if ui.small_button("0").on_hover_text("Reset exposure").clicked() {
+            if d.exposure_ev != 0.0 && ui.small_button("Reset").on_hover_text("Reset exposure (E)").clicked() {
                 d.exposure_ev = 0.0;
             }
         });
         ui.horizontal(|ui| {
             let before = self.codec_overlay;
-            ui.label("Codec overlay").on_hover_text(codec_overlay::support());
-            ui.toggle_value(&mut self.codec_overlay.qp, "QP");
-            ui.toggle_value(&mut self.codec_overlay.motion, "Motion vectors");
+            ui.weak("Codec overlay").on_hover_text(codec_overlay::support());
+            theme::toggle(ui, &mut self.codec_overlay.qp, "QP");
+            theme::toggle(ui, &mut self.codec_overlay.motion, "Motion vectors");
             // Turning the overlays on or off reopens the files with or without the export.
             if before.any() != self.codec_overlay.any() {
                 self.reopen_all(ui.ctx());
@@ -716,7 +797,7 @@ impl NitPixApp {
             if s.diff.swapped {
                 ui.label(format!("− {reference}"));
             }
-            ui.toggle_value(&mut s.diff.swapped, "Swap").on_hover_text("Swap the order (X)");
+            theme::toggle(ui, &mut s.diff.swapped, "Swap").on_hover_text("Swap the order (X)");
         });
         ui.horizontal_wrapped(|ui| {
             for mode in DiffMode::ALL {
@@ -731,91 +812,68 @@ impl NitPixApp {
         .on_hover_text("|A − B| of the display values (or of the code values for the Y, U and V channels), multiplied");
     }
 
-    /// One row per source: select, reference, frame offset (R-12), alignment (R-40), close.
+    /// One card per source: select, reference, close, and the adjustments.
     fn slots_ui(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.session;
         if s.slots.is_empty() {
-            ui.weak("No sources yet. Drop up to four files onto the views.");
+            theme::card(false).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::semibold("No sources yet"));
+                ui.weak("Drop up to four files onto the views, or use “Add source”.");
+            });
             return;
         }
         let mut close = None;
         let mut reseek = false;
         let mut new_rate = None;
         for i in 0..s.slots.len() {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(s.active == i, format!("{}", i + 1))
-                    .on_hover_text("Active source (keys 1–4)")
-                    .clicked()
-                {
-                    s.active = i;
-                }
-                if ui
-                    .radio(s.reference == i, "ref")
-                    .on_hover_text("Reference: drives the timeline and the shared view coordinates")
-                    .clicked()
-                {
-                    s.reference = i;
-                    reseek = true;
-                }
-                let slot = &s.slots[i];
-                let detail = slot.info.as_ref().map_or(String::new(), |info| {
-                    let v = &info.video;
-                    format!(
-                        "{}×{}, {:.3} fps",
-                        v.width,
-                        v.height,
-                        v.avg_frame_rate.map_or(0.0, nitpix_core::Rational::as_f64)
-                    )
-                });
-                ui.label(slot.name()).on_hover_text(detail);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("x").on_hover_text("Close").clicked() {
-                        close = Some(i);
-                    }
-                });
-            });
-            let slot = &mut s.slots[i];
-            ui.indent(("slot", i), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(timing) = slot.timing.as_mut() {
-                        let mut offset = timing.offset_frames();
-                        ui.label("Offset");
-                        let edit = ui.add(egui::DragValue::new(&mut offset).suffix(" fr"));
-                        if edit.on_hover_text("Frame offset against the timeline (R-12)").changed() {
-                            timing.set_offset_frames(offset);
+            theme::card(s.active == i).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, Icon::Close, 22.0, IconStyle::Plain, "Close").clicked() {
+                            close = Some(i);
+                        }
+                        let reference = s.reference == i;
+                        let text = egui::RichText::new(if reference { "Reference" } else { "Set as reference" });
+                        let text = if reference { text } else { text.color(theme::TEXT_WEAK) };
+                        let button = ui.add(egui::Button::selectable(reference, text.size(11.0))).on_hover_text(
+                            "The reference drives the timeline and the shared view coordinates (Shift+1–4)",
+                        );
+                        if button.clicked() && !reference {
+                            s.reference = i;
                             reseek = true;
                         }
-                    }
-                    ui.label("Scale");
-                    ui.add(egui::DragValue::new(&mut slot.align.scale).speed(0.005).range(0.01..=100.0))
-                        .on_hover_text("Extra scale on top of the size ratio (R-40)");
-                    ui.label("Shift");
-                    ui.add(egui::DragValue::new(&mut slot.align.offset[0]).speed(0.25).prefix("x "));
-                    ui.add(egui::DragValue::new(&mut slot.align.offset[1]).speed(0.25).prefix("y "));
-                    if ui.small_button("Reset").clicked() {
-                        slot.align = crate::slot::Align::default();
-                    }
-                    // Image sequences play at a rate the user sets (R-54).
-                    if slot.info.as_ref().is_some_and(|info| info.container == "sequence") {
-                        let rate = slot.options.sequence_rate.map_or(24.0, nitpix_core::Rational::as_f64);
-                        let mut fps = rate;
-                        ui.label("Rate");
-                        let edit = ui.add(egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.1).suffix(" fps"));
-                        if edit.on_hover_text("Frames per second of the image sequence").changed()
-                            && (fps - rate).abs() > f64::EPSILON
-                        {
-                            new_rate = Some((i, fps));
-                        }
-                    }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let chip = theme::slot_chip(ui, i, s.active == i);
+                            let name = egui::Label::new(theme::semibold(s.slots[i].name()));
+                            let name = ui.add(name.truncate().selectable(false).sense(egui::Sense::click()));
+                            if chip.union(name).on_hover_text("Make it the active source (keys 1–4)").clicked() {
+                                s.active = i;
+                            }
+                        });
+                    });
                 });
-                let mut color = slot.color_override();
-                if color_override_ui(ui, i, &mut color) {
-                    slot.set_color_override(color);
+                let slot = &mut s.slots[i];
+                if let Some(info) = &slot.info {
+                    let v = &info.video;
+                    let fps = v.avg_frame_rate.map_or(0.0, nitpix_core::Rational::as_f64);
+                    ui.weak(format!("{}×{}  ·  {fps:.3} fps  ·  {}", v.width, v.height, v.codec));
                 }
-                if let Some(shown) = &slot.shown {
-                    ui.weak(shown.display.conversion.describe());
-                }
+                let changed = slot.align != Align::default()
+                    || !slot.color_override().is_empty()
+                    || slot.timing.as_ref().is_some_and(|t| t.offset_frames() != 0);
+                let title = if changed { "Adjustments (changed)" } else { "Adjustments" };
+                let color = if changed { theme::ACCENT_LIGHT } else { theme::TEXT_WEAK };
+                egui::CollapsingHeader::new(egui::RichText::new(title).color(color))
+                    .id_salt(("adjust", slot.id))
+                    .icon(theme::chevron)
+                    .show_unindented(ui, |ui| {
+                        let (moved, rate) = adjustments_ui(ui, i, slot);
+                        reseek |= moved;
+                        new_rate = new_rate.or_else(|| rate.map(|fps| (i, fps)));
+                    });
             });
         }
         if let Some(i) = close {
@@ -837,80 +895,49 @@ impl NitPixApp {
         if count == 0 {
             return;
         }
-        egui::Panel::bottom("transport").show(ui, |ui| {
-            ui.add_space(4.0);
-            let current = s.reference_frame().unwrap_or(0);
-            let mut target = current;
-            ui.spacing_mut().slider_width = ui.available_width() - 16.0;
-            let slider = ui.add(egui::Slider::new(&mut target, 0..=count - 1).show_value(false));
+        let frame = theme::panel(egui::Margin::symmetric(12, 8));
+        egui::Panel::bottom("transport").frame(frame).show(ui, |ui| {
+            let mut target = s.reference_frame().unwrap_or(0);
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let slider = ui
+                .scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    ui.add(egui::Slider::new(&mut target, 0..=count - 1).show_value(false))
+                })
+                .inner;
             if slider.changed() {
                 s.seek_frame(target);
             }
             bitstream::keyframe_strip(ui, s, slider.rect);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("|<").on_hover_text("Start (Home)").clicked() {
-                    s.seek(s.range().0);
-                }
-                if ui.button("<").on_hover_text("Previous frame (Left)").clicked() {
-                    s.step(-1);
-                }
-                if ui.button(if s.playing { "Pause" } else { "Play" }).on_hover_text("Play / pause (Space)").clicked() {
-                    s.toggle_play();
-                }
-                if ui.button(">").on_hover_text("Next frame (Right)").clicked() {
-                    s.step(1);
-                }
-                if ui.button(">|").on_hover_text("End (End)").clicked() {
-                    s.seek(s.range().1);
-                }
-                let speed = s.speed();
-                let label = |v: f64| if v < 1.0 { format!("1/{:.0}×", 1.0 / v) } else { format!("{v:.0}×") };
-                egui::ComboBox::from_id_salt("speed")
-                    .width(56.0)
-                    .selected_text(label(speed))
-                    .show_ui(ui, |ui| {
-                        for v in session::SPEEDS {
-                            if ui.selectable_label(v.to_bits() == speed.to_bits(), label(v)).clicked() {
-                                s.set_speed(v);
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Playback speed (, and . step it, / resets)");
+            let height = 34.0;
+            if ui.available_width() < 820.0 {
+                let size = egui::vec2(ui.available_width(), height);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    playback_ui(ui, s);
+                    position_ui(ui, s, count);
+                });
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    loop_ui(ui, s);
+                    zoom_ui(ui, s);
+                });
+                return;
+            }
+            // Position on the left, playback in the middle, loop and zoom on the right.
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+            let part = |from: f32, to: f32| {
+                let rect = egui::Rect::from_x_y_ranges(from..=to, row.y_range());
+                egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center))
+            };
+            let middle = egui::Rect::from_center_size(row.center(), egui::vec2(PLAYBACK_WIDTH, height));
+            ui.scope_builder(part(row.left(), middle.left()), |ui| position_ui(ui, s, count));
+            ui.scope_builder(part(middle.left(), middle.right()), |ui| playback_ui(ui, s));
+            theme::align_right(ui, "loop and zoom", row, |ui| {
+                loop_ui(ui, s);
                 ui.separator();
-                // The shown reference frame's picture type (I, P, B), from the decoder (R-48).
-                let picture = s.reference().and_then(|r| r.shown.as_ref()).map_or('?', |f| f.frame.meta.picture_type);
-                ui.monospace(format!("ref frame {current} / {} {picture}  {:.3} s", count - 1, s.time))
-                    .on_hover_text("Frame number, picture type, time; keyframes are marked under the timeline");
-                ui.separator();
-                if ui.button("Set A").clicked() {
-                    s.loop_a = Some(s.time);
-                }
-                if ui.button("Set B").clicked() {
-                    s.loop_b = Some(s.time);
-                }
-                let label = format!(
-                    "Loop A–B ({}–{})",
-                    s.loop_a.map_or_else(|| "start".into(), |a| format!("{a:.2}s")),
-                    s.loop_b.map_or_else(|| "end".into(), |b| format!("{b:.2}s"))
-                );
-                if ui.checkbox(&mut s.looping, label).changed() && s.playing {
-                    s.play();
-                }
-                if ui.button("Clear").clicked() {
-                    s.loop_a = None;
-                    s.loop_b = None;
-                }
-                ui.separator();
-                if ui.button("Fit").on_hover_text("Fit to the views (double-click an image)").clicked() {
-                    s.view = SharedView::default();
-                }
-                if ui.button("1:1").on_hover_text("One reference pixel per screen pixel").clicked() {
-                    s.view.zoom = Some(1.0);
-                }
-                ui.monospace(s.view.zoom.map_or_else(|| "fit".to_owned(), |z| format!("{:.0}%", z * 100.0)));
+                zoom_ui(ui, s);
             });
-            ui.add_space(2.0);
         });
     }
 
@@ -967,12 +994,14 @@ impl eframe::App for NitPixApp {
         self.side_panel(ui);
         self.transport(ui);
         if !self.session.slots.is_empty() {
-            egui::Panel::bottom("metric graph").resizable(true).default_size(260.0).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Graph, "Metric graph");
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Scopes, "Scopes");
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Bitstream, "Bitstream");
-                });
+            let frame = theme::panel(egui::Margin::symmetric(12, 8));
+            egui::Panel::bottom("metric graph").frame(frame).resizable(true).default_size(260.0).show(ui, |ui| {
+                let tabs = [
+                    Segment::text(BottomTab::Graph, "Metric graph"),
+                    Segment::text(BottomTab::Scopes, "Scopes"),
+                    Segment::text(BottomTab::Bitstream, "Bitstream"),
+                ];
+                theme::segmented(ui, &mut self.bottom_tab, tabs);
                 match self.bottom_tab {
                     BottomTab::Graph if self.metrics.enabled && self.session.slots.len() >= 2 => {
                         metrics::graph_ui(ui, &self.metrics, &mut self.session, &mut self.graph_kind);
@@ -1006,6 +1035,7 @@ impl eframe::App for NitPixApp {
             }
         });
 
+        self.status_ui(&ctx);
         self.file_dialog_ui(&ctx);
         if self.help {
             let mut open = true;
@@ -1071,7 +1101,154 @@ impl eframe::App for NitPixApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        CLEAR_COLOR.to_normalized_gamma_f32()
+        theme::BORDER.to_normalized_gamma_f32()
+    }
+}
+
+/// A source's frame offset (R-12), alignment (R-40), sequence rate (R-54) and color override
+/// (R-16). Returns whether the offset changed, and a new sequence rate.
+fn adjustments_ui(ui: &mut egui::Ui, index: usize, slot: &mut Slot) -> (bool, Option<f64>) {
+    let (mut moved, mut new_rate) = (false, None);
+    ui.horizontal_wrapped(|ui| {
+        if let Some(timing) = slot.timing.as_mut() {
+            let mut offset = timing.offset_frames();
+            ui.weak("Offset");
+            let edit = ui.add(egui::DragValue::new(&mut offset).suffix(" fr"));
+            if edit.on_hover_text("Frame offset against the timeline (R-12)").changed() {
+                timing.set_offset_frames(offset);
+                moved = true;
+            }
+        }
+        ui.weak("Scale");
+        ui.add(egui::DragValue::new(&mut slot.align.scale).speed(0.005).range(0.01..=100.0))
+            .on_hover_text("Extra scale on top of the size ratio (R-40)");
+        ui.weak("Shift");
+        ui.add(egui::DragValue::new(&mut slot.align.offset[0]).speed(0.25).prefix("x "));
+        ui.add(egui::DragValue::new(&mut slot.align.offset[1]).speed(0.25).prefix("y "));
+        if slot.align != Align::default() && ui.button("Reset").on_hover_text("Reset scale and shift").clicked() {
+            slot.align = Align::default();
+        }
+        // Image sequences play at a rate the user sets (R-54).
+        if slot.info.as_ref().is_some_and(|info| info.container == "sequence") {
+            let rate = slot.options.sequence_rate.map_or(24.0, nitpix_core::Rational::as_f64);
+            let mut fps = rate;
+            ui.weak("Rate");
+            let edit = ui.add(egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.1).suffix(" fps"));
+            if edit.on_hover_text("Frames per second of the image sequence").changed()
+                && (fps - rate).abs() > f64::EPSILON
+            {
+                new_rate = Some(fps);
+            }
+        }
+    });
+    let mut color = slot.color_override();
+    if color_override_ui(ui, index, &mut color) {
+        slot.set_color_override(color);
+    }
+    if let Some(shown) = &slot.shown {
+        ui.weak(shown.display.conversion.describe());
+    }
+    (moved, new_rate)
+}
+
+/// Width of `playback_ui`, to centre it.
+const PLAYBACK_WIDTH: f32 = 244.0;
+
+/// Jump, step, play, and the speed.
+fn playback_ui(ui: &mut egui::Ui, s: &mut Session) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let button = |ui: &mut egui::Ui, icon, hint| theme::icon_button(ui, icon, 28.0, IconStyle::Plain, hint).clicked();
+    if button(ui, Icon::Start, "Start (Home)") {
+        s.seek(s.range().0);
+    }
+    if button(ui, Icon::Previous, "Previous frame (Left)") {
+        s.step(-1);
+    }
+    let icon = if s.playing { Icon::Pause } else { Icon::Play };
+    if theme::icon_button(ui, icon, 34.0, IconStyle::Accent, "Play / pause (Space)").clicked() {
+        s.toggle_play();
+    }
+    if button(ui, Icon::Next, "Next frame (Right)") {
+        s.step(1);
+    }
+    if button(ui, Icon::End, "End (End)") {
+        s.seek(s.range().1);
+    }
+    let speed = s.speed();
+    let label = |v: f64| if v < 1.0 { format!("1/{:.0}×", 1.0 / v) } else { format!("{v:.0}×") };
+    egui::ComboBox::from_id_salt("speed")
+        .width(56.0)
+        .selected_text(label(speed))
+        .show_ui(ui, |ui| {
+            for v in session::SPEEDS {
+                if ui.selectable_label(v.to_bits() == speed.to_bits(), label(v)).clicked() {
+                    s.set_speed(v);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Playback speed (, and . step it, / resets)");
+}
+
+/// The reference's frame, its picture type (I, P, B) from the decoder (R-48), and the time.
+fn position_ui(ui: &mut egui::Ui, s: &Session, count: usize) {
+    let hint = "Reference frame, picture type, time; keyframes are marked under the timeline";
+    let current = s.reference_frame().unwrap_or(0);
+    let picture = s.reference().and_then(|r| r.shown.as_ref()).map_or('?', |f| f.frame.meta.picture_type);
+    ui.monospace(egui::RichText::new(format!("{current}")).size(15.0).color(theme::TEXT_STRONG)).on_hover_text(hint);
+    ui.monospace(egui::RichText::new(format!("/ {}  {picture}  {:.3} s", count - 1, s.time)).color(theme::TEXT_WEAK))
+        .on_hover_text(hint);
+}
+
+/// Loop points and the loop switch.
+fn loop_ui(ui: &mut egui::Ui, s: &mut Session) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let range = format!(
+        "Loop {} – {} (L)",
+        s.loop_a.map_or_else(|| "start".into(), |a| format!("{a:.2} s")),
+        s.loop_b.map_or_else(|| "end".into(), |b| format!("{b:.2} s"))
+    );
+    let style = if s.looping { IconStyle::Accent } else { IconStyle::Plain };
+    if theme::icon_button(ui, Icon::Loop, 26.0, style, &range).clicked() {
+        s.looping = !s.looping;
+        if s.playing {
+            s.play();
+        }
+    }
+    let time = s.time;
+    for (name, point, hint) in
+        [("A", &mut s.loop_a, "Set the loop's start here ([)"), ("B", &mut s.loop_b, "Set the loop's end here (])")]
+    {
+        let text = point.map_or_else(|| name.to_owned(), |t| format!("{name} {t:.2} s"));
+        if ui.selectable_label(point.is_some(), text).on_hover_text(hint).clicked() {
+            *point = Some(time);
+        }
+    }
+    if (s.loop_a.is_some() || s.loop_b.is_some())
+        && theme::icon_button(ui, Icon::Close, 22.0, IconStyle::Plain, "Clear A and B (Shift+L)").clicked()
+    {
+        (s.loop_a, s.loop_b) = (None, None);
+    }
+}
+
+/// Fit, 1:1 and the zoom.
+fn zoom_ui(ui: &mut egui::Ui, s: &mut Session) {
+    if let Some(zoom) = s.view.zoom {
+        ui.monospace(format!("{:.0}%", zoom * 100.0));
+    }
+    let native = s.view.zoom == Some(1.0);
+    // Neither is selected at another zoom.
+    let mut choice = if native { Some(true) } else { s.view.zoom.is_none().then_some(false) };
+    let segments = [
+        Segment { hint: "Fit to the views (F, or double-click an image)", ..Segment::text(Some(false), "Fit") },
+        Segment { hint: "One reference pixel per screen pixel (N)", ..Segment::text(Some(true), "1:1") },
+    ];
+    if theme::segmented(ui, &mut choice, segments) {
+        if choice == Some(true) {
+            s.view.zoom = Some(1.0);
+        } else {
+            s.view = SharedView::default();
+        }
     }
 }
 
@@ -1079,7 +1256,7 @@ impl eframe::App for NitPixApp {
 fn color_override_ui(ui: &mut egui::Ui, slot: usize, o: &mut ColorOverride) -> bool {
     let before = *o;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Color");
+        ui.weak("Color");
         choice(
             ui,
             ("primaries", slot),

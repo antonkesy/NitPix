@@ -13,6 +13,7 @@ use nitpix_metrics::Psnr;
 use crate::job::{JobEvent, JobSettings, JobSource, run};
 pub(crate) use crate::job::{Kernels, Roi, SlotMetrics};
 use crate::session::Session;
+use crate::theme;
 
 struct Job {
     cancel: Arc<AtomicBool>,
@@ -315,34 +316,36 @@ pub(crate) fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Sessi
     }
     ui.checkbox(&mut metrics.enabled, "Compare with the reference")
         .on_hover_text("PSNR, SSIM and MS-SSIM for every frame, against the reference source (R-18).");
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut metrics.ms_ssim, "MS-SSIM");
-        ui.checkbox(&mut metrics.flip, "FLIP");
-        ui.checkbox(&mut metrics.delta_e, "ΔE")
+    let vmaf = nitpix_media::ffmpeg::vmaf::available();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let slow = "One of the slower GPU metrics; switch it off for faster results on large frames.";
+        theme::toggle(ui, &mut metrics.ms_ssim, "MS-SSIM").on_hover_text(slow);
+        theme::toggle(ui, &mut metrics.flip, "FLIP").on_hover_text(slow);
+        theme::toggle(ui, &mut metrics.delta_e, "ΔE")
             .on_hover_text("Mean color difference: CIEDE2000 of the shown SDR colors, ΔE ITP (BT.2124) for HDR.");
-    })
-    .response
-    .on_hover_text("The slowest GPU metrics; switch them off for faster results on large frames.");
-    if nitpix_media::ffmpeg::vmaf::available() {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut metrics.vmaf, "VMAF")
+        if vmaf {
+            theme::toggle(ui, &mut metrics.vmaf, "VMAF")
                 .on_hover_text("libvmaf on the CPU; scores arrive when the clip is done.");
-            ui.add_enabled_ui(metrics.vmaf, |ui| {
-                let options = &mut metrics.vmaf_options;
-                egui::ComboBox::from_id_salt("vmaf model").selected_text(options.model.label()).show_ui(ui, |ui| {
-                    for model in nitpix_media::VmafModel::ALL {
-                        ui.selectable_value(&mut options.model, model, model.label()).on_hover_text(model.version());
-                    }
-                });
-                ui.checkbox(&mut options.cambi, "CAMBI").on_hover_text("Banding of each source, from libvmaf.");
-            });
-        });
-    } else {
+        }
+        if nitpix_media::ffmpeg::xpsnr::available() {
+            theme::toggle(ui, &mut metrics.xpsnr, "XPSNR")
+                .on_hover_text("FFmpeg's xpsnr filter on the CPU; values arrive when the clip is done.");
+        }
+    });
+    if !vmaf {
         ui.weak("VMAF: the loaded FFmpeg has no libvmaf filter.");
-    }
-    if nitpix_media::ffmpeg::xpsnr::available() {
-        ui.checkbox(&mut metrics.xpsnr, "XPSNR")
-            .on_hover_text("FFmpeg's xpsnr filter on the CPU; values arrive when the clip is done.");
+    } else if metrics.vmaf {
+        ui.horizontal(|ui| {
+            let options = &mut metrics.vmaf_options;
+            ui.weak("VMAF model");
+            egui::ComboBox::from_id_salt("vmaf model").selected_text(options.model.label()).show_ui(ui, |ui| {
+                for model in nitpix_media::VmafModel::ALL {
+                    ui.selectable_value(&mut options.model, model, model.label()).on_hover_text(model.version());
+                }
+            });
+            theme::toggle(ui, &mut options.cambi, "CAMBI").on_hover_text("Banding of each source, from libvmaf.");
+        });
     }
     roi_ui(ui, metrics, session);
     if session.slots.len() < 2 {
@@ -355,7 +358,8 @@ pub(crate) fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Sessi
     let mut seek = None;
     if metrics.total > 0 {
         let fraction = metrics.done as f32 / metrics.total as f32;
-        ui.add(egui::ProgressBar::new(fraction).text(format!("{} / {} frames", metrics.done, metrics.total)));
+        ui.add(egui::ProgressBar::new(fraction).desired_height(6.0));
+        ui.weak(format!("{} / {} frames", metrics.done, metrics.total));
     }
     let frame = session.reference_frame();
     for (i, slot) in session.slots.iter().enumerate() {
@@ -363,17 +367,13 @@ pub(crate) fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Sessi
             continue;
         }
         let Some(m) = metrics.results.get(i) else { continue };
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.strong(format!("{}", i + 1));
-            ui.label(egui::RichText::new(slot.name()).weak());
-        });
+        theme::source_heading(ui, i, &slot.name(), "");
         if let Some(error) = &m.error {
             ui.colored_label(ui.visuals().warn_fg_color, format!("No metrics: {error}"));
             continue;
         }
-        egui::Grid::new(("metrics", i)).num_columns(5).striped(true).show(ui, |ui| {
-            for h in ["", "frame", "average", "min", "max"] {
+        egui::Grid::new(("metrics", i)).num_columns(5).min_row_height(18.0).striped(true).show(ui, |ui| {
+            for h in ["", "Frame", "Average", "Min", "Max"] {
                 ui.label(egui::RichText::new(h).weak());
             }
             ui.end_row();
@@ -412,7 +412,7 @@ pub(crate) fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Sessi
                     ui.label("");
                 } else {
                     let current = frame.and_then(|n| kind.value(m, n)).map_or_else(|| "…".into(), |v| kind.format(v));
-                    ui.monospace(current);
+                    ui.monospace(egui::RichText::new(current).color(theme::TEXT_STRONG));
                     if let Some((mean, min, max)) = kind.summary(m) {
                         ui.monospace(kind.format(mean));
                         ui.monospace(kind.format(min));
@@ -428,7 +428,8 @@ pub(crate) fn panel_ui(ui: &mut egui::Ui, metrics: &mut Metrics, session: &Sessi
         });
         let worst = metrics.worst_kind.worst(m, WORST);
         if !worst.is_empty() {
-            egui::CollapsingHeader::new(format!("Worst {} frames", worst.len())).id_salt(("worst", i)).show(ui, |ui| {
+            let header = egui::CollapsingHeader::new(format!("Worst {} frames", worst.len()));
+            header.id_salt(("worst", i)).icon(theme::chevron).show_unindented(ui, |ui| {
                 egui::ComboBox::from_id_salt(("worst kind", i)).selected_text(metrics.worst_kind.short()).show_ui(
                     ui,
                     |ui| {
@@ -494,7 +495,7 @@ pub(crate) fn graph_ui(ui: &mut egui::Ui, metrics: &Metrics, session: &mut Sessi
     });
     let current = session.reference_frame();
     let reference = session.reference;
-    let lines: Vec<(String, Vec<[f64; 2]>)> = metrics
+    let lines: Vec<(usize, String, Vec<[f64; 2]>)> = metrics
         .results
         .iter()
         .enumerate()
@@ -503,19 +504,20 @@ pub(crate) fn graph_ui(ui: &mut egui::Ui, metrics: &Metrics, session: &mut Sessi
             let len = m.frames.len().max(kind.vmaf_len(m));
             let points =
                 (0..len).filter_map(|n| kind.value(m, n).filter(|v| v.is_finite()).map(|v| [n as f64, v])).collect();
-            (format!("{} {}", i + 1, session.slots.get(i).map_or(String::new(), super::slot::Slot::name)), points)
+            (i, format!("{} {}", i + 1, session.slots.get(i).map_or(String::new(), super::slot::Slot::name)), points)
         })
         .collect();
     let response = egui_plot::Plot::new("metric graph")
-        .legend(egui_plot::Legend::default())
+        .legend(egui_plot::Legend::default().follow_insertion_order(true))
         .allow_scroll(false)
+        .grid_color(theme::PLOT_GRID)
         .x_axis_label("reference frame")
         .show(ui, |plot| {
-            for (name, points) in lines {
-                plot.line(egui_plot::Line::new(name, points));
+            for (slot, name, points) in lines {
+                plot.line(egui_plot::Line::new(name, points).color(theme::source_color(slot)).width(2.0));
             }
             if let Some(n) = current {
-                plot.vline(egui_plot::VLine::new("current", n as f64));
+                plot.vline(egui_plot::VLine::new("", n as f64).color(theme::TEXT_STRONG).allow_hover(false));
             }
             (plot.response().clicked()).then(|| plot.pointer_coordinate()).flatten()
         });

@@ -664,3 +664,14 @@ Each entry records a choice made where [spec.md](spec.md) was ambiguous, contrad
     - nixfmt, statix and deadnix on `flake.nix` when installed.
   - **Coverage:** `cargo xtask ci --coverage` runs the tests through cargo-llvm-cov and writes `lcov.info`; GitHub uploads it as an artifact. `just coverage` writes an HTML report. There is no threshold.
   - **Tools:** cargo-shear, cargo-llvm-cov, typos, taplo, shellcheck, actionlint, zizmor, nixfmt, statix and deadnix join the pre-approved tools (D-17). The Nix devShell has them all; GitHub installs them with `taiki-e/install-action`. Dependabot keeps the pinned actions and the Cargo dependencies current.
+
+## Look
+
+### D-100 · Theme, font and icons · Default
+- **Context:** the app used egui's default style, which looked like a demo.
+- **Decision:** everything about the look is in `nitpix-app/src/theme.rs`.
+  - **Colors:** dark navy panels and cards with a blue accent (`#2563eb`) for selected controls and main actions. The app is always dark. What surrounds an image is neutral gray, so it doesn't tint how the image's colors are seen.
+  - **Sources:** each slot has one color in badges, lists and graphs (blue, orange, teal, magenta). Every pair stays apart with color vision deficiencies, and the slot number is always shown next to the color.
+  - **Font:** Inter 4.1 (Regular and SemiBold, OFL-1.1, already allowed by D-18) is built in from `nitpix-app/fonts`; egui's fonts stay as the fallback and for numbers. Release archives carry its license.
+  - **Icons** are painted from lines; there is no icon font or new crate.
+  - **Layout:** paths are typed under "Add source"; session and export actions are in two menus; each source is a card whose offset, alignment and color override are folded away (the title says when they are changed); "Software decoding" moved to the System section; outcomes of file operations show over the side panel.

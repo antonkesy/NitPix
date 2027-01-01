@@ -18,6 +18,9 @@ use anyhow::{Context, Result, bail};
 use crate::ffmpeg::{self, Platform};
 use crate::tools::{cargo, check_libclang, ffmpeg_dlls, require, run as run_cmd, target_dir, workspace_root};
 
+/// The license of the font built into the app (D-100).
+pub(crate) const INTER_LICENSE: &str = "crates/nitpix-app/fonts/Inter-LICENSE.txt";
+
 /// The glibc the Linux build needs: that of the release runner, ubuntu-22.04 (D-29).
 const GLIBC_BASELINE: &str = "2.35 (Ubuntu 22.04, Debian 12, RHEL 9 or newer)";
 
@@ -82,6 +85,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     copy(&ws.join("LICENSE"), &stage.join("LICENSE"))?;
     copy(&ws.join("README.md"), &stage.join("README.md"))?;
     copy(&ffmpeg.join("LICENSE.txt"), &stage.join("licenses").join("FFmpeg-LGPL-3.0.txt"))?;
+    copy(&ws.join(INTER_LICENSE), &stage.join("licenses").join("Inter-OFL-1.1.txt"))?;
     std::fs::write(stage.join("licenses").join("FFmpeg-source.md"), ffmpeg_source_offer())?;
 
     println!("==> THIRD_PARTY_NOTICES.md (cargo about)");

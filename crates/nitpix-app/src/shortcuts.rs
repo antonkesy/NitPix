@@ -3,6 +3,7 @@
 use eframe::egui::{self, Key, Modifiers};
 
 use crate::session::Layout;
+use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -131,8 +132,8 @@ pub(crate) const GROUPS: &[(&str, &[Shortcut])] = &[
             key(Key::F12, "F12", Action::Screenshot, "save a screenshot of the views"),
             with(Modifiers::COMMAND, Key::E, "Ctrl+E", Action::ExportMetrics, "export the metrics"),
             with(Modifiers::COMMAND, Key::F, "Ctrl+F", Action::ExportFrames, "export the shown frames"),
-            key(Key::F1, "F1", Action::Help, "this help"),
-            key(Key::H, "H", Action::Help, ""),
+            key(Key::F1, "F1, H", Action::Help, "this help"),
+            key(Key::H, "", Action::Help, ""),
         ],
     ),
 ];
@@ -149,19 +150,19 @@ pub(crate) fn pressed(input: &egui::InputState) -> Vec<Action> {
 
 /// The help overlay: every shortcut by group.
 pub(crate) fn help(ctx: &egui::Context, open: &mut bool) {
-    egui::Window::new("Keyboard shortcuts").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
+    theme::dialog(ctx, "Keyboard shortcuts").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
         ui.columns(2, |columns| {
             for (i, (title, shortcuts)) in GROUPS.iter().enumerate() {
                 let ui = &mut columns[usize::from(i >= 2)];
-                ui.strong(*title);
+                ui.label(theme::semibold(*title));
                 egui::Grid::new(("shortcuts", i)).num_columns(2).show(ui, |ui| {
                     for s in shortcuts.iter().filter(|s| !s.label.is_empty()) {
-                        ui.monospace(s.label);
+                        theme::keycap(ui, s.label);
                         ui.label(s.what);
                         ui.end_row();
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(12.0);
             }
         });
     });

@@ -8,6 +8,7 @@ use nitpix_gpu::inspect::{Inspection, inspect, neighbourhood};
 
 use crate::numeric::floor_u32;
 use crate::session::Session;
+use crate::theme::{self, Segment};
 use crate::views::{Hover, source_at};
 
 /// Inspector settings that live between frames.
@@ -37,17 +38,14 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover
             ui.weak("Click an image to pin a pixel.");
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Neighbourhood");
-        for size in [0, 5, 9] {
-            let label = if size == 0 { "off".to_owned() } else { format!("{size}×{size}") };
-            ui.selectable_value(&mut state.grid, size, label);
-        }
+    theme::row(ui, |ui| {
+        ui.weak("Pixels").on_hover_text("The values around the position");
+        let sizes = [(0, "Off"), (5, "5×5"), (9, "9×9")];
+        theme::segmented(ui, &mut state.grid, sizes.map(|(size, label)| Segment::text(size, label)));
         if state.grid > 0 {
-            ui.label("plane");
-            for p in 0..3 {
-                ui.selectable_value(&mut state.plane, p, format!("{p}"));
-            }
+            ui.weak("Plane");
+            let planes = [(0, "0"), (1, "1"), (2, "2")];
+            theme::segmented(ui, &mut state.plane, planes.map(|(p, label)| Segment::text(p, label)));
         }
     });
     let position = session.pin.map(|p| egui::vec2(p[0], p[1])).or_else(|| hover.map(|h| h.reference));
@@ -77,14 +75,7 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover
 
     for (i, slot) in session.slots.iter().enumerate() {
         let Some(shown) = &slot.shown else { continue };
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.strong(format!("{}", i + 1));
-            ui.label(egui::RichText::new(slot.name()).weak());
-            if i == session.reference {
-                ui.weak("(reference)");
-            }
-        });
+        theme::source_heading(ui, i, &slot.name(), if i == session.reference { "reference" } else { "" });
         let Some(inspection) = &inspections[i] else {
             if slot.inspectable().is_none() {
                 ui.weak("frame is on the GPU; pause to read its pixels");
@@ -95,7 +86,7 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover
         };
         let Some(frame) = slot.inspectable().map(|f| &f.frame) else { continue };
         let conversion = &shown.display.conversion;
-        egui::Grid::new(("inspect", i)).num_columns(2).show(ui, |ui| {
+        egui::Grid::new(("inspect", i)).num_columns(2).min_row_height(18.0).show(ui, |ui| {
             row(ui, "Pixel", format!("{}, {}  (frame {})", inspection.x, inspection.y, shown.frame.meta.number));
             for (sample, normalized) in inspection.samples.iter().zip(&inspection.normalized) {
                 let values = values(frame.format, sample);
@@ -119,7 +110,7 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session, hover: Option<Hover
         });
         if state.grid > 0 && state.plane < frame.format.planes().len() {
             let grid = neighbourhood(frame, state.plane, inspection.x, inspection.y, state.grid);
-            egui::Grid::new(("neighbourhood", i)).spacing([6.0, 2.0]).show(ui, |ui| {
+            egui::Grid::new(("neighbourhood", i)).min_row_height(14.0).spacing([6.0, 2.0]).show(ui, |ui| {
                 let center = state.grid as usize / 2;
                 for (y, row) in grid.iter().enumerate() {
                     for (x, value) in row.iter().enumerate() {

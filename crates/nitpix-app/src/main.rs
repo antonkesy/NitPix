@@ -21,6 +21,7 @@ mod session;
 mod session_file;
 mod shortcuts;
 mod slot;
+mod theme;
 mod views;
 
 use std::path::PathBuf;
@@ -175,7 +176,7 @@ fn main() -> Result<()> {
 
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_title("NitPix").with_inner_size([1440.0, 900.0]),
+        viewport: egui::ViewportBuilder::default().with_title("NitPix").with_inner_size([1480.0, 940.0]),
         ..Default::default()
     };
     // Vulkan on Linux, DX12 on Windows: no OpenGL fallback adapter.

@@ -6,6 +6,8 @@ use eframe::egui;
 use nitpix_core::{PixelFormat, Rational};
 use nitpix_media::RawVideoOptions;
 
+use crate::theme;
+
 /// File extensions treated as headerless raw video.
 const RAW_EXTENSIONS: &[&str] = &["yuv", "raw", "rgb", "nv12", "p010", "gray"];
 
@@ -66,7 +68,7 @@ impl RawDialog {
 
     pub(crate) fn ui(&mut self, ctx: &egui::Context) -> Option<DialogResult> {
         let mut result = None;
-        egui::Window::new("Open raw video").collapsible(false).resizable(false).show(ctx, |ui| {
+        theme::dialog(ctx, "Open raw video").collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(self.path.display().to_string());
             ui.add_space(4.0);
             egui::Grid::new("raw").num_columns(2).show(ui, |ui| {
@@ -96,7 +98,7 @@ impl RawDialog {
             }
             ui.horizontal(|ui| {
                 // The rate fields keep the denominator at 1 or more.
-                if ui.button("Open").clicked()
+                if theme::primary_button(ui, "Open").clicked()
                     && let Some(frame_rate) = Rational::new(self.fps_num, self.fps_den)
                 {
                     let options = RawVideoOptions {

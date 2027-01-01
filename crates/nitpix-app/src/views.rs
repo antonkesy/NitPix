@@ -20,6 +20,7 @@ use crate::metrics::Roi;
 use crate::numeric::floor_u32;
 use crate::session::{Layout, Session, SharedView, SplitKind};
 use crate::slot::Align;
+use crate::theme;
 
 pub(crate) const MIN_ZOOM: f32 = 1.0 / 16.0;
 pub(crate) const MAX_ZOOM: f32 = 64.0;
@@ -332,6 +333,7 @@ pub(crate) fn show(
             (cell_rect.min.to_vec2() * ppp).to_pos2(),
             (cell_rect.max.to_vec2() * ppp).to_pos2(),
         );
+        ui.painter().rect_filled(cell_rect, 0.0, theme::IMAGE_SURROUND);
 
         if let (Some(path), Some(p)) = (&drop, pointer)
             && cell_rect.contains(p)
@@ -348,7 +350,7 @@ pub(crate) fn show(
         }
 
         let Some(reference) = reference else {
-            empty_cell(ui, cell_rect, "Drop a video file here, or enter its path above.");
+            drop_cell(ui, cell_rect, "Drop a file here", "or choose “Add source” above");
             continue;
         };
         let geom = ViewGeom::new(px_rect, &session.view, reference);
@@ -438,7 +440,7 @@ pub(crate) fn show(
                 None => vec![(a, None)],
             },
             Cell::Empty(_) => {
-                empty_cell(ui, cell_rect, "Drop a file here");
+                drop_cell(ui, cell_rect, "Drop a file here", "to compare it with the others");
                 continue;
             }
         };
@@ -449,11 +451,8 @@ pub(crate) fn show(
             if let (Some(sa), Some(sb)) = (size(a), size(b))
                 && sa != sb
             {
-                empty_cell(
-                    ui,
-                    cell_rect,
-                    &format!("The difference needs equal sizes: {}×{} vs. {}×{}", sa[0], sa[1], sb[0], sb[1]),
-                );
+                let sizes = format!("{}×{} and {}×{}", sa[0], sa[1], sb[0], sb[1]);
+                note_cell(ui, cell_rect, "The difference needs sources of equal size", &sizes);
                 continue;
             }
             other = session
@@ -519,12 +518,12 @@ pub(crate) fn show(
             && !loupe_drawn.is_empty()
         {
             let painter = ui.painter().with_clip_rect(cell_rect);
-            painter.rect_filled(*rect, 0.0, egui::Color32::from_gray(20));
+            painter.rect_filled(*rect, 0.0, theme::IMAGE_SURROUND);
             let callback = ViewCallback { layers: loupe_drawn, prepared: Mutex::new(Vec::new()) };
             painter.add(egui_wgpu::Callback::new_paint_callback(*rect, callback));
             painter.rect_stroke(*rect, 0.0, egui::Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Outside);
             let label = format!("{:.0}×", loupe_geom.zoom / ppp);
-            badge(&painter, rect.left_bottom() + egui::vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, &label, None);
+            badge(&painter, rect.left_bottom() + egui::vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, &label, None, None);
         }
 
         let painter = ui.painter().with_clip_rect(cell_rect);
@@ -562,7 +561,7 @@ pub(crate) fn show(
         }
         for (k, legend) in legends.iter().enumerate() {
             let pos = cell_rect.right_bottom() + egui::vec2(-6.0, -6.0 - 22.0 * k as f32);
-            badge(&painter, pos, egui::Align2::RIGHT_BOTTOM, legend, None);
+            badge(&painter, pos, egui::Align2::RIGHT_BOTTOM, legend, None, None);
         }
         for (k, (i, _)) in layers.iter().enumerate() {
             let Some(slot) = session.slots.get(*i) else { continue };
@@ -582,6 +581,7 @@ pub(crate) fn show(
                         egui::Align2::LEFT_BOTTOM,
                         note,
                         None,
+                        None,
                     );
                 }
             }
@@ -590,7 +590,8 @@ pub(crate) fn show(
             } else {
                 (cell_rect.right_top() + egui::vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP)
             };
-            badge(&painter, anchor.0, anchor.1, &label, slot.error.as_deref());
+            let colored = (!matches!(cell, Cell::Difference { .. })).then_some(*i);
+            badge(&painter, anchor.0, anchor.1, &label, colored, slot.error.as_deref());
         }
     }
     ViewsOutput { hover, dropped, zoom }
@@ -631,29 +632,57 @@ fn draw_divider(painter: &egui::Painter, rect: egui::Rect, kind: SplitKind, posi
     painter.line_segment(points, stroke);
 }
 
-fn badge(painter: &egui::Painter, pos: egui::Pos2, align: egui::Align2, text: &str, error: Option<&str>) {
+/// A label over an image. `slot` adds the source's color.
+fn badge(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    align: egui::Align2,
+    text: &str,
+    slot: Option<usize>,
+    error: Option<&str>,
+) {
+    const PADDING: egui::Vec2 = egui::vec2(8.0, 4.0);
+    const BAR: f32 = 3.0;
     let text = error.map_or_else(|| text.to_owned(), |e| format!("{text}: {e}"));
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), egui::Color32::WHITE);
-    let rect = align.anchor_size(pos, galley.size()).expand(3.0);
-    painter.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(160));
-    painter.galley(rect.min + egui::vec2(3.0, 3.0), galley, egui::Color32::WHITE);
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), egui::Color32::WHITE);
+    let bar = if slot.is_some() { egui::vec2(BAR + 6.0, 0.0) } else { egui::Vec2::ZERO };
+    let rect = align.anchor_size(pos, galley.size() + 2.0 * PADDING + bar);
+    painter.rect_filled(rect, 6.0, egui::Color32::from_black_alpha(190));
+    if let Some(slot) = slot {
+        let min = rect.min + egui::vec2(PADDING.x, 6.0);
+        let bar = egui::Rect::from_min_max(min, egui::pos2(min.x + BAR, rect.bottom() - 6.0));
+        painter.rect_filled(bar, 1.5, theme::source_color(slot));
+    }
+    painter.galley(rect.min + PADDING + bar, galley, egui::Color32::WHITE);
 }
 
-fn empty_cell(ui: &egui::Ui, rect: egui::Rect, text: &str) {
+/// A view without an image: an invitation to drop a file, highlighted while one is held over it.
+fn drop_cell(ui: &egui::Ui, rect: egui::Rect, title: &str, text: &str) {
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_stroke(
-        rect.shrink(1.0),
-        4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(70)),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(14.0),
-        egui::Color32::from_gray(150),
-    );
+    let (over, pointer) = ui.input(|i| (!i.raw.hovered_files.is_empty(), i.pointer.hover_pos()));
+    let active = over && pointer.is_none_or(|p| rect.contains(p));
+    let color = if active { theme::ACCENT_LIGHT } else { theme::BORDER };
+    let r = rect.shrink(16.0);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    painter.extend(egui::Shape::dashed_line(&corners, egui::Stroke::new(1.5, color), 6.0, 6.0));
+    let center = rect.center();
+    let icon = center - egui::vec2(0.0, 34.0);
+    painter.circle_filled(icon, 22.0, theme::ACCENT_LIGHT.gamma_multiply(if active { 0.35 } else { 0.15 }));
+    let icon = egui::Rect::from_center_size(icon, egui::Vec2::splat(20.0));
+    theme::Icon::Plus.paint(&painter, icon, theme::ACCENT_LIGHT);
+    message(ui, &painter, center + egui::vec2(0.0, 12.0), title, text);
+}
+
+/// A view that can't show anything, and why.
+fn note_cell(ui: &egui::Ui, rect: egui::Rect, title: &str, text: &str) {
+    message(ui, &ui.painter().with_clip_rect(rect), rect.center(), title, text);
+}
+
+fn message(ui: &egui::Ui, painter: &egui::Painter, center: egui::Pos2, title: &str, text: &str) {
+    let heading = egui::TextStyle::Heading.resolve(ui.style());
+    painter.text(center, egui::Align2::CENTER_CENTER, title, heading, theme::TEXT_STRONG);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    painter.text(center + egui::vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, text, body, theme::TEXT_WEAK);
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ pub(crate) fn frame(ui: &mut egui::Ui, shown: &Shown) {
 }
 
 /// Key/value rows: keys in a fixed-width column, values wrapping in the remaining width.
-fn grid(ui: &mut egui::Ui, id: &str, add_rows: impl FnOnce(&mut dyn FnMut(&str, String))) {
+pub(crate) fn grid(ui: &mut egui::Ui, id: &str, add_rows: impl FnOnce(&mut dyn FnMut(&str, String))) {
     const KEY_WIDTH: f32 = 120.0;
     ui.push_id(id, |ui| {
         add_rows(&mut |key: &str, value: String| {

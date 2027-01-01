@@ -9,6 +9,7 @@ use nitpix_gpu::scopes::{BINS, Pending, Region, ScopeKernels, Scopes};
 use crate::metrics::Roi;
 use crate::session::{Layout, Session};
 use crate::slot::Gpu;
+use crate::theme::{self, Segment};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeKind {
@@ -143,17 +144,17 @@ impl ScopesPanel {
             ui.weak("Scopes need a GPU device.");
             return;
         }
-        ui.horizontal(|ui| {
+        theme::row(ui, |ui| {
             let difference = session.layout == Layout::Difference;
-            for kind in ScopeKind::ALL.into_iter().filter(|k| *k != ScopeKind::Error || difference) {
-                ui.selectable_value(&mut self.kind, kind, kind.label());
-            }
+            let kinds = ScopeKind::ALL.into_iter().filter(|k| *k != ScopeKind::Error || difference);
+            theme::segmented(ui, &mut self.kind, kinds.map(|k| Segment::text(k, k.label())));
             if !difference && self.kind == ScopeKind::Error {
                 self.kind = ScopeKind::Histogram;
             }
-            ui.checkbox(&mut self.log, "log");
+            ui.checkbox(&mut self.log, "Log scale");
             if let Some(slot) = session.slots.get(session.active) {
-                ui.weak(format!("source {} {}", session.active + 1, slot.name()));
+                theme::slot_chip(ui, session.active, true);
+                ui.weak(slot.name());
             }
         });
         let Some(result) = &self.result else {
@@ -224,6 +225,7 @@ fn histogram_plot(ui: &mut egui::Ui, s: &Scopes, names: [&str; 3], log: bool) {
     egui_plot::Plot::new("histogram")
         .legend(egui_plot::Legend::default())
         .allow_scroll(false)
+        .grid_color(theme::PLOT_GRID)
         .x_axis_label("normalized value (256 bins)")
         .y_axis_label(if log { "log₁₀(1 + pixels)" } else { "pixels" })
         .show(ui, |plot| {
@@ -239,6 +241,7 @@ fn histogram_plot(ui: &mut egui::Ui, s: &Scopes, names: [&str; 3], log: bool) {
 fn error_plot(ui: &mut egui::Ui, errors: &[u32], log: bool) {
     egui_plot::Plot::new("error histogram")
         .allow_scroll(false)
+        .grid_color(theme::PLOT_GRID)
         .x_axis_label("|A − B| in code steps (255 and more in the last bin)")
         .y_axis_label(if log { "log₁₀(1 + pixels)" } else { "pixels" })
         .show(ui, |plot| {
@@ -315,7 +318,7 @@ fn scope_image(s: &Scopes, kind: ScopeKind, log: bool) -> egui::ColorImage {
 /// R-45: per-channel statistics in code values.
 fn stats_ui(ui: &mut egui::Ui, s: &Scopes, names: [&str; 3], max_code: f64) {
     ui.label(egui::RichText::new(format!("{} pixels", s.pixels)).weak());
-    egui::Grid::new("scope stats").num_columns(5).striped(true).show(ui, |ui| {
+    egui::Grid::new("scope stats").num_columns(5).min_row_height(18.0).striped(true).show(ui, |ui| {
         for h in ["", "mean", "min", "max", "std dev"] {
             ui.label(egui::RichText::new(h).weak());
         }
