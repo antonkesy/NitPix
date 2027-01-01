@@ -20,8 +20,8 @@ nitpix-metrics = { path = "crates/nitpix-metrics" }
 
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
-egui_plot = "0.38.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui_plot = "0.39.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "tiff", "exr"] }
 rsmpeg = { version = "0.18.0", default-features = false, features = ["ffmpeg8"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -30,8 +30,8 @@ thiserror = "2.0.21"
 toml = "1.2.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-wgpu = "30.0.2"
-windows = "0.62.2"
+wgpu = "31.0.1"
+windows = "0.101.0"
 
 [workspace.lints.rust]
 # Only nitpix-gpu::interop and nitpix-media::ffmpeg may opt in (D-15).
