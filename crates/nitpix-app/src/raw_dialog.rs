@@ -126,7 +126,7 @@ impl RawDialog {
                 self.format.min_stride(i, self.width).unwrap_or_default() * h as usize
             })
             .sum();
-        (frame > 0).then(|| len as f64 / frame as f64)
+        (frame > 0).then_some(len as f64 / frame as f64)
     }
 }
 
